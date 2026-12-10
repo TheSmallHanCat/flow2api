@@ -37,7 +37,9 @@ def _safe_updated_flow_cookies(owner, original) -> str:
 
 class CurrentFlowClientMixin:
     FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
-    CURRENT_IMAGE_MODELS = frozenset({"BELUGA", "HARBOR_SEAL", "GEM_PIX_2"})
+    CURRENT_IMAGE_MODELS = frozenset(
+        {"BELUGA", "HARBOR_SEAL", "GEM_PIX_2", "BELUGA_THINKING_MED"}
+    )
 
     def _get_runtime_config(self):
         raise NotImplementedError

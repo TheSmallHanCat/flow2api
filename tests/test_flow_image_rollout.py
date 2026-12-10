@@ -108,8 +108,8 @@ class ImageModelCatalogTests(unittest.TestCase):
             for name, entry in MODEL_CONFIG.items()
             if name.startswith(lite_prefix)
         }
-        self.assertEqual(len(primary), 15)
-        self.assertEqual(len(lite), 15)
+        self.assertEqual(len(primary), 42)
+        self.assertEqual(len(lite), 42)
         for name, entry in primary.items():
             counterpart = lite[name.replace(primary_prefix, lite_prefix, 1)]
             self.assertEqual(entry["model_name"], "BELUGA")
@@ -133,7 +133,7 @@ class ImageModelCatalogTests(unittest.TestCase):
                 for entry in MODEL_CONFIG.values()
                 if entry["type"] == "image"
             },
-            {"BELUGA", "HARBOR_SEAL", "GEM_PIX_2"},
+            {"BELUGA", "HARBOR_SEAL", "GEM_PIX_2", "BELUGA_THINKING_MED"},
         )
         for name in (
             "imagen-4.0-generate-preview-landscape",

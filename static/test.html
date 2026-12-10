@@ -115,6 +115,11 @@ h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
 
 .model-list::-webkit-scrollbar, .output-log::-webkit-scrollbar { width: 4px; }
 .model-list::-webkit-scrollbar-thumb, .output-log::-webkit-scrollbar-thumb { background: #333; border-radius: 2px; }
+.sidebar-search {
+  width: 100%; background: #1a1b26; border: 1px solid #2a2b3a; color: #e1e1e6;
+  padding: 8px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 10px;
+}
+.sidebar-search:focus { outline: none; border-color: #7c8aff; }
 
 @media (max-width: 768px) {
   .main-layout { flex-direction: column; }
@@ -138,7 +143,10 @@ h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
   <p class="config-note"><span data-i18n="未填写 API Key 或模型列表加载失败时，会回退到内置候选模型；实际生成前仍需填写有效 API Key。">未填写 API Key 或模型列表加载失败时，会回退到内置候选模型；实际生成前仍需填写有效 API Key。</span></p>
 
   <div class="main-layout">
-    <div class="sidebar" id="modelSidebar"></div>
+    <div class="sidebar">
+      <input type="text" id="modelSearchInput" class="sidebar-search" placeholder="搜索模型 / 比例（如 nano-banana-3 / 21:9 / 4k）" data-i18n-placeholder="搜索模型 / 比例（如 nano-banana-3 / 21:9 / 4k）" autocomplete="off">
+      <div id="modelSidebar"></div>
+    </div>
     <div class="content">
       <div class="gen-panel">
         <h3 id="selectedModelName"><span data-i18n="请选择模型">请选择模型</span></h3>
@@ -189,7 +197,7 @@ function normalizeModelId(modelId) {
 // Model family determines reference inputs independently of output resolution.
 function getModelFamily(modelId) {
   const norm = normalizeModelId(modelId);
-  if (norm.includes("image")) return "image";
+  if (norm.includes("image") || norm.includes("nano-banana")) return "image";
   if (norm.includes("i2v") || norm.includes("interpolation")) return "i2v";
   if (norm.includes("r2v")) return "r2v";
   if (norm.includes("omni") || norm.includes("abra")) return "omni";
@@ -206,21 +214,45 @@ function classifyModel(modelId) {
 
 // Model categories for sidebar
 const MODEL_CATEGORIES = {
+  "Nano Banana 3 图片": { filter: m => normalizeModelId(m).startsWith("nano-banana-3") },
   "Gemini 3.1 Flash 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-image") },
   "Nano Banana 2 Lite 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-lite-image") },
   "Gemini 3.0 Pro 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.0-pro-image") },
   "Veo 3.1 文生视频 (T2V)": { filter: m => classifyModel(m) === "t2v" },
   "Veo 3.1 图生视频 (I2V)": { filter: m => classifyModel(m) === "i2v" },
   "Veo 3.1 多图视频 (R2V)": { filter: m => classifyModel(m) === "r2v" },
-  "Omni 1.1 Flash 视频": { filter: m => classifyModel(m) === "omni" },
+  "Omni Flash 视频": { filter: m => classifyModel(m) === "omni" },
   "视频续写 (Extend)": { filter: m => classifyModel(m) === "extend" },
   "视频放大 (Upsample)": { filter: m => classifyModel(m) === "upsample" },
 };
 
+const TEST_RATIO_ALIASES = {
+  "8:1": "eight-one", "8-1": "eight-one",
+  "4:1": "four-one", "4-1": "four-one",
+  "21:9": "ultrawide", "21-9": "ultrawide",
+  "16:9": "landscape", "16-9": "landscape",
+  "3:2": "three-two", "3-2": "three-two",
+  "4:3": "four-three", "4-3": "four-three",
+  "5:4": "five-four", "5-4": "five-four",
+  "1:1": "square", "1-1": "square",
+  "4:5": "four-five", "4-5": "four-five",
+  "3:4": "three-four", "3-4": "three-four",
+  "2:3": "two-three", "2-3": "two-three",
+  "9:16": "portrait", "9-16": "portrait",
+  "1:4": "one-four", "1-4": "one-four",
+  "1:8": "one-eight", "1-8": "one-eight",
+};
+
 const FALLBACK_MODELS = {
-  "gemini-3.1-flash-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
-  "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
-  "gemini-3.0-pro-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
+  "nano-banana-3": "Nano Banana 3 (BELUGA_THINKING_MED, alias) - 14 aspects, sizes: 1k, 2k, 4k",
+  "nano-banana-3-landscape": "Nano Banana 3 - 16:9 landscape (1K)",
+  "nano-banana-3-portrait": "Nano Banana 3 - 9:16 portrait (1K)",
+  "nano-banana-3-square": "Nano Banana 3 - 1:1 square (1K)",
+  "nano-banana-3-landscape-2k": "Nano Banana 3 - 16:9 landscape (2K)",
+  "nano-banana-3-landscape-4k": "Nano Banana 3 - 16:9 landscape (4K)",
+  "gemini-3.1-flash-image": "Nano Banana 2.1 (alias) - 14 aspects, sizes: 1k, 2k, 4k",
+  "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite (alias) - 14 aspects, sizes: 1k, 2k, 4k",
+  "gemini-3.0-pro-image": "Nano Banana Pro (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
   "veo_3_1_t2v_fast": "Video generation (alias) - supports landscape/portrait via generationConfig",
   "veo_3_1_t2v_fast_4s": "Video generation (alias) - 4s, supports landscape/portrait via generationConfig",
   "veo_3_1_t2v_fast_landscape_4s": "Video generation - fast 4s landscape",
@@ -369,13 +401,32 @@ function getModelMeta(modelId) {
   return { type: "video", supportsImages: false, minImages: 0, maxImages: 0 };
 }
 
+function matchesSearch(modelId, rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q) return true;
+  const normId = normalizeModelId(modelId);
+  const desc = String(ALL_MODELS[modelId] || "").toLowerCase();
+  const mapped = TEST_RATIO_ALIASES[q] || "";
+  if (normId.includes(q) || desc.includes(q)) return true;
+  if (mapped && (normId.includes(mapped) || desc.includes(mapped))) return true;
+  return false;
+}
+
 function renderSidebar() {
   const sidebar = document.getElementById("modelSidebar");
   sidebar.innerHTML = "";
 
-  const modelIds = Object.keys(ALL_MODELS).sort();
-  if (modelIds.length === 0) {
+  const searchInput = document.getElementById("modelSearchInput");
+  const query = searchInput ? searchInput.value : "";
+  const allIds = Object.keys(ALL_MODELS).sort();
+  if (allIds.length === 0) {
     sidebar.innerHTML = "<div class=\"model-section\"><div class=\"model-list\" style=\"border-radius:8px;\"><div class=\"model-item\" style=\"cursor:default;color:#888;\"><span data-i18n=\"未获取到可用模型，请检查 API Key 或稍后重试\">未获取到可用模型，请检查 API Key 或稍后重试</span></div></div></div>";
+    return;
+  }
+
+  const modelIds = allIds.filter(m => matchesSearch(m, query));
+  if (modelIds.length === 0) {
+    sidebar.innerHTML = "<div class=\"model-section\"><div class=\"model-list\" style=\"border-radius:8px;\"><div class=\"model-item\" style=\"cursor:default;color:#888;\">没有匹配的模型，请调整搜索关键词</div></div></div>";
     return;
   }
 
@@ -401,7 +452,11 @@ function renderSidebar() {
       item.classList.toggle("active", modelId === STATE.selectedModel);
 
       const type = getModelType(modelId);
-      const shortName = modelId.replace("gemini-3.1-flash-image-", "").replace("gemini-3.1-flash-lite-image-", "").replace("gemini-3.0-pro-image-", "");
+      const shortName = modelId
+        .replace("nano-banana-3-", "")
+        .replace("gemini-3.1-flash-image-", "")
+        .replace("gemini-3.1-flash-lite-image-", "")
+        .replace("gemini-3.0-pro-image-", "");
       item.innerHTML = `<span>${shortName}</span><span class="model-tag ${type === 'image' ? 'tag-image' : 'tag-video'}">${type === 'image' ? I18n.t("图片") : I18n.t("视频")}</span>`;
       item.onclick = () => selectModel(modelId);
       list.appendChild(item);
@@ -672,9 +727,13 @@ function renderResult(content) {
 (function() {
   const baseUrlInput = document.getElementById("baseUrl");
   const apiKeyInput = document.getElementById("apiKey");
+  const modelSearchInput = document.getElementById("modelSearchInput");
   baseUrlInput.value = window.location.origin;
   baseUrlInput.addEventListener("change", loadModels);
   apiKeyInput.addEventListener("change", loadModels);
+  if (modelSearchInput) {
+    modelSearchInput.addEventListener("input", renderSidebar);
+  }
   loadModels();
 })();
 

@@ -1128,22 +1128,44 @@ def _apply_current_flow_model_catalog():
         config_entry["display_name"] = display_name
         MODEL_CONFIG[model_id] = config_entry
 
-    image_variants = [
-        (model_id, dict(entry)) for model_id, entry in MODEL_CONFIG.items()
-        if entry.get("type") == "image"
-        and model_id.startswith("gemini-3.1-flash-image-")
-        and entry.get("model_name") == "BELUGA"
-    ]
-    for model_id, entry in image_variants:
-        entry["model_name"] = "BELUGA"
-        register(model_id, entry, "Nano Banana 2.1")
-        lite_entry = dict(entry)
-        lite_entry["model_name"] = "HARBOR_SEAL"
-        register(
-            model_id.replace("gemini-3.1-flash-image-", "gemini-3.1-flash-lite-image-", 1),
-            lite_entry,
-            "Nano Banana 2 Lite",
-        )
+    flow_image_aspects = (
+        ("landscape", "IMAGE_ASPECT_RATIO_LANDSCAPE"),
+        ("portrait", "IMAGE_ASPECT_RATIO_PORTRAIT"),
+        ("square", "IMAGE_ASPECT_RATIO_SQUARE"),
+        ("four-three", "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE"),
+        ("three-four", "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR"),
+        ("two-three", "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE"),
+        ("three-two", "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO"),
+        ("four-five", "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE"),
+        ("five-four", "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR"),
+        ("ultrawide", "IMAGE_ASPECT_RATIO_ULTRAWIDE"),
+        ("one-four", "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR"),
+        ("four-one", "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE"),
+        ("one-eight", "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT"),
+        ("eight-one", "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE"),
+    )
+    image_families = (
+        # (prefix, upstream_model_name, display_name, resolutions)
+        ("gemini-3.1-flash-image", "BELUGA", "Nano Banana 2.1", ("", "2k", "4k")),
+        ("gemini-3.1-flash-lite-image", "HARBOR_SEAL", "Nano Banana 2 Lite", ("", "2k", "4k")),
+        ("nano-banana-3", "BELUGA_THINKING_MED", "Nano Banana 3", ("", "2k", "4k")),
+    )
+    upsample_map = {
+        "2k": "UPSAMPLE_IMAGE_RESOLUTION_2K",
+        "4k": "UPSAMPLE_IMAGE_RESOLUTION_4K",
+    }
+    for prefix, upstream_name, display_name, resolutions in image_families:
+        for res in resolutions:
+            suffix = f"-{res}" if res else ""
+            for aspect_slug, aspect_enum in flow_image_aspects:
+                entry: Dict[str, Any] = {
+                    "type": "image",
+                    "model_name": upstream_name,
+                    "aspect_ratio": aspect_enum,
+                }
+                if res in upsample_map:
+                    entry["upsample"] = upsample_map[res]
+                register(f"{prefix}-{aspect_slug}{suffix}", entry, display_name)
 
     def t2v(model_key: str, aspect_ratio: str) -> Dict[str, Any]:
         return _make_t2v_config(
@@ -2340,9 +2362,14 @@ class GenerationHandler:
 
             # 检查是否需要 upsample
             upsample_resolution = model_config.get("upsample")
-            if upsample_resolution and media_id:
-                upsample_started_at = time.time()
+            if upsample_resolution:
                 resolution_name = "4K" if "4K" in upsample_resolution else "2K"
+                if not media_id:
+                    raise RuntimeError(
+                        f"无法放大图片到 {resolution_name}：上游未返回 media_id"
+                    )
+                upsample_started_at = time.time()
+                last_upsample_error: Optional[str] = None
                 await self._update_request_log_progress(
                     request_log_state,
                     token_id=token.id,
@@ -2491,19 +2518,17 @@ class GenerationHandler:
                                     )
                                 return
                         else:
+                            last_upsample_error = "上游返回结果为空"
                             debug_logger.log_warning("[UPSAMPLE] 返回结果为空")
-                            if stream:
-                                yield self._create_stream_chunk(
-                                    f"⚠️ 放大失败，返回原图...\n"
-                                )
                             break  # 空结果不重试
 
                     except Exception as e:
                         error_str = str(e)
+                        last_upsample_error = error_str
                         debug_logger.log_error(
                             f"[UPSAMPLE] 放大失败 (尝试 {retry_attempt + 1}/{max_retries}): {error_str}"
                         )
-                        
+
                         # 检查是否是可重试错误（403、reCAPTCHA、超时等）
                         retry_reason = self.flow_client._get_retry_reason(error_str)
                         if retry_reason and retry_attempt < max_retries - 1:
@@ -2515,24 +2540,22 @@ class GenerationHandler:
                             await asyncio.sleep(1)
                             continue
                         else:
-                            if stream:
-                                yield self._create_stream_chunk(
-                                    f"⚠️ 放大失败: {error_str}，返回原图...\n"
-                                )
                             break
                 if image_trace is not None:
                     image_trace["upsample_ms"] = int(
                         (time.time() - upsample_started_at) * 1000
                     )
-                # 放大失败回退原图时记录失败标记，便于调用方感知实际交付分辨率
-                if upsample_resolution and media_id:
-                    response_state.setdefault("generated_assets", {})[
-                        "upscaled_image"
-                    ] = {
-                        "resolution": resolution_name,
-                        "failed": True,
-                        "delivery_mode": "origin_fallback",
-                    }
+                # 显式请求 2K/4K 放大失败时直接报错，禁止静默返回 1K 原图误导调用方
+                response_state.setdefault("generated_assets", {})[
+                    "upscaled_image"
+                ] = {
+                    "resolution": resolution_name,
+                    "failed": True,
+                    "error": last_upsample_error or "upsample_failed",
+                }
+                raise RuntimeError(
+                    f"图片放大到 {resolution_name} 失败: {last_upsample_error or '返回结果为空'}"
+                )
 
             local_url = image_url
             cache_started_at = time.time()

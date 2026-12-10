@@ -19,12 +19,34 @@ from ..core.logger import debug_logger
 # ──────────────────────────────────────────────
 # 简化模型名 → 基础模型名前缀 的映射
 # ──────────────────────────────────────────────
+ALL_IMAGE_ASPECTS = [
+    "landscape",
+    "portrait",
+    "square",
+    "four-three",
+    "three-four",
+    "two-three",
+    "three-two",
+    "four-five",
+    "five-four",
+    "ultrawide",
+    "one-four",
+    "four-one",
+    "one-eight",
+    "eight-one",
+]
+
 IMAGE_BASE_MODELS = {
     # Gemini 3.0 Pro (GEM_PIX_2)
     "gemini-3.0-pro-image": "gemini-3.0-pro-image",
-    # Nano Banana 2.1, with the existing Gemini 3.1 alias retained.
+    # Nano Banana 2.1 (BELUGA)
     "gemini-3.1-flash-image": "gemini-3.1-flash-image",
+    "nano-banana-2.1": "gemini-3.1-flash-image",
+    # Nano Banana 2 Lite (HARBOR_SEAL)
     "gemini-3.1-flash-lite-image": "gemini-3.1-flash-lite-image",
+    "nano-banana-2-lite": "gemini-3.1-flash-lite-image",
+    # Nano Banana 3 (BELUGA_THINKING_MED)
+    "nano-banana-3": "nano-banana-3",
 }
 
 # ──────────────────────────────────────────────
@@ -32,12 +54,21 @@ IMAGE_BASE_MODELS = {
 # 支持 Gemini 原生格式 ("16:9") 和内部格式 ("landscape")
 # ──────────────────────────────────────────────
 ASPECT_RATIO_MAP = {
-    # Gemini 标准 ratio 格式
+    # Gemini / Flow 标准 ratio 格式 (14 种)
     "16:9": "landscape",
     "9:16": "portrait",
     "1:1": "square",
     "4:3": "four-three",
     "3:4": "three-four",
+    "2:3": "two-three",
+    "3:2": "three-two",
+    "4:5": "four-five",
+    "5:4": "five-four",
+    "21:9": "ultrawide",
+    "1:4": "one-four",
+    "4:1": "four-one",
+    "1:8": "one-eight",
+    "8:1": "eight-one",
     # 英文名直接映射
     "landscape": "landscape",
     "portrait": "portrait",
@@ -46,10 +77,29 @@ ASPECT_RATIO_MAP = {
     "three-four": "three-four",
     "four_three": "four-three",
     "three_four": "three-four",
+    "two-three": "two-three",
+    "three-two": "three-two",
+    "two_three": "two-three",
+    "three_two": "three-two",
+    "four-five": "four-five",
+    "five-four": "five-four",
+    "four_five": "four-five",
+    "five_four": "five-four",
+    "ultrawide": "ultrawide",
+    "21-9": "ultrawide",
+    "one-four": "one-four",
+    "four-one": "four-one",
+    "one_four": "one-four",
+    "four_one": "four-one",
+    "one-eight": "one-eight",
+    "eight-one": "eight-one",
+    "one_eight": "one-eight",
+    "eight_one": "eight-one",
     # 大写形式
     "LANDSCAPE": "landscape",
     "PORTRAIT": "portrait",
     "SQUARE": "square",
+    "ULTRAWIDE": "ultrawide",
 }
 
 # 每个基础模型支持的 aspectRatio 列表
@@ -62,16 +112,9 @@ MODEL_SUPPORTED_ASPECTS = {
         "four-three",
         "three-four",
     ],
-    "gemini-3.1-flash-image": [
-        "landscape",
-        "portrait",
-        "square",
-        "four-three",
-        "three-four",
-    ],
-    "gemini-3.1-flash-lite-image": [
-        "landscape", "portrait", "square", "four-three", "three-four",
-    ],
+    "gemini-3.1-flash-image": list(ALL_IMAGE_ASPECTS),
+    "gemini-3.1-flash-lite-image": list(ALL_IMAGE_ASPECTS),
+    "nano-banana-3": list(ALL_IMAGE_ASPECTS),
 }
 
 # 每个基础模型支持的 imageSize（分辨率）列表
@@ -79,6 +122,7 @@ MODEL_SUPPORTED_SIZES = {
     "gemini-3.0-pro-image": ["2k", "4k"],
     "gemini-3.1-flash-image": ["2k", "4k"],
     "gemini-3.1-flash-lite-image": ["2k", "4k"],
+    "nano-banana-3": ["2k", "4k"],
 }
 
 # imageSize 归一化映射
@@ -118,18 +162,37 @@ ASPECT_RATIO_FLOAT_MAP = {
     "square": 1.0,
     "four-three": 4 / 3,
     "three-four": 3 / 4,
+    "three-two": 3 / 2,
+    "two-three": 2 / 3,
+    "five-four": 5 / 4,
+    "four-five": 4 / 5,
+    "ultrawide": 21 / 9,
+    "four-one": 4.0,
+    "one-four": 0.25,
+    "eight-one": 8.0,
+    "one-eight": 0.125,
 }
 
 
 def _aspect_from_dimensions(
-    width: int, height: int, *, video_mode: bool = False
+    width: int,
+    height: int,
+    *,
+    video_mode: bool = False,
+    allowed_aspects: Optional[Any] = None,
 ) -> Optional[str]:
     if width <= 0 or height <= 0:
         return None
 
     ratio = width / height
+    candidates = ASPECT_RATIO_FLOAT_MAP.items()
+    if allowed_aspects:
+        allowed_set = set(allowed_aspects)
+        filtered = [(k, v) for k, v in candidates if k in allowed_set]
+        if filtered:
+            candidates = filtered
     inferred = min(
-        ASPECT_RATIO_FLOAT_MAP.items(),
+        candidates,
         key=lambda item: abs(ratio - item[1]),
     )[0]
 
@@ -142,6 +205,7 @@ def _infer_aspect_ratio_from_images(
     images: Any,
     *,
     video_mode: bool = False,
+    allowed_aspects: Optional[Any] = None,
 ) -> Optional[str]:
     if not isinstance(images, (list, tuple)):
         return None
@@ -169,7 +233,9 @@ def _infer_aspect_ratio_from_images(
         )
         return None
 
-    inferred = _aspect_from_dimensions(width, height, video_mode=video_mode)
+    inferred = _aspect_from_dimensions(
+        width, height, video_mode=video_mode, allowed_aspects=allowed_aspects
+    )
     if inferred:
         debug_logger.log_info(
             f"[MODEL_RESOLVER] 未显式指定 aspectRatio，已按参考图尺寸自动推断: {width}x{height} -> {inferred}"
@@ -412,7 +478,11 @@ VIDEO_BASE_MODELS = {
 }
 
 
-def _extract_generation_params(request) -> Tuple[Optional[str], Optional[str]]:
+def _extract_generation_params(
+    request,
+    *,
+    allowed_aspects: Optional[Any] = None,
+) -> Tuple[Optional[str], Optional[str]]:
     """从请求中提取 aspectRatio 和 imageSize 参数。
 
     优先级：
@@ -508,7 +578,7 @@ def _extract_generation_params(request) -> Tuple[Optional[str], Optional[str]]:
         except Exception:
             return None
 
-        return _aspect_from_dimensions(width, height)
+        return _aspect_from_dimensions(width, height, allowed_aspects=allowed_aspects)
 
     def _image_size_from_openai_quality(value: Any) -> Optional[str]:
         raw = _normalize_str(value)
@@ -658,19 +728,23 @@ def resolve_model_name(
     # ────── 图片模型解析 ──────
     if model in IMAGE_BASE_MODELS:
         base = IMAGE_BASE_MODELS[model]
+        supported_aspects = MODEL_SUPPORTED_ASPECTS.get(base, [])
         aspect_ratio, image_size = (
-            _extract_generation_params(request) if request else (None, None)
+            _extract_generation_params(request, allowed_aspects=supported_aspects)
+            if request
+            else (None, None)
         )
 
         if not aspect_ratio:
-            aspect_ratio = _infer_aspect_ratio_from_images(images)
+            aspect_ratio = _infer_aspect_ratio_from_images(
+                images, allowed_aspects=supported_aspects
+            )
 
         # 默认 aspect ratio
         if not aspect_ratio:
             aspect_ratio = DEFAULT_ASPECT
 
         # 检查支持的 aspect ratio
-        supported_aspects = MODEL_SUPPORTED_ASPECTS.get(base, [])
         if aspect_ratio not in supported_aspects and supported_aspects:
             debug_logger.log_warning(
                 f"[MODEL_RESOLVER] 模型 {base} 不支持 aspectRatio={aspect_ratio}，"
