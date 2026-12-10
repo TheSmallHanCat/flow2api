@@ -272,6 +272,7 @@ class LoadBalancer:
         enforce_concurrency_filter: bool = True,
         track_pending: bool = False,
         exclude_token_ids: Optional[Iterable[int]] = None,
+        preferred_token_id: Optional[int] = None,
     ) -> Optional[Token]:
         """
         Select a token using load-aware balancing
@@ -436,6 +437,10 @@ class LoadBalancer:
 
         # 配额冷却中的 token 排到最后（稳定排序，保持上面的顺序）
         available_tokens.sort(key=lambda item: 1 if item["quota_cooldown"] else 0)
+        if preferred_token_id is not None:
+            available_tokens.sort(
+                key=lambda item: 0 if item["token"].id == preferred_token_id else 1
+            )
 
         debug_logger.log_info("[LOAD_BALANCER] 候选Token负载:")
         for item in available_tokens:
