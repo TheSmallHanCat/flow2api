@@ -133,7 +133,7 @@ class ImageModelCatalogTests(unittest.TestCase):
                 for entry in MODEL_CONFIG.values()
                 if entry["type"] == "image"
             },
-            {"BELUGA", "HARBOR_SEAL", "GEM_PIX_2"},
+            {"BELUGA", "BELUGA_THINKING_MED", "HARBOR_SEAL", "GEM_PIX_2"},
         )
         for name in (
             "imagen-4.0-generate-preview-landscape",
@@ -154,6 +154,34 @@ class ImageModelCatalogTests(unittest.TestCase):
             model_config=MODEL_CONFIG,
         )
         self.assertEqual(resolved, "gemini-3.1-flash-lite-image-portrait-2k")
+
+    def test_nano_banana_3_family_and_alias(self):
+        prefix = "gemini-nano-banana-3-"
+        variants = {
+            name: entry
+            for name, entry in MODEL_CONFIG.items()
+            if name.startswith(prefix)
+        }
+        self.assertEqual(len(variants), 15)
+        for entry in variants.values():
+            self.assertEqual(entry["model_name"], "BELUGA_THINKING_MED")
+            self.assertTrue(entry["listed"])
+        openai = {entry["id"] for entry in _get_openai_model_catalog()}
+        gemini = _get_gemini_model_catalog()
+        self.assertTrue(set(variants) <= openai)
+        self.assertTrue(set(variants) <= set(gemini))
+        request = types.SimpleNamespace(
+            generationConfig=types.SimpleNamespace(
+                aspectRatio="1:1",
+                imageSize="2k",
+            )
+        )
+        resolved = resolve_model_name(
+            "gemini-nano-banana-3",
+            request=request,
+            model_config=MODEL_CONFIG,
+        )
+        self.assertEqual(resolved, "gemini-nano-banana-3-square-2k")
 
 
 class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):

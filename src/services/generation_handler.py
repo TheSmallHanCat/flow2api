@@ -1144,6 +1144,13 @@ def _apply_current_flow_model_catalog():
             lite_entry,
             "Nano Banana 2 Lite",
         )
+        nb3_entry = dict(entry)
+        nb3_entry["model_name"] = "BELUGA_THINKING_MED"
+        register(
+            model_id.replace("gemini-3.1-flash-image-", "gemini-nano-banana-3-", 1),
+            nb3_entry,
+            "Nano Banana 3",
+        )
 
     def t2v(model_key: str, aspect_ratio: str) -> Dict[str, Any]:
         return _make_t2v_config(

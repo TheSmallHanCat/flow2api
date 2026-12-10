@@ -25,6 +25,8 @@ IMAGE_BASE_MODELS = {
     # Nano Banana 2.1, with the existing Gemini 3.1 alias retained.
     "gemini-3.1-flash-image": "gemini-3.1-flash-image",
     "gemini-3.1-flash-lite-image": "gemini-3.1-flash-lite-image",
+    # Nano Banana 3 (BELUGA_THINKING_MED)
+    "gemini-nano-banana-3": "gemini-nano-banana-3",
 }
 
 # ──────────────────────────────────────────────
@@ -72,6 +74,9 @@ MODEL_SUPPORTED_ASPECTS = {
     "gemini-3.1-flash-lite-image": [
         "landscape", "portrait", "square", "four-three", "three-four",
     ],
+    "gemini-nano-banana-3": [
+        "landscape", "portrait", "square", "four-three", "three-four",
+    ],
 }
 
 # 每个基础模型支持的 imageSize（分辨率）列表
@@ -79,6 +84,7 @@ MODEL_SUPPORTED_SIZES = {
     "gemini-3.0-pro-image": ["2k", "4k"],
     "gemini-3.1-flash-image": ["2k", "4k"],
     "gemini-3.1-flash-lite-image": ["2k", "4k"],
+    "gemini-nano-banana-3": ["2k", "4k"],
 }
 
 # imageSize 归一化映射
