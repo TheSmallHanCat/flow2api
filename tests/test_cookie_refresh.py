@@ -131,8 +131,12 @@ class ProtocolCookieRefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plain_cookie_header_remains_supported(self):
         jar = _cookie_jar("OSID=session; SID=account")
-        self.assertEqual({c.name for c in jar}, {"OSID", "SID"})
-        self.assertTrue(all(not c.domain_specified for c in jar))
+        cookies = {c.name: c for c in jar}
+        self.assertEqual(set(cookies), {"OSID", "SID"})
+        self.assertEqual(cookies["OSID"].domain, "flow.google.com")
+        self.assertFalse(cookies["OSID"].domain_specified)
+        self.assertEqual(cookies["SID"].domain, ".google.com")
+        self.assertTrue(cookies["SID"].domain_specified)
 
     async def test_multiline_cookie_text_preserves_separate_names_and_values(self):
         for raw in (
@@ -1039,6 +1043,324 @@ class BrowserCookieRefreshTests(unittest.IsolatedAsyncioTestCase):
             "slot", resident
         )
         lock.release()
+
+
+class ProtocolCookieMaintenanceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db = Database(db_path=self.temp.name + "/flow.db")
+        await self.db.init_db()
+
+    async def asyncTearDown(self):
+        self.temp.cleanup()
+
+    async def test_protocol_login_rotates_google_cookies_and_ignores_rotate_errors(self):
+        jar = _cookie_jar(NEW_COOKIES)
+        lines = [
+            (
+                ("#HttpOnly_" if c.has_nonstandard_attr("HttpOnly") else "")
+                + CurlMorsel.from_cookiejar_cookie(c).to_curl_format()
+            ).encode()
+            for c in jar
+        ]
+        response = types.SimpleNamespace(
+            text=PAGE,
+            url="https://flow.google.com/projects",
+            status_code=200,
+            headers={},
+            infos={CurlInfo.COOKIELIST: lines},
+        )
+        for post_side_effect in (
+            AsyncMock(return_value=types.SimpleNamespace(status_code=200)),
+            AsyncMock(side_effect=RuntimeError("rotate temporary error")),
+        ):
+            session = MagicMock()
+            session.__aenter__.return_value = session
+            session.curl_options = {}
+            session.post = post_side_effect
+            session.get = AsyncMock(return_value=response)
+            with patch(
+                "src.services.protocol_login.AsyncSession", return_value=session
+            ):
+                result = await ProtocolLogin().login(COOKIES, email=EMAIL)
+            self.assertTrue(result["success"])
+            session.post.assert_awaited_once()
+            self.assertEqual(
+                session.post.call_args.args[0],
+                "https://accounts.google.com/RotateCookies",
+            )
+            self.assertEqual(
+                session.post.call_args.kwargs["data"],
+                '[000,"-0000000000000000000"]',
+            )
+
+    async def test_protocol_login_preserves_legacy_duplicates_without_leaking_to_rotate(self):
+        from curl_cffi import CurlOpt
+
+        jar = _cookie_jar("SID=account; OSID=dup-1")
+        lines = [
+            CurlMorsel.from_cookiejar_cookie(c).to_curl_format().encode() for c in jar
+        ]
+        response = types.SimpleNamespace(
+            text=PAGE,
+            url="https://flow.google.com/projects",
+            status_code=200,
+            headers={},
+            infos={CurlInfo.COOKIELIST: lines},
+        )
+        observed_curl_options_during_post = {}
+        observed_curl_options_during_get = {}
+        session = MagicMock()
+        session.__aenter__.return_value = session
+        session.curl_options = {}
+
+        async def fake_post(*args, **kwargs):
+            observed_curl_options_during_post.update(session.curl_options)
+            return types.SimpleNamespace(status_code=200)
+
+        async def fake_get(*args, **kwargs):
+            observed_curl_options_during_get.update(session.curl_options)
+            return response
+
+        session.post = AsyncMock(side_effect=fake_post)
+        session.get = AsyncMock(side_effect=fake_get)
+        with patch(
+            "src.services.protocol_login.AsyncSession", return_value=session
+        ):
+            result = await ProtocolLogin().login(
+                "SID=account; OSID=dup-1; OSID=dup-2", email=EMAIL
+            )
+        self.assertTrue(result["success"])
+        self.assertNotIn(CurlOpt.COOKIE, observed_curl_options_during_post)
+        self.assertEqual(observed_curl_options_during_get[CurlOpt.COOKIE], "OSID=dup-2")
+        self.assertEqual(
+            [
+                value
+                for name, value in cookie_pairs_for_url(result["google_cookies"])
+                if name == "OSID"
+            ],
+            ["dup-1", "dup-2"],
+        )
+
+    def test_cookie_mapping_matches_url_respects_implicit_host_only_without_flag(self):
+        payload = json.dumps(
+            [
+                {"name": "OSID", "value": "flow-only", "domain": "flow.google.com", "path": "/"},
+                {"name": "HOST_G", "value": "google-host", "domain": "google.com", "path": "/"},
+                {"name": "SID", "value": "dot-google", "domain": ".google.com", "path": "/"},
+            ]
+        )
+        pairs = dict(cookie_pairs_for_url(payload, "https://flow.google.com/projects"))
+        self.assertEqual(pairs.get("OSID"), "flow-only")
+        self.assertEqual(pairs.get("SID"), "dot-google")
+        self.assertNotIn("HOST_G", pairs)
+
+    def test_export_cookie_jar_preserves_samesite_with_uppercase_domain(self):
+        raw = json.dumps(
+            [
+                {
+                    "name": "OSID",
+                    "value": "session-old",
+                    "domain": "FLOW.GOOGLE.COM",
+                    "hostOnly": True,
+                    "path": "/",
+                    "sameSite": "Lax",
+                }
+            ]
+        )
+        jar = _cookie_jar(raw)
+        exported = json.loads(_export_cookie_jar(jar, raw))
+        self.assertEqual(exported[0]["sameSite"], "Lax")
+
+    async def test_persist_rotated_cookies_uses_cas_and_updates_st(self):
+        import hashlib
+
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-old",
+                at="flow-frontend-cookie",
+                email=EMAIL,
+                google_cookies=COOKIES,
+            )
+        )
+        flow = MagicMock()
+        flow.FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
+        flow.get_updated_flow_cookies.side_effect = (
+            lambda original: NEW_COOKIES if original == COOKIES else original
+        )
+        manager = TokenManager(self.db, flow)
+        token = await self.db.get_token(token_id)
+
+        persisted = await manager.persist_rotated_cookies(token)
+        self.assertEqual(persisted, NEW_COOKIES)
+        saved = await self.db.get_token(token_id)
+        self.assertEqual(saved.google_cookies, NEW_COOKIES)
+        self.assertEqual(
+            saved.st, "frontend-" + hashlib.sha256(NEW_COOKIES.encode()).hexdigest()[:32]
+        )
+
+        # Concurrent push changes DB cookies before CAS save -> must not overwrite
+        await self.db.update_token(token_id, google_cookies="external-push", st="external-st")
+        flow.get_updated_flow_cookies.side_effect = (
+            lambda original: NEW_COOKIES.replace("session-new", "stale-rot")
+            if original == NEW_COOKIES
+            else original
+        )
+        self.assertIsNone(await manager.persist_rotated_cookies(token))
+        self.assertEqual((await self.db.get_token(token_id)).google_cookies, "external-push")
+
+    async def test_ensure_valid_token_and_refresh_credits_persist_rotations(self):
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-old",
+                at="flow-frontend-cookie",
+                email=EMAIL,
+                google_cookies=COOKIES,
+                last_st_refresh_at=datetime.now(timezone.utc),
+                refresh_interval_minutes=120,
+            )
+        )
+        current = COOKIES
+        next_cookie = NEW_COOKIES
+        flow = MagicMock()
+        flow.FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
+        flow.get_request_fingerprint.return_value = None
+        flow.get_credits = AsyncMock(return_value={"credits": 99, "userPaygateTier": None})
+        flow.get_updated_flow_cookies.side_effect = (
+            lambda original: next_cookie if original == current else original
+        )
+        manager = TokenManager(self.db, flow)
+        token = await self.db.get_token(token_id)
+
+        valid = await manager.ensure_valid_token(token)
+        self.assertIsNotNone(valid)
+        self.assertEqual(valid.google_cookies, NEW_COOKIES)
+
+        current = NEW_COOKIES
+        next_cookie = NEW_COOKIES.replace("session-new", "session-credits")
+        await manager.refresh_credits(token_id)
+        self.assertEqual((await self.db.get_token(token_id)).google_cookies, next_cookie)
+
+    async def test_failure_does_not_advance_last_refresh_and_uses_backoff(self):
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-old",
+                at="flow-frontend-cookie",
+                email=EMAIL,
+                google_cookies=COOKIES,
+                refresh_interval_minutes=30,
+            )
+        )
+        old_refresh_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        await self.db.update_token(token_id, last_st_refresh_at=old_refresh_at)
+        flow = MagicMock()
+        flow.FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
+        flow.get_request_fingerprint.return_value = None
+        flow.proxy_manager = None
+        flow.st_to_at = AsyncMock(side_effect=TimeoutError("timed out"))
+        manager = TokenManager(self.db, flow)
+
+        with (
+            patch.object(
+                self.db,
+                "get_token_refresh_config",
+                AsyncMock(
+                    return_value=types.SimpleNamespace(
+                        enabled=True, refresh_interval_minutes=30
+                    )
+                ),
+            ),
+            patch(
+                "src.services.protocol_login.protocol_loginer.login",
+                AsyncMock(return_value={"success": False, "error": "timed out"}),
+            ) as login_mock,
+        ):
+            await manager.run_protocol_refresh_once()
+            self.assertEqual(login_mock.await_count, 1)
+            after_fail = await self.db.get_token(token_id)
+            self.assertEqual(
+                after_fail.last_st_refresh_at.replace(tzinfo=timezone.utc),
+                old_refresh_at,
+            )
+            # Immediate second tick should be skipped due to backoff
+            await manager.run_protocol_refresh_once()
+            self.assertEqual(login_mock.await_count, 1)
+
+        # Success clears backoff
+        await manager.mark_cookie_validated(token_id)
+        self.assertFalse(manager._is_in_refresh_backoff(token_id))
+
+    async def test_scheduler_refreshes_due_tokens_concurrently(self):
+        t1 = await self.db.add_token(
+            Token(
+                st="frontend-1",
+                at="flow-frontend-cookie",
+                email="one@example.com",
+                google_cookies=COOKIES,
+            )
+        )
+        t2 = await self.db.add_token(
+            Token(
+                st="frontend-2",
+                at="flow-frontend-cookie",
+                email="two@example.com",
+                google_cookies=COOKIES,
+            )
+        )
+        flow = MagicMock()
+        flow.FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
+        flow.proxy_manager = None
+        manager = TokenManager(self.db, flow)
+        started = []
+        both_started = asyncio.Event()
+
+        async def fake_refresh(token, now):
+            started.append(token.id)
+            if len(started) >= 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=1.0)
+
+        with (
+            patch.object(
+                self.db,
+                "get_token_refresh_config",
+                AsyncMock(
+                    return_value=types.SimpleNamespace(
+                        enabled=True, refresh_interval_minutes=30
+                    )
+                ),
+            ),
+            patch.object(manager, "_refresh_protocol_token", side_effect=fake_refresh),
+        ):
+            await asyncio.wait_for(manager.run_protocol_refresh_once(), timeout=2.0)
+
+        self.assertEqual(set(started), {t1, t2})
+
+    def test_no_restriction_samesite_and_psidrts_plain_header_scopes(self):
+        parsed_json = parse_browser_cookie_payload(
+            json.dumps(
+                [
+                    {
+                        "name": "__Secure-3PSID",
+                        "value": "val",
+                        "domain": ".google.com",
+                        "sameSite": "no_restriction",
+                    }
+                ]
+            )
+        )
+        self.assertEqual(parsed_json[0]["sameSite"], "None")
+
+        jar = _cookie_jar(
+            "OSID=flow-val; __Secure-1PSIDRTS=r1; __Secure-3PSIDRTS=r3"
+        )
+        cookies = {c.name: c for c in jar}
+        self.assertEqual(cookies["__Secure-1PSIDRTS"].domain, ".google.com")
+        self.assertTrue(cookies["__Secure-1PSIDRTS"].domain_specified)
+        self.assertEqual(cookies["__Secure-3PSIDRTS"].domain, ".google.com")
+        self.assertTrue(cookies["__Secure-3PSIDRTS"].domain_specified)
+        self.assertEqual(cookies["OSID"].domain, "flow.google.com")
+        self.assertFalse(cookies["OSID"].domain_specified)
 
 
 if __name__ == "__main__":

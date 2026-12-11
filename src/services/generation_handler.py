@@ -2099,6 +2099,11 @@ class GenerationHandler:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
                 yield self._create_error_response(error_msg, status_code=500)
             finally:
+                if token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
+                    try:
+                        await self.token_manager.persist_rotated_cookies(token)
+                    except Exception:
+                        pass
                 if pending_token_state.get("active") and token and self.load_balancer:
                     await self.load_balancer.release_pending(
                         token.id,

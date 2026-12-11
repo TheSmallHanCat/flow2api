@@ -89,7 +89,7 @@ class FlowCookieJar(CookieJar):
     def replace_snapshot(self, refreshed: CookieJar, response) -> None:
         before = {self._key(cookie): self._signature(cookie) for cookie in self}
         after = {self._key(cookie): self._signature(cookie) for cookie in refreshed}
-        headers = response.headers
+        headers = getattr(response, "headers", None) or {}
         set_cookies = (
             headers.get_list("set-cookie")
             if hasattr(headers, "get_list")

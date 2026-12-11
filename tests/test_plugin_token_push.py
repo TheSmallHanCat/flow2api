@@ -124,6 +124,63 @@ class PluginTokenPushTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(await self.db.get_all_tokens()), 1)
 
+    async def test_push_without_login_account_resolves_identity_and_updates_existing(
+        self,
+    ):
+        with patch.object(
+            self.manager,
+            "detect_account_identity",
+            AsyncMock(
+                return_value={
+                    "email": "account@example.com",
+                    "google_cookies": "OSID=rotated-session; SID=account",
+                    "st": "frontend-rotated",
+                }
+            ),
+        ) as detect_mock:
+            response = await self.http.post(
+                "/api/plugin/update-token",
+                json={
+                    "google_cookies": "OSID=rotated-session; SID=account",
+                    "protocol_mode": "protocol",
+                },
+                headers={"Authorization": "Bearer connection-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["action"], "updated")
+        detect_mock.assert_awaited_once()
+        tokens = await self.db.get_all_tokens()
+        self.assertEqual(len(tokens), 1)
+        self.assertEqual(tokens[0].google_cookies, "OSID=rotated-session; SID=account")
+
+    async def test_admin_update_token_persists_rotated_cookies_and_st(self):
+        import hashlib
+
+        admin.active_admin_tokens.add("admin-test-token")
+        try:
+            self.flow.st_to_at.return_value = {
+                "access_token": "flow-frontend-cookie",
+                "expires": "2026-12-01T00:00:00Z",
+                "google_cookies": "OSID=rotated-admin; SID=account",
+            }
+            await self.db.update_token(self.token_id, st="frontend-old")
+            response = await self.http.put(
+                f"/api/tokens/{self.token_id}",
+                json={"google_cookies": "OSID=input-admin; SID=account"},
+                headers={"Authorization": "Bearer admin-test-token"},
+            )
+            self.assertEqual(response.status_code, 200)
+            updated = await self.db.get_token(self.token_id)
+            self.assertEqual(updated.google_cookies, "OSID=rotated-admin; SID=account")
+            self.assertEqual(
+                updated.st,
+                "frontend-"
+                + hashlib.sha256(b"OSID=rotated-admin; SID=account").hexdigest()[:32],
+            )
+        finally:
+            admin.active_admin_tokens.discard("admin-test-token")
+
 
 if __name__ == "__main__":
     unittest.main()
