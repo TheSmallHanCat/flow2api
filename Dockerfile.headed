@@ -17,11 +17,15 @@ RUN apt-get update \
         xvfb \
     && rm -rf /var/lib/apt/lists/*
 
-# 在镜像构建阶段预装 Playwright Chromium，供 personal/browser 模式复用
+# 在镜像构建阶段安装 Python 依赖，并按需预装 Playwright Chromium（CI PR 可跳过大体积浏览器下载）
 COPY requirements.txt ./
+RUN pip install --no-cache-dir --root-user-action=ignore -r requirements.txt
 
-RUN pip install --no-cache-dir --root-user-action=ignore -r requirements.txt \
-    && python -m playwright install --with-deps chromium
+ARG INSTALL_PLAYWRIGHT_BROWSERS=true
+RUN if [ "$INSTALL_PLAYWRIGHT_BROWSERS" = "true" ]; then \
+        OPENSSL_armcap=0 NODE_OPTIONS="--jitless" python -m playwright install --with-deps chromium \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 COPY . .
 COPY docker/entrypoint.headed.sh /usr/local/bin/entrypoint.headed.sh
