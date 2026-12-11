@@ -115,8 +115,8 @@ class CatalogI18nAndFileCachePerfTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r3.status_code, 200)
-        self.assertEqual(len(r1.json()["data"]), 13)
-        self.assertEqual(len(r2.json()["models"]), 13)
+        self.assertEqual(len(r1.json()["data"]), 15)
+        self.assertEqual(len(r2.json()["models"]), 15)
         self.assertEqual(len(r1.json()["data"]), len(routes._get_openai_model_catalog()))
         self.assertEqual(len(r2.json()["models"]), len(routes._get_gemini_model_catalog()))
 
@@ -182,6 +182,70 @@ class CatalogI18nAndFileCachePerfTests(unittest.IsolatedAsyncioTestCase):
                 model_config=MODEL_CONFIG,
             ),
             "gemini-3.1-flash-image-ultrawide-4k",
+        )
+        self.assertEqual(
+            resolve_model_name("nano-banana-3", model_config=MODEL_CONFIG),
+            "gemini-3.1-flash-image-thinking-medium-landscape",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "nano-banana-3",
+                types.SimpleNamespace(
+                    generationConfig=types.SimpleNamespace(
+                        aspectRatio="21:9",
+                        imageSize="4K",
+                        thinkingConfig=types.SimpleNamespace(thinkingLevel="HIGH"),
+                    )
+                ),
+                model_config=MODEL_CONFIG,
+            ),
+            "gemini-3.1-flash-image-thinking-high-ultrawide-4k",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "nano-banana-3",
+                types.SimpleNamespace(
+                    generationConfig=types.SimpleNamespace(
+                        thinkingConfig=types.SimpleNamespace(thinkingLevel="low"),
+                    )
+                ),
+                model_config=MODEL_CONFIG,
+            ),
+            "gemini-3.1-flash-image-thinking-low-landscape",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "nano-banana-3",
+                types.SimpleNamespace(
+                    generationConfig=types.SimpleNamespace(
+                        thinkingConfig=types.SimpleNamespace(thinkingLevel="minimal"),
+                    )
+                ),
+                model_config=MODEL_CONFIG,
+            ),
+            "gemini-3.1-flash-image-landscape",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "gemini-3.0-pro-image",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="9:16", imageSize="2K")),
+                model_config=MODEL_CONFIG,
+            ),
+            "gemini-3.0-pro-image-portrait-2k",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "veo-3.1-quality",
+                types.SimpleNamespace(
+                    generationConfig=types.SimpleNamespace(
+                        aspectRatio="9:16",
+                        imageSize="4k",
+                        videoConfig=types.SimpleNamespace(durationSeconds=6),
+                    )
+                ),
+                model_config=MODEL_CONFIG,
+            ),
+            "veo_3_1_t2v_portrait_6s_4k",
         )
 
         self.assertEqual(translate_message("Invalid API key", "zh-CN"), "API Key 无效")

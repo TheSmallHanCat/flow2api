@@ -26,7 +26,7 @@ IMAGE_BASE_MODELS = {
     # Nano Banana 2.1, with the existing Gemini 3.1 alias retained.
     "gemini-3.1-flash-image": "gemini-3.1-flash-image",
     "nano-banana-2.1": "gemini-3.1-flash-image",
-    "nano-banana-3": "gemini-3.1-flash-image",
+    "nano-banana-3": "gemini-3.1-flash-image-thinking-medium",
     "gemini-3.1-flash-lite-image": "gemini-3.1-flash-lite-image",
     "nano-banana-2-lite": "gemini-3.1-flash-lite-image",
     # Thinking variants (BELUGA_THINKING_LOW / MED / HIGH)
@@ -864,7 +864,7 @@ def _resolve_canonical_video_model(
     model_config: Optional[Dict[str, Any]],
     images: Any,
 ) -> Optional[str]:
-    aspect_ratio, _ = _extract_generation_params(request) if request else (None, None)
+    aspect_ratio, image_size = _extract_generation_params(request) if request else (None, None)
     if aspect_ratio not in ("landscape", "portrait"):
         aspect_ratio = _infer_aspect_ratio_from_images(images, video_mode=True)
     if aspect_ratio not in ("landscape", "portrait"):
@@ -890,18 +890,29 @@ def _resolve_canonical_video_model(
         img_count = len(images) if isinstance(images, (list, tuple)) else 0
         if img_count >= 3 and family in ("fast", "lite"):
             candidate = f"veo-3.1-{family}-r2v-8s-{aspect_ratio}"
-        elif img_count >= 1:
-            if seconds in (4, 6):
-                candidate = f"veo-3.1-{family}-i2v-{seconds}s-{aspect_ratio}"
-            else:
-                default_i2v = _VEO_DEFAULT_I2V_MAP[family][aspect_ratio]
-                if not model_config or default_i2v in model_config:
-                    candidate = default_i2v
-                else:
-                    candidate = f"veo-3.1-{family}-i2v-6s-{aspect_ratio}"
-        else:
+        elif family == "quality" and image_size in ("1080p", "4k"):
             dur = seconds if seconds in (4, 6, 8) else 8
-            candidate = f"veo-3.1-{family}-{dur}s-{aspect_ratio}"
+            orient_part = "_portrait" if aspect_ratio == "portrait" else ""
+            sized_key = (
+                f"veo_3_1_i2v_s{orient_part}_{dur}s_{image_size}"
+                if img_count >= 1
+                else f"veo_3_1_t2v{orient_part}_{dur}s_{image_size}"
+            )
+            if not model_config or sized_key in model_config:
+                candidate = sized_key
+        if candidate is None:
+            if img_count >= 1:
+                if seconds in (4, 6):
+                    candidate = f"veo-3.1-{family}-i2v-{seconds}s-{aspect_ratio}"
+                else:
+                    default_i2v = _VEO_DEFAULT_I2V_MAP[family][aspect_ratio]
+                    if not model_config or default_i2v in model_config:
+                        candidate = default_i2v
+                    else:
+                        candidate = f"veo-3.1-{family}-i2v-6s-{aspect_ratio}"
+            else:
+                dur = seconds if seconds in (4, 6, 8) else 8
+                candidate = f"veo-3.1-{family}-{dur}s-{aspect_ratio}"
 
     if candidate and (not model_config or candidate in model_config):
         debug_logger.log_info(
@@ -941,6 +952,16 @@ def resolve_model_name(
     # ────── 图片模型解析 ──────
     if model in IMAGE_BASE_MODELS:
         base = IMAGE_BASE_MODELS[model]
+        if model == "nano-banana-3":
+            think = extras.get("thinking_level")
+            think_map = {
+                "minimal": "gemini-3.1-flash-image",
+                "low": "gemini-3.1-flash-image-thinking-low",
+                "medium": "gemini-3.1-flash-image-thinking-medium",
+                "high": "gemini-3.1-flash-image-thinking-high",
+            }
+            if think in think_map:
+                base = think_map[think]
         aspect_ratio, image_size = (
             _extract_generation_params(request) if request else (None, None)
         )

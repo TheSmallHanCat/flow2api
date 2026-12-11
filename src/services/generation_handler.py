@@ -1223,6 +1223,16 @@ def _apply_current_flow_model_catalog():
     )
 
     register(
+        "nano-banana-3",
+        {
+            "type": "image",
+            "model_name": "BELUGA_THINKING_MED",
+            "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+        },
+        "Nano Banana 3",
+        listed=True,
+    )
+    register(
         "gemini-3.1-flash-image",
         {
             "type": "image",
@@ -1240,6 +1250,16 @@ def _apply_current_flow_model_catalog():
             "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
         },
         "Nano Banana 2 Lite",
+        listed=True,
+    )
+    register(
+        "gemini-3.0-pro-image",
+        {
+            "type": "image",
+            "model_name": "GEM_PIX_2",
+            "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+        },
+        "Nano Banana Pro",
         listed=True,
     )
     register(

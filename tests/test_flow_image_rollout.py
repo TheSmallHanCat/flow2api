@@ -121,10 +121,14 @@ class ImageModelCatalogTests(unittest.TestCase):
             self.assertFalse(counterpart["listed"])
         openai = {entry["id"] for entry in _get_openai_model_catalog()}
         gemini = _get_gemini_model_catalog()
+        self.assertIn("nano-banana-3", openai)
         self.assertIn("gemini-3.1-flash-image", openai)
         self.assertIn("gemini-3.1-flash-lite-image", openai)
+        self.assertIn("gemini-3.0-pro-image", openai)
+        self.assertIn("nano-banana-3", gemini)
         self.assertIn("gemini-3.1-flash-image", gemini)
         self.assertIn("gemini-3.1-flash-lite-image", gemini)
+        self.assertIn("gemini-3.0-pro-image", gemini)
         self.assertTrue((set(primary) | set(lite)).isdisjoint(openai))
         self.assertTrue((set(primary) | set(lite)).isdisjoint(set(gemini)))
         self.assertEqual(
