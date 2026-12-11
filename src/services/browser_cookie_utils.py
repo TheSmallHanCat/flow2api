@@ -41,6 +41,22 @@ GOOGLE_ACCOUNT_COOKIE_NAMES = frozenset(
         "__Secure-3PSID",
     }
 )
+GOOGLE_DOMAIN_COOKIE_NAMES = GOOGLE_ACCOUNT_COOKIE_NAMES | frozenset(
+    {
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDRTS",
+        "__Secure-3PSIDRTS",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+        "SIDCC",
+        "NID",
+        "AEC",
+        "1P_JAR",
+    }
+)
 _SAFE_COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
@@ -81,7 +97,7 @@ def _normalize_same_site(value: Any) -> Optional[str]:
     raw = str(value or "").strip().lower()
     if raw == "strict":
         return "Strict"
-    if raw == "none":
+    if raw in {"none", "no_restriction"}:
         return "None"
     if raw == "lax":
         return "Lax"
@@ -189,13 +205,18 @@ def parse_browser_cookie_payload(
         cookie: Dict[str, Any] = {
             "name": cookie_name,
             "value": value.strip(),
-            "url": default_url,
             "path": "/",
             "secure": default_url.startswith("https://"),
         }
+        if cookie_name in GOOGLE_DOMAIN_COOKIE_NAMES:
+            cookie["domain"] = ".google.com"
+        else:
+            cookie["url"] = default_url
         if cookie_name.startswith("__Secure-") or cookie_name.startswith("__Host-"):
             cookie["secure"] = True
         if cookie_name.startswith("__Host-"):
+            cookie.pop("domain", None)
+            cookie["url"] = default_url
             cookie["path"] = "/"
         cookies.append(cookie)
     return cookies
@@ -374,7 +395,11 @@ def _cookie_mapping_matches_url(cookie: Dict[str, Any], target_url: str) -> bool
         return False
 
     domain = str(cookie.get("domain") or "").strip().lower()
-    host_only = bool(cookie.get("hostOnly"))
+    raw_host_only = cookie.get("hostOnly")
+    if raw_host_only is None:
+        host_only = not domain.startswith(".")
+    else:
+        host_only = bool(raw_host_only)
     if domain:
         normalized_domain = domain.lstrip(".")
         if host_only:

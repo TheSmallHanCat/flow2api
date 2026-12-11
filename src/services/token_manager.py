@@ -27,6 +27,8 @@ class TokenManager:
         self._refresh_futures: dict[int, asyncio.Task] = {}
         self._at_validation_cache: dict[int, float] = {}
         self._last_at_refresh_error: dict[int, str] = {}
+        self._refresh_failure_streaks: dict[int, int] = {}
+        self._refresh_failure_backoff_until: dict[int, float] = {}
         self._protocol_refresher_task: Optional[asyncio.Task] = None
 
     async def _get_token_lock(
@@ -139,6 +141,19 @@ class TokenManager:
         expires_at = float(self._at_validation_cache.get(int(token_id), 0.0) or 0.0)
         if expires_at <= time.monotonic():
             self._clear_at_validation_cache(token_id)
+            return False
+        return True
+
+    def _clear_refresh_failure_backoff(self, token_id: int) -> None:
+        key = int(token_id)
+        self._refresh_failure_streaks.pop(key, None)
+        self._refresh_failure_backoff_until.pop(key, None)
+
+    def _is_in_refresh_backoff(self, token_id: int) -> bool:
+        key = int(token_id)
+        until = float(self._refresh_failure_backoff_until.get(key, 0.0) or 0.0)
+        if until <= time.monotonic():
+            self._refresh_failure_backoff_until.pop(key, None)
             return False
         return True
 
@@ -344,6 +359,7 @@ class TokenManager:
                 pass
         self._refresh_locks.pop(token_id, None)
         self._project_locks.pop(token_id, None)
+        self._clear_refresh_failure_backoff(token_id)
 
         if config.captcha_method == "personal" and project_ids:
             try:
@@ -589,7 +605,9 @@ class TokenManager:
         当用户编辑保存token时，如果token未过期，自动清空429禁用状态
         """
         update_fields = {}
-        credential_updated = any(value is not None for value in (st, at, at_expires))
+        credential_updated = any(
+            value is not None for value in (st, at, at_expires, google_cookies)
+        )
 
         if st is not None:
             update_fields["st"] = st
@@ -672,6 +690,8 @@ class TokenManager:
         if update_fields:
             if credential_updated:
                 self._clear_at_validation_cache(token_id)
+            if google_cookies is not None:
+                self._clear_refresh_failure_backoff(token_id)
             await self.db.update_token(token_id, **update_fields)
 
     # ========== AT自动刷新逻辑 (核心) ==========
@@ -749,6 +769,7 @@ class TokenManager:
                     credits=credits_result.get("credits", 0),
                     user_paygate_tier=credits_result.get("userPaygateTier"),
                 )
+                await self.persist_rotated_cookies(token)
                 self._mark_at_valid(token.id)
                 return await self.db.get_token(token.id) or token
             except Exception as e:
@@ -1044,6 +1065,47 @@ class TokenManager:
             "st": session_token,
         }
 
+    async def persist_rotated_cookies(
+        self, token: Optional[Token], original_cookies: Optional[str] = None
+    ) -> Optional[str]:
+        """Persist rotated Flow/Google cookies from the current async context via CAS."""
+        if not token or not getattr(token, "id", None):
+            return None
+        base_cookies = str(
+            original_cookies
+            if original_cookies is not None
+            else (getattr(token, "google_cookies", "") or "")
+        ).strip()
+        if not base_cookies:
+            return None
+        latest_cookies = self._latest_google_cookies(base_cookies).strip()
+        if not latest_cookies or latest_cookies == base_cookies:
+            return None
+        try:
+            from .browser_cookie_utils import validate_flow_cookie_storage
+
+            validate_flow_cookie_storage(latest_cookies)
+            updates: Dict[str, Any] = {"google_cookies": latest_cookies}
+            current_st = str(getattr(token, "st", "") or "").strip()
+            if not current_st or current_st.startswith("frontend-"):
+                updates["st"] = (
+                    "frontend-"
+                    + hashlib.sha256(latest_cookies.encode("utf-8")).hexdigest()[:32]
+                )
+            saved = await self.db.update_token_if_cookie_matches(
+                int(token.id), base_cookies, **updates
+            )
+            if saved:
+                token.google_cookies = latest_cookies
+                if "st" in updates:
+                    token.st = updates["st"]
+                return latest_cookies
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[COOKIE_PERSIST] Token {getattr(token, 'id', '?')}: 保存轮换 Cookie 失败 - {exc}"
+            )
+        return None
+
     async def mark_cookie_validated(
         self, token_id: int, email: Optional[str] = None
     ) -> None:
@@ -1057,6 +1119,7 @@ class TokenManager:
             updates["email"] = normalized_email
             updates["login_account"] = normalized_email
         await self.db.update_token(token_id, **updates)
+        self._clear_refresh_failure_backoff(token_id)
         self._mark_at_valid(token_id)
 
     async def _save_refreshed_cookies(
@@ -1124,6 +1187,7 @@ class TokenManager:
         if not saved:
             raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
         self._mark_at_valid(token_id)
+        self._clear_refresh_failure_backoff(token_id)
         self._last_at_refresh_error.pop(token_id, None)
         record_token_refresh("st", "success")
         debug_logger.log_info(f"[COOKIE_REFRESH] Token {token_id}: Cookie 刷新并验证成功")
@@ -1132,9 +1196,16 @@ class TokenManager:
     async def _record_cookie_refresh_failure(self, token: Token, error: str) -> None:
         await self.db.update_token_if_cookie_matches(
             token.id, token.google_cookies,
-            last_st_refresh_at=datetime.now(timezone.utc),
             last_st_refresh_result=error,
         )
+        token_id = int(token.id)
+        streak = self._refresh_failure_streaks.get(token_id, 0) + 1
+        self._refresh_failure_streaks[token_id] = streak
+        interval_seconds = (
+            self._normalize_refresh_interval(token.refresh_interval_minutes) * 60
+        )
+        delay_seconds = min(interval_seconds, 60 * (2 ** min(streak - 1, 4)))
+        self._refresh_failure_backoff_until[token_id] = time.monotonic() + delay_seconds
         record_token_refresh("st", "failure")
 
     async def _try_protocol_refresh_st(
@@ -1235,11 +1306,14 @@ class TokenManager:
 
         tokens = await self.db.get_active_tokens()
         now = datetime.now(timezone.utc)
+        due_tokens: List[Token] = []
         for token in tokens:
             try:
                 if not token.auto_refresh_enabled:
                     continue
                 if not (token.google_cookies or "").strip():
+                    continue
+                if token.id is not None and self._is_in_refresh_backoff(int(token.id)):
                     continue
 
                 interval_minutes = (
@@ -1254,11 +1328,27 @@ class TokenManager:
                 ):
                     continue
 
-                await self._refresh_protocol_token(token, now)
+                due_tokens.append(token)
             except Exception as e:
                 debug_logger.log_error(
-                    f"[PROTOCOL_REFRESH] Token {getattr(token, 'id', '?')}: 后台刷新异常 - {e}"
+                    f"[PROTOCOL_REFRESH] Token {getattr(token, 'id', '?')}: 后台刷新调度异常 - {e}"
                 )
+
+        if not due_tokens:
+            return
+
+        semaphore = asyncio.Semaphore(5)
+
+        async def _run_one(target: Token) -> None:
+            async with semaphore:
+                try:
+                    await self._refresh_protocol_token(target, now)
+                except Exception as e:
+                    debug_logger.log_error(
+                        f"[PROTOCOL_REFRESH] Token {getattr(target, 'id', '?')}: 后台刷新异常 - {e}"
+                    )
+
+        await asyncio.gather(*(_run_one(target) for target in due_tokens))
 
     async def _protocol_refresh_loop(self) -> None:
         while True:
@@ -1311,12 +1401,16 @@ class TokenManager:
 
             try:
                 project_pool_size = self._get_project_pool_size()
+                created_project = False
                 while len(projects) < project_pool_size:
                     new_project = await self._create_project_for_token(
                         token, len(projects) + 1
                     )
                     projects.append(new_project)
                     projects = self._sort_projects(projects)
+                    created_project = True
+                if created_project:
+                    await self.persist_rotated_cookies(token)
 
                 selectable_projects = projects[:project_pool_size]
                 selected_project = self._select_next_project(token, selectable_projects)
@@ -1474,6 +1568,7 @@ class TokenManager:
                 credits=credits,
                 user_paygate_tier=user_paygate_tier,
             )
+            await self.persist_rotated_cookies(token)
 
             return credits
         except Exception as e:
