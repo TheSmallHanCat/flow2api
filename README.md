@@ -29,565 +29,159 @@
 
 ## ✨ 核心特性
 
-- 🎨 **文生图** / **图生图**
-- 🎬 **文生视频** / **图生视频**
-- 🎞️ **首尾帧视频**
-- 🔄 **Cookie 自动刷新** - 定时刷新完整 Google/Flow Cookie 并验证登录态，支持 browser/personal 浏览器兜底；登录失效后需重新同步 Cookie
-- 📊 **余额显示** - 实时查询和显示 VideoFX Credits
-- 🚀 **负载均衡** - 多 Token 轮询和并发控制
-- 🌐 **代理支持** - 支持 HTTP/SOCKS5 代理
-- 📱 **Web 管理界面** - 直观的 Token 和配置管理
-- 🎨 **图片生成连续对话**
-- 🧩 **Gemini 官方请求体兼容** - 支持 `generateContent` / `streamGenerateContent`、`systemInstruction`、`contents.parts.text/inlineData/fileData`
-- ✅ **Gemini 官方格式已实测出图** - 已使用真实 Token 验证 `/models/{model}:generateContent` 可正常返回官方 `candidates[].content.parts[].inlineData`
+- 🎨 **全规格图像生成** - 支持全部 **14 种宽高比** 与 **1K / 原生 2K（失败或 Free 自动回退 `SPrCad`） / 4K / 8K（`LcEY2c` 异步放大）**，支持多轮连续对话生图/改图
+- 🧠 **Thinking 与交互式局部编辑** - 支持 `BELUGA_THINKING_{LOW,MED,HIGH}`、`thinkingConfig.thinkingLevel` 与 6 类 `SegmentEdit`（`prompt` / `remove` / `isolate` / `preserve` / `color` / `move`）
+- 🧩 **Flow 高级图像工具** - 支持对象分割（`CsdYNb`）、图像拆图层（`b7qELb`）及分层 SVG 生成/读取（`NY6MHc` / `IeYTke`）
+- 🎬 **视频生成与原生续写** - 支持 Veo 3.1（T2V / I2V / 首尾帧 / R2V 多参考图 / Extend）与 Omni 1.2 Flash（3–15 秒文生/图生 + 3–10 秒原生音画续写并自动绑定源账号与 `project_id`）
+- 🔌 **双协议对外兼容** - 主推官方 **Gemini `generateContent` / `streamGenerateContent`** 标准格式（含 `responseMimeType: "image/svg+xml"`），同时兼容 **OpenAI `/v1/chat/completions`** 与 `/v1/flow/images/*` REST 接口
+- 🔄 **协议级账号与 Cookie 维护** - 定时刷新并校验完整 Google/Flow Cookie（支持 `hostOnly` 与双端域作用域、`browser/personal` 兜底），支持 `Free / Plus / Ult / Ultra (TIER1P5)` 分级调度、VideoFX Credits 实时查询与负载均衡
+- 📱 **双语管理台 & 运维监控** - 内置简体中文 / English Web 管理后台（默认 `admin/admin`）、模型测试页 `/test`、代理支持、`/health` 健康检查与 `/metrics` Prometheus 指标
 
 ## 🚀 快速开始
 
-### 前置要求
+### 验证码准备
 
-- Docker 和 Docker Compose（推荐）
-- 或 Python 3.8+
-
-- 由于 Flow 增加了额外的验证码，你可以自行选择使用浏览器打码或第三方打码：
-  - 注册 [YesCaptcha](https://yescaptcha.com/i/13Xd8K) 并获取 API Key，填入系统配置页面的 `YesCaptcha API 密钥`。
-  - 注册 [CapSolver](https://dashboard.capsolver.com/passport/register?inviteCode=z95yVf1HvixI) 并获取 API Key，填入系统配置页面的 `CapSolver API 密钥`。
-  - 注册 [Captcha.run](https://captcha.run/sso?inviter=36179602-dbd1-4227-8ec8-98f8c0170c59) 并获取 API Key，填入系统配置页面的 `Captcha.run API 密钥`。
-  - 注册 [2Captcha](https://2captcha.com/auth/register/?from=24953866) 并获取 API Key，填入系统配置页面的 `2Captcha API 密钥`。
-- YesCaptcha 支持在管理页切换 `type`：`RecaptchaV3TaskProxyless`、`RecaptchaV3TaskProxylessM1`、`RecaptchaV3TaskProxylessM1S7`、`RecaptchaV3TaskProxylessM1S9`；当前默认推荐 `M1S9`，S7/S9 会强制提交 `minScore` 0.7/0.9。
-- 默认 `docker-compose.yml` 建议搭配第三方打码（yescaptcha/captcharun/twocaptcha/capmonster/ezcaptcha/capsolver）。
-如需 Docker 内有头打码（browser/personal），请使用下方 `docker-compose.headed.yml`。
-
-- 自动推送新版 Flow 登录态的浏览器扩展：[Flow2API-Token-Updater](https://github.com/TheSmallHanCat/Flow2API-Token-Updater)。
+- **第三方打码**（推荐搭配标准镜像）：[YesCaptcha](https://yescaptcha.com/i/13Xd8K)（支持 `RecaptchaV3TaskProxyless` / `M1` / `M1S7` / `M1S9`，默认推荐 `M1S9`）、[CapSolver](https://dashboard.capsolver.com/passport/register?inviteCode=z95yVf1HvixI)、[Captcha.run](https://captcha.run/sso?inviter=36179602-dbd1-4227-8ec8-98f8c0170c59)、[2Captcha](https://2captcha.com/auth/register/?from=24953866)
+- **浏览器打码**：设置 `browser` / `personal` 模式即可本地过验证；Cookie 同步扩展：[Flow2API-Token-Updater](https://github.com/TheSmallHanCat/Flow2API-Token-Updater)
 
 ### 方式一：Docker 部署（推荐）
 
-#### 标准模式（不使用代理）
-
 ```bash
-# 克隆项目
 git clone https://github.com/TheSmallHanCat/flow2api.git
 cd flow2api
 
-# 启动服务
+# 标准模式（搭配第三方打码）
 docker-compose up -d
 
-# 查看日志
-docker-compose logs -f
-```
-
-> 说明：Compose 已默认挂载 `./tmp:/app/tmp`。如果把缓存超时设为 `0`，语义是“不自动过期删除”；若希望容器重建后仍保留缓存文件，也需要保留这个 `tmp` 挂载。
-
-#### WARP 模式（使用代理）
-
-```bash
-# 使用 WARP 代理启动
+# WARP 代理模式
 docker-compose -f docker-compose.proxy.yml up -d
 
-# 查看日志
-docker-compose -f docker-compose.proxy.yml logs -f
-```
-
-#### Docker 有头打码模式（browser / personal）
-
-> 适用于你有虚拟化桌面需求、希望在容器里启用有头浏览器打码的场景。  
-> 该模式默认启动 `Xvfb + Fluxbox` 实现容器内部可视化，并设置 `ALLOW_DOCKER_HEADED_CAPTCHA=true`。  
-> 仅开放应用端口，不提供任何远程桌面连接端口。
-> `personal` 内置浏览器现在默认按有头模式启动；如需临时切回无头，可额外设置环境变量 `PERSONAL_BROWSER_HEADLESS=true`。
-
-```bash
-# 启动有头模式（首次建议带 --build）
+# 容器内有头打码模式（browser / personal，自带 Xvfb + Fluxbox，支持 INSTALL_PLAYWRIGHT_BROWSERS=true|false）
 docker compose -f docker-compose.headed.yml up -d --build
-
-# 查看日志
-docker compose -f docker-compose.headed.yml logs -f
 ```
 
-- API 端口：`8000`
-- 进入管理后台后，将验证码方式设为 `browser` 或 `personal`
+> 默认挂载 `./tmp:/app/tmp`；缓存超时设为 `0` 表示“不自动过期删除”。有头模式下可通过 `PERSONAL_BROWSER_HEADLESS=true` 临时切回无头。
 
-### 方式二：本地部署
+### 方式二：本地 Python 部署
 
 ```bash
-# 克隆项目
 git clone https://github.com/TheSmallHanCat/flow2api.git
 cd flow2api
-
-# 创建虚拟环境
-python -m venv venv
-
-# 激活虚拟环境
-# Windows
-venv\Scripts\activate
-# Linux/Mac
-source venv/bin/activate
-
-# 安装依赖
+python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-
-# 启动服务
 python main.py
 ```
 
-### 首次访问
-
-服务启动后,访问管理后台: **http://localhost:8000**,首次登录后请立即修改密码!
-
-- **用户名**: `admin`
-- **密码**: `admin`
-
-## 📈 监控接口
-
-- `GET /health`：公开健康检查，返回服务是否存活、活跃 Token 数、即将过期 Token 数、已过期 Token 数、429 禁用数等摘要
-- `GET /metrics`：Prometheus 指标接口
-- `GET /api/tokens`：管理接口，返回 `at_expires`、`at_expired`、`at_expiring_within_1h`、`ban_reason`、`consecutive_error_count` 等 Token 状态
-
-Prometheus 可直接抓 `/metrics`。如果部署到 Kubernetes，建议只在集群内抓取，并在 Ingress/Gateway 层单独限制 `/metrics` 的外部访问。
-
-### 模型测试页面
-
-访问 **http://localhost:8000/test** 可打开内置的模型测试页面，支持：
-
-- 按分类浏览所有可用模型（图片生成、文/图生视频、多图视频、视频放大等）
-- 输入提示词一键测试，流式显示生成进度
-- 图生图 / 图生视频场景支持上传图片
-- 生成完成后直接预览图片或视频
-
-## 🌐 界面语言 / Interface language
-
-登录页、管理后台和模型测试页均支持 **简体中文 / English**。使用页面右上角的语言选择器切换；首次访问会匹配浏览器语言，手动选择后保存在当前浏览器，跨页面及重新访问时继续生效。切换语言不会刷新页面，也不会清空表单、上传图片或中断生成任务。
-
-The sign-in page, admin console, and model tester support **Simplified Chinese and English**. Use the language selector in the top-right corner. The initial language follows your browser, and your selection is saved locally. Switching languages preserves form inputs, uploaded images, and active generation tasks.
-
-浏览器验证码扩展的设置页也提供中英文切换，偏好保存在扩展本地存储中，切换时保留未保存的配置。The captcha extension's settings page also supports both languages and stores its preference separately, preserving unsaved settings when switching.
-
-管理接口的提示和错误支持 `Accept-Language: zh-CN` / `Accept-Language: en`，并返回 `Content-Language`。未支持的语言回退至简体中文。账号信息、提示词、生成内容、日志原文和未知的上游错误保持原样；生成结果及 SSE 流不会经过翻译。
-
-API messages and errors honor `Accept-Language: zh-CN` or `Accept-Language: en` and return `Content-Language`. Unsupported languages fall back to Simplified Chinese. Account data, prompts, generated content, raw logs, and unknown upstream diagnostics remain unchanged. Generation results and SSE streams are passed through unchanged.
-
-翻译词典位于 `static/locales/`：`common.json` 为共享文案，`login.json` / `manage.json` / `test.json` 对应三个页面，`backend.json` 对应 API 提示。每个词典包含 `zh-CN` 和 `en`，使用原文作为消息键；新增译文时需保留 `{0}` 等占位符。
-
-Translation catalogs live in `static/locales/`. Each catalog contains `zh-CN` and `en` entries keyed by the source message. Keep interpolation placeholders such as `{0}` unchanged when editing translations.
-
-扩展的词典位于 `extension/locales.json`。The extension catalog is `extension/locales.json`.
+- 管理后台：**http://localhost:8000**（默认账号密码 `admin` / `admin`，登录后请立即修改）
+- 模型测试页：**http://localhost:8000/test** | 健康检查：`GET /health` | Prometheus：`GET /metrics` | Token 状态：`GET /api/tokens`
+- 界面支持右上角 **简体中文 / English** 无刷新切换，管理 API 支持 `Accept-Language: zh-CN | en`（词典位于 `static/locales/` 与 `extension/locales.json`）。
 
 ## 📋 支持的模型
 
-### 图片生成
+### 图片生成与图像工具
 
-当前 `/v1/models` 与 Gemini `/models` 公开 Nano Banana 2.1 和 Nano Banana 2 Lite 两个图片系列，共 30 个比例与分辨率变体。已有 `gemini-3.1-flash-image-*` 名称继续保留，调用新版 Nano Banana 2.1（`BELUGA`）。旧 Pro 名称 `gemini-3.0-pro-image-*` 继续调用 Nano Banana Pro（`GEM_PIX_2`），但不出现在模型列表中。旧 Imagen 模型已停止支持；模型不存在时不会回退到旧上游字段。
+当前对外暴露以下图片与图像工具模型（支持 **14 种宽高比** × **`{默认 1K, -2k, -4k, -8k}`**）；旧 `gemini-3.0-pro-image-*` 保留隐藏兼容，已下线的 Imagen 已移除。
 
-| 当前公开名称 | 分辨率 | 比例 |
-|---|---:|---:|
-| `gemini-3.1-flash-image-landscape` | 默认 | 横屏 |
-| `gemini-3.1-flash-image-portrait` | 默认 | 竖屏 |
-| `gemini-3.1-flash-image-square` | 默认 | 方图 |
-| `gemini-3.1-flash-image-four-three` | 默认 | 横屏 4:3 |
-| `gemini-3.1-flash-image-three-four` | 默认 | 竖屏 3:4 |
-| `gemini-3.1-flash-image-landscape-2k` | 2K | 横屏 |
-| `gemini-3.1-flash-image-portrait-2k` | 2K | 竖屏 |
-| `gemini-3.1-flash-image-square-2k` | 2K | 方图 |
-| `gemini-3.1-flash-image-four-three-2k` | 2K | 横屏 4:3 |
-| `gemini-3.1-flash-image-three-four-2k` | 2K | 竖屏 3:4 |
-| `gemini-3.1-flash-image-landscape-4k` | 4K | 横屏 |
-| `gemini-3.1-flash-image-portrait-4k` | 4K | 竖屏 |
-| `gemini-3.1-flash-image-square-4k` | 4K | 方图 |
-| `gemini-3.1-flash-image-four-three-4k` | 4K | 横屏 4:3 |
-| `gemini-3.1-flash-image-three-four-4k` | 4K | 竖屏 3:4 |
+| 模型族 / 别名 | 上游映射 | 能力与分级要求 |
+|---|---|---|
+| `gemini-3.1-flash-image-{ratio}[-2k\|-4k\|-8k]`<br>别名：`gemini-3.1-flash-image` / `nano-banana-2.1` / `nano-banana-3` | `BELUGA` | Nano Banana 2.1（1K/2K: Free；4K: Pro；8K: Ultra `TIER1P5`） |
+| `gemini-3.1-flash-lite-image-{ratio}[-2k\|-4k\|-8k]`<br>别名：`gemini-3.1-flash-lite-image` / `nano-banana-2-lite` | `HARBOR_SEAL` | Nano Banana 2 Lite（分级同上） |
+| `gemini-3.1-flash-image-thinking-{low,medium,high}-{ratio}[-2k\|-4k\|-8k]` | `BELUGA_THINKING_{LOW,MED,HIGH}` | Thinking 思考档位变体（分级同上） |
+| `gemini-3.0-pro-image-{ratio}[-2k\|-4k\|-8k]`（隐藏）/ 别名 `nano-banana-pro` | `GEM_PIX_2` | Nano Banana Pro 旧名兼容 |
+| `gemini-flow-svg`（或传 `responseMimeType: "image/svg+xml"`） | `NY6MHc` | 分层 SVG 生成（需 Plus `PAYGATE_TIER_ONE`+） |
+| `gemini-flow-layers` / `gemini-flow-segments` | `b7qELb` / `CsdYNb` | 图像拆图层（Plus+）/ 对象分割（Free+） |
 
-Nano Banana 2 Lite 使用 `gemini-3.1-flash-lite-image-*`，比例及分辨率后缀与上表一致，例如 `gemini-3.1-flash-lite-image-landscape`、`gemini-3.1-flash-lite-image-portrait-2k`、`gemini-3.1-flash-lite-image-square-4k`。也支持简化名称 `gemini-3.1-flash-lite-image` 搭配 `aspectRatio` / `imageSize` 参数。
-
-2K/4K 变体通过生成后的高清放大实现，不代表 Lite 原生输出这些分辨率。主程序通过图片 RPC 明确提交模型、比例和参考图；浏览器打码与第三方打码均只提供验证码。`browser` / `personal` 模式不需要第三方打码密钥，图片、上传、放大及视频请求按所需 action 获取验证码。Lite 不会自动回退到其他图片模型。
+- **14 种宽高比**：`1:1` (`square`)、`9:16` (`portrait`)、`16:9` (`landscape`)、`3:4` (`three-four`)、`4:3` (`four-three`)、`2:3` (`two-three`)、`3:2` (`three-two`)、`4:5` (`four-five`)、`5:4` (`five-four`)、`21:9` (`ultrawide`)、`1:4` (`one-four`)、`4:1` (`four-one`)、`1:8` (`one-eight`)、`8:1` (`eight-one`)。
+- **2K / 4K / 8K 策略**：`-2k` 在 Plus+ 且无 `segmentEdits` 时优先走 `ogiZ0b` 原生 2K，失败或 Free 账号自动回退 `SPrCad` 2K；`-4k` 走 `SPrCad`；`-8k` 走 `LcEY2c` 异步放大 + `as29s` 轮询（需 Ultra `PAYGATE_TIER_TIER1P5`）。
 
 ### 视频生成
 
-当前 `/v1/models` 与 Gemini `/models` 只公开 Flow 现行模型族。旧下划线模型名继续兼容，但不再出现在模型列表中。
-
-| 当前公开名称 | 上游模型族 | 能力 |
+| 模型名称 | 上游模型族 | 能力说明 |
 |---|---|---|
-| `veo-3.1-lite` / `veo-3.1-fast` / `veo-3.1-quality` / `omni-1.2-flash` | 当前默认模型 | 8 秒横屏文生视频 |
-| `veo-3.1-lite-{4,6,8}s-{landscape,portrait}` | Veo 3.1 - Lite | 文生视频 |
-| `veo-3.1-fast-{4,6,8}s-{landscape,portrait}` | Veo 3.1 - Fast | 文生视频 |
-| `veo-3.1-quality-{4,6,8}s-{landscape,portrait}` | Veo 3.1 - Quality | 文生视频 |
-| `omni-1.2-flash-{3..15}s-{landscape,portrait}` | Omni 1.2 Flash (`macaron_cookie`) | 文生/参考图视频 |
-| `omni-1.1-flash-{4,6,8,10}s-{landscape,portrait}` | Omni 1.1 Flash (`abra`，上游 2026-12-05 下线) | 文生/参考图视频 |
-| `veo-3.1-{lite,fast,quality}-i2v-{4,6}s-{landscape,portrait}` | Veo 3.1 | 首帧/首尾帧视频 |
-| `veo-3.1-{lite,fast}-r2v-8s-{landscape,portrait}` | Veo 3.1 | 多参考图视频 |
+| `veo-3.1-{lite,fast,quality}` / `veo-3.1-{lite,fast,quality}-{4,6,8}s-{landscape,portrait}` | Veo 3.1 | 文生视频（默认 8 秒横屏） |
+| `veo-3.1-{lite,fast,quality}-i2v-{4,6}s-{landscape,portrait}` | Veo 3.1 | 首帧 / 首尾帧视频 |
+| `veo-3.1-{lite,fast}-r2v-8s-{landscape,portrait}` | Veo 3.1 | 多参考图视频（最多 3 张） |
 | `veo-3.1-{lite,fast,quality}-extend-8s-{landscape,portrait}` | Veo 3.1 | 视频续写 |
-| `omni-1.2-flash-extend-{3..10}s-{landscape,portrait}` | Omni 1.2 Flash (`macaron_cookie_extend`) | 原生音画续写（返回累计成片，音色/节奏连续） |
+| `omni-1.2-flash` / `omni-1.2-flash-{3..15}s-{landscape,portrait}` | Omni 1.2 Flash (`macaron_cookie`) | 文生 / 参考图视频（0–3 张图自动切换；3–10s 免费可用，11–15s 需 Plus+，详见 [Flow 官方支持范围](https://support.google.com/flow/answer/16352836?hl=en)） |
+| `omni-1.2-flash-extend-{3..10}s-{landscape,portrait}` | Omni 1.2 Flash (`macaron_cookie_extend`) | 原生音画续写（返回累计成片，自动绑定源账号与 `project_id`） |
 
-表格中的花括号表示任选其中一个值。例如 `veo-3.1-fast-{4,6,8}s-{landscape,portrait}` 包含 4/6/8 秒与横屏/竖屏组合。
+> 旧版下划线视频模型名（如 `veo_3_1_t2v_*`、`veo_3_1_i2v_*`、`veo_3_1_r2v_*`、`*_1080p`、`*_4k`）及已下线过渡模型仍保留隐式兼容（不在 `/v1/models` 公开列表展示）。
 
-#### Omni 1.2 Flash
+## 📡 API 使用示例
 
-`Omni 1.2 Flash` 是 Flow 当前的默认视频模型（2026-11-08 实测抓取），同时支持文生视频和参考图视频。调用方使用同一组模型名，服务会根据请求中是否包含图片自动选择生成模式：
+### 1. Gemini 官方格式（推荐）
 
-- `omni-1.2-flash` 是 `omni-1.2-flash-8s-landscape` 的默认别名。
-- 完整模型名为 `omni-1.2-flash-{3..15}s-{landscape,portrait}`，可选择 3–15 秒以及横屏或竖屏，例如 `omni-1.2-flash-15s-landscape`。
-- 无订阅账号支持 3–10 秒；11–15 秒的横屏和竖屏均需要 Google AI Plus、Pro 或 Ultra 订阅，详见 [Flow 官方支持范围](https://support.google.com/flow/answer/16352836?hl=en)。
-- 仅传入文本时使用文生视频模式；传入 1–3 张 `image_url` 图片时使用参考图视频模式。
-- 时长和画面方向由模型名指定，无需额外传入同名参数。
-- 上一代 `omni-1.1-flash`（`abra`）上游已标记 2026-12-05 下线，下线前仍可继续调用。
-
-参考图视频请求示例：
-
-```json
-{
-  "model": "omni-1.2-flash-8s-landscape",
-  "messages": [
-    {
-      "role": "user",
-      "content": [
-        { "type": "text", "text": "让画面中的人物自然转身并看向镜头" },
-        {
-          "type": "image_url",
-          "image_url": {
-            "url": "data:image/jpeg;base64,<参考图base64>"
-          }
-        }
-      ]
-    }
-  ],
-  "stream": true
-}
-```
-
-#### 兼容旧名：文生视频 (T2V - Text to Video)
-⚠️ **不支持上传图片**
-
-| 模型名称 | 说明| 尺寸 |
-|---------|---------|--------|
-| `veo_3_1_t2v_fast_portrait` | 文生视频 | 竖屏 |
-| `veo_3_1_t2v_fast_landscape` | 文生视频 | 横屏 |
-| `veo_3_1_t2v_fast_portrait_ultra` | 文生视频 | 竖屏 |
-| `veo_3_1_t2v_fast_ultra` | 文生视频 | 横屏 |
-| `veo_3_1_t2v_fast_portrait_ultra_relaxed` | 文生视频 | 竖屏 |
-| `veo_3_1_t2v_fast_ultra_relaxed` | 文生视频 | 横屏 |
-| `veo_3_1_t2v_portrait` | 文生视频 | 竖屏 |
-| `veo_3_1_t2v_landscape` | 文生视频 | 横屏 |
-| `veo_3_1_t2v_landscape_4s` | 文生视频 4秒 | 横屏 |
-| `veo_3_1_t2v_portrait_4s` | 文生视频 4秒 | 竖屏 |
-| `veo_3_1_t2v_landscape_6s` | 文生视频 6秒 | 横屏 |
-| `veo_3_1_t2v_portrait_6s` | 文生视频 6秒 | 竖屏 |
-| `veo_3_1_t2v_fast_landscape_4s` | 文生视频 Fast 4秒 | 横屏 |
-| `veo_3_1_t2v_fast_portrait_4s` | 文生视频 Fast 4秒 | 竖屏 |
-| `veo_3_1_t2v_fast_landscape_6s` | 文生视频 Fast 6秒 | 横屏 |
-| `veo_3_1_t2v_fast_portrait_6s` | 文生视频 Fast 6秒 | 竖屏 |
-| `veo_3_1_t2v_lite_portrait` | 文生视频 Lite | 竖屏 |
-| `veo_3_1_t2v_lite_landscape` | 文生视频 Lite | 横屏 |
-| `veo_3_1_t2v_lite_4s_portrait` | 文生视频 Lite 4秒 | 竖屏 |
-| `veo_3_1_t2v_lite_4s_landscape` | 文生视频 Lite 4秒 | 横屏 |
-| `veo_3_1_t2v_lite_6s_portrait` | 文生视频 Lite 6秒 | 竖屏 |
-| `veo_3_1_t2v_lite_6s_landscape` | 文生视频 Lite 6秒 | 横屏 |
-
-#### 兼容旧名：首尾帧模型 (I2V - Image to Video)
-📸 **支持1-2张图片：1张作为首帧，2张作为首尾帧**
-
-> 💡 **自动适配**：系统会根据图片数量自动选择对应的 model_key
-> - **单帧模式**（1张图）：使用首帧生成视频
-> - **双帧模式**（2张图）：使用首帧+尾帧生成过渡视频
-> - `veo_3_1_i2v_lite_*` 仅支持 **1 张** 首帧图片
-> - `veo_3_1_interpolation_lite_*` 仅支持 **2 张** 首尾帧图片
-
-| 模型名称 | 说明| 尺寸 |
-|---------|---------|--------|
-| `veo_3_1_i2v_s_fast_portrait_fl` | 图生视频 | 竖屏 |
-| `veo_3_1_i2v_s_fast_fl` | 图生视频 | 横屏 |
-| `veo_3_1_i2v_s_fast_portrait_ultra_fl` | 图生视频 | 竖屏 |
-| `veo_3_1_i2v_s_fast_ultra_fl` | 图生视频 | 横屏 |
-| `veo_3_1_i2v_s_fast_portrait_ultra_relaxed` | 图生视频 | 竖屏 |
-| `veo_3_1_i2v_s_fast_ultra_relaxed` | 图生视频 | 横屏 |
-| `veo_3_1_i2v_s_portrait` | 图生视频 | 竖屏 |
-| `veo_3_1_i2v_s_landscape` | 图生视频 | 横屏 |
-| `veo_3_1_i2v_s_landscape_4s` | 图生视频 4秒 | 横屏 |
-| `veo_3_1_i2v_s_portrait_4s` | 图生视频 4秒 | 竖屏 |
-| `veo_3_1_i2v_s_landscape_6s` | 图生视频 6秒 | 横屏 |
-| `veo_3_1_i2v_s_portrait_6s` | 图生视频 6秒 | 竖屏 |
-| `veo_3_1_i2v_s_fast_landscape_4s_fl` | 图生视频 Fast 4秒 | 横屏 |
-| `veo_3_1_i2v_s_fast_portrait_4s_fl` | 图生视频 Fast 4秒 | 竖屏 |
-| `veo_3_1_i2v_s_fast_landscape_6s_fl` | 图生视频 Fast 6秒 | 横屏 |
-| `veo_3_1_i2v_s_fast_portrait_6s_fl` | 图生视频 Fast 6秒 | 竖屏 |
-| `veo_3_1_i2v_lite_portrait` | 图生视频 Lite（仅首帧） | 竖屏 |
-| `veo_3_1_i2v_lite_landscape` | 图生视频 Lite（仅首帧） | 横屏 |
-| `veo_3_1_i2v_lite_4s_portrait` | 图生视频 Lite 4秒（仅首帧） | 竖屏 |
-| `veo_3_1_i2v_lite_4s_landscape` | 图生视频 Lite 4秒（仅首帧） | 横屏 |
-| `veo_3_1_i2v_lite_6s_portrait` | 图生视频 Lite 6秒（仅首帧） | 竖屏 |
-| `veo_3_1_i2v_lite_6s_landscape` | 图生视频 Lite 6秒（仅首帧） | 横屏 |
-| `veo_3_1_interpolation_lite_portrait` | 图生视频 Lite（首尾帧过渡） | 竖屏 |
-| `veo_3_1_interpolation_lite_landscape` | 图生视频 Lite（首尾帧过渡） | 横屏 |
-| `veo_3_1_interpolation_lite_4s_portrait` | 图生视频 Lite 4秒（首尾帧过渡） | 竖屏 |
-| `veo_3_1_interpolation_lite_4s_landscape` | 图生视频 Lite 4秒（首尾帧过渡） | 横屏 |
-| `veo_3_1_interpolation_lite_6s_portrait` | 图生视频 Lite 6秒（首尾帧过渡） | 竖屏 |
-| `veo_3_1_interpolation_lite_6s_landscape` | 图生视频 Lite 6秒（首尾帧过渡） | 横屏 |
-
-#### 兼容旧名：多图生成 (R2V - Reference Images to Video)
-🖼️ **支持多张图片**
-
-> **2026-03-06 更新**
->
-> - 已同步上游新版 `R2V` 视频请求体
-> - `textInput` 已切换为 `structuredPrompt.parts`
-> - 顶层新增 `mediaGenerationContext.batchId`
-> - 顶层新增 `useV2ModelConfig: true`
-> - 横屏 / 竖屏 `R2V` 模型共用同一套新版请求体
-> - 横屏 `R2V` 的上游 `videoModelKey` 已切换为 `*_landscape` 形式
-> - 根据当前上游协议，`referenceImages` 当前最多传 **3 张**
-
-| 模型名称 | 说明| 尺寸 |
-|---------|---------|--------|
-| `veo_3_1_r2v_fast_portrait` | 图生视频 | 竖屏 |
-| `veo_3_1_r2v_fast_landscape` | 图生视频 | 横屏 |
-| `veo_3_1_r2v_fast_portrait_ultra` | 图生视频 | 竖屏 |
-| `veo_3_1_r2v_fast_landscape_ultra` | 图生视频 | 横屏 |
-| `veo_3_1_r2v_fast_portrait_ultra_relaxed` | 图生视频 | 竖屏 |
-| `veo_3_1_r2v_fast_landscape_ultra_relaxed` | 图生视频 | 横屏 |
-
-#### 兼容旧名：视频放大模型 (Upsample)
-
-这些模型不是直接调用上游 upsampler key，而是先用对应的 Veo 3.1 普通模型生成视频，再提交 1080P/4K 放大请求。
-
-| 模型名称 | 说明 | 输出 |
-|---------|---------|--------|
-| `veo_3_1_t2v_landscape_4k` | 文生视频放大 | 4K |
-| `veo_3_1_t2v_portrait_4k` | 文生视频放大 | 4K |
-| `veo_3_1_t2v_landscape_1080p` | 文生视频放大 | 1080P |
-| `veo_3_1_t2v_portrait_1080p` | 文生视频放大 | 1080P |
-| `veo_3_1_t2v_landscape_4s_4k` | 文生视频 4秒放大 | 4K |
-| `veo_3_1_t2v_portrait_4s_4k` | 文生视频 4秒放大 | 4K |
-| `veo_3_1_t2v_landscape_4s_1080p` | 文生视频 4秒放大 | 1080P |
-| `veo_3_1_t2v_portrait_4s_1080p` | 文生视频 4秒放大 | 1080P |
-| `veo_3_1_t2v_landscape_6s_4k` | 文生视频 6秒放大 | 4K |
-| `veo_3_1_t2v_portrait_6s_4k` | 文生视频 6秒放大 | 4K |
-| `veo_3_1_t2v_landscape_6s_1080p` | 文生视频 6秒放大 | 1080P |
-| `veo_3_1_t2v_portrait_6s_1080p` | 文生视频 6秒放大 | 1080P |
-| `veo_3_1_t2v_fast_portrait_4k` | 文生视频放大 | 4K |
-| `veo_3_1_t2v_fast_4k` | 文生视频放大 | 4K |
-| `veo_3_1_t2v_fast_portrait_ultra_4k` | 文生视频放大 | 4K |
-| `veo_3_1_t2v_fast_ultra_4k` | 文生视频放大 | 4K |
-| `veo_3_1_t2v_fast_portrait_1080p` | 文生视频放大 | 1080P |
-| `veo_3_1_t2v_fast_1080p` | 文生视频放大 | 1080P |
-| `veo_3_1_t2v_fast_portrait_ultra_1080p` | 文生视频放大 | 1080P |
-| `veo_3_1_t2v_fast_ultra_1080p` | 文生视频放大 | 1080P |
-| `veo_3_1_i2v_s_fast_portrait_ultra_fl_4k` | 图生视频放大 | 4K |
-| `veo_3_1_i2v_s_fast_ultra_fl_4k` | 图生视频放大 | 4K |
-| `veo_3_1_i2v_s_fast_portrait_ultra_fl_1080p` | 图生视频放大 | 1080P |
-| `veo_3_1_i2v_s_fast_ultra_fl_1080p` | 图生视频放大 | 1080P |
-| `veo_3_1_i2v_s_landscape_4k` | 图生视频放大 | 4K |
-| `veo_3_1_i2v_s_portrait_4k` | 图生视频放大 | 4K |
-| `veo_3_1_i2v_s_landscape_1080p` | 图生视频放大 | 1080P |
-| `veo_3_1_i2v_s_portrait_1080p` | 图生视频放大 | 1080P |
-| `veo_3_1_i2v_s_landscape_4s_4k` | 图生视频 4秒放大 | 4K |
-| `veo_3_1_i2v_s_portrait_4s_4k` | 图生视频 4秒放大 | 4K |
-| `veo_3_1_i2v_s_landscape_4s_1080p` | 图生视频 4秒放大 | 1080P |
-| `veo_3_1_i2v_s_portrait_4s_1080p` | 图生视频 4秒放大 | 1080P |
-| `veo_3_1_i2v_s_landscape_6s_4k` | 图生视频 6秒放大 | 4K |
-| `veo_3_1_i2v_s_portrait_6s_4k` | 图生视频 6秒放大 | 4K |
-| `veo_3_1_i2v_s_landscape_6s_1080p` | 图生视频 6秒放大 | 1080P |
-| `veo_3_1_i2v_s_portrait_6s_1080p` | 图生视频 6秒放大 | 1080P |
-| `veo_3_1_r2v_fast_portrait_ultra_4k` | 多图视频放大 | 4K |
-| `veo_3_1_r2v_fast_landscape_ultra_4k` | 多图视频放大 | 4K |
-| `veo_3_1_r2v_fast_portrait_ultra_1080p` | 多图视频放大 | 1080P |
-| `veo_3_1_r2v_fast_landscape_ultra_1080p` | 多图视频放大 | 1080P |
-
-## 📡 API 使用示例（需要使用流式）
-
-> 除了下方 `OpenAI-compatible` 示例，服务也支持 Gemini 官方格式：
-> - `POST /v1beta/models/{model}:generateContent`
-> - `POST /models/{model}:generateContent`
-> - `POST /v1beta/models/{model}:streamGenerateContent`
-> - `POST /models/{model}:streamGenerateContent`
->
-> Gemini 官方格式支持以下认证方式：
-> - `Authorization: Bearer <api_key>`
-> - `x-goog-api-key: <api_key>`
-> - `?key=<api_key>`
->
-> Gemini 官方图片请求体已兼容：
-> - `systemInstruction`
-> - `contents[].parts[].text`
-> - `contents[].parts[].inlineData`
-> - `contents[].parts[].fileData.fileUri`
-> - `generationConfig.responseModalities`
-> - `generationConfig.imageConfig.aspectRatio`
-> - `generationConfig.imageConfig.imageSize`
-
-### Gemini 官方 generateContent（文生图）
-
-> 已使用真实 Token 实测通过。
-> 如需流式返回，可将路径替换为 `:streamGenerateContent?alt=sse`。
+支持 `/v1beta/models/{model}:generateContent`、`/models/{model}:generateContent` 及对应 `:streamGenerateContent?alt=sse`，鉴权支持 `Authorization: Bearer`、`x-goog-api-key` 或 `?key=`。完整兼容 `systemInstruction`、`contents[].parts[].{text,inlineData,fileData}`、`generationConfig.imageConfig.{aspectRatio,imageSize,segmentEdits}`、`generationConfig.thinkingConfig.thinkingLevel` 与 `generationConfig.responseMimeType`。
 
 ```bash
-curl -X POST "http://localhost:8000/models/gemini-3.1-flash-image:generateContent" \
-  -H "x-goog-api-key: han1234" \
-  -H "Content-Type: application/json" \
+# 文生图（Thinking + 21:9 + 2K 原生/自动回退）
+curl -X POST "http://localhost:8000/v1beta/models/gemini-3.1-flash-image:generateContent" \
+  -H "x-goog-api-key: han1234" -H "Content-Type: application/json" \
   -d '{
-    "systemInstruction": {
-      "parts": [
-        {
-          "text": "Return an image only."
-        }
-      ]
-    },
-    "contents": [
-      {
-        "role": "user",
-        "parts": [
-          {
-            "text": "一颗放在木桌上的红苹果，棚拍光线，极简背景"
-          }
-        ]
-      }
-    ],
+    "contents": [{"role": "user", "parts": [{"text": "木桌上的红苹果，棚拍极简风格"}]}],
     "generationConfig": {
       "responseModalities": ["IMAGE"],
-      "imageConfig": {
-        "aspectRatio": "1:1",
-        "imageSize": "1K"
-      }
+      "thinkingConfig": {"thinkingLevel": "HIGH"},
+      "imageConfig": {"aspectRatio": "21:9", "imageSize": "2K"}
     }
   }'
+
+# 生成分层 SVG（返回 inlineData mimeType=image/svg+xml）
+curl -X POST "http://localhost:8000/models/gemini-3.1-flash-image:generateContent" \
+  -H "x-goog-api-key: han1234" -H "Content-Type: application/json" \
+  -d '{
+    "contents": [{"role": "user", "parts": [{"text": "极简几何狐狸矢量徽标"}]}],
+    "generationConfig": {"responseMimeType": "image/svg+xml", "imageConfig": {"aspectRatio": "1:1"}}
+  }'
+
+# 对象分割 + SegmentEdit 局部编辑（先分割拿 box，再执行 prompt/remove/isolate/preserve/color/move）
+curl -X POST "http://localhost:8000/models/gemini-3.1-flash-image:generateContent" \
+  -H "x-goog-api-key: han1234" -H "Content-Type: application/json" \
+  -d '{
+    "contents": [{"role": "user", "parts": [
+      {"text": "把汽车改为金属蓝"},
+      {"inlineData": {"mimeType": "image/png", "data": "<base64>"}}
+    ]}],
+    "generationConfig": {"imageConfig": {
+      "aspectRatio": "16:9",
+      "segmentEdits": [{"segments": [{"box": [220, 140, 780, 860], "label": "car"}], "action": "color", "color": "#1e66f5"}]
+    }}
+  }'
 ```
 
-### 文生图
+### 2. Flow 图像工具专用 REST 接口
+
+| 接口 | 说明 | 核心请求参数 |
+|---|---|---|
+| `POST /v1/flow/images/segments` | 对象分割（`CsdYNb`） | `mediaId` 或 `image`，可选 `aspectRatio` |
+| `POST /v1/flow/images/decompose-layers` | 图像拆图层（`b7qELb`，Plus+） | `mediaId` 或 `image`，可选 `prompt` / `aspectRatio` |
+| `POST /v1/flow/images/svg` | 生成分层 SVG（`NY6MHc`，Plus+） | `prompt`，可选 `aspectRatio` / `mediaId` / `image` / `referenceMediaIds` |
+| `GET /v1/flow/images/svg/{media_id}` | 读取分层 SVG 与图层列表（`IeYTke`，Plus+） | 路径参数 `media_id` |
+| `POST /v1/flow/images/upsample` | 独立放大（2K/4K 走 `SPrCad`，8K 走 `LcEY2c`） | `mediaId` 或 `image`，`resolution`: `"2k"\|"4k"\|"8k"` |
+
+### 3. OpenAI 兼容格式（`/v1/chat/completions`）
 
 ```bash
+# 图生图 / 文生图（支持 stream: true 与多轮连续对话）
 curl -X POST "http://localhost:8000/v1/chat/completions" \
-  -H "Authorization: Bearer han1234" \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer han1234" -H "Content-Type: application/json" \
   -d '{
     "model": "gemini-3.1-flash-image-landscape",
-    "messages": [
-      {
-        "role": "user",
-        "content": "一只可爱的猫咪在花园里玩耍"
-      }
-    ],
+    "messages": [{"role": "user", "content": [
+      {"type": "text", "text": "转为水彩画风格"},
+      {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,<base64>"}}
+    ]}],
     "stream": true
   }'
-```
 
-### 图生图
-
-```bash
+# 视频生成 / 多图 R2V / 视频续写（传 1-2 张图为 I2V 首尾帧，extend://<media_id> 为续写）
 curl -X POST "http://localhost:8000/v1/chat/completions" \
-  -H "Authorization: Bearer han1234" \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer han1234" -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-3.1-flash-image-landscape",
-    "messages": [
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "text",
-            "text": "将这张图片变成水彩画风格"
-          },
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": "data:image/jpeg;base64,<base64_encoded_image>"
-            }
-          }
-        ]
-      }
-    ],
-    "stream": true
-  }'
-```
-
-### 文生视频
-
-```bash
-curl -X POST "http://localhost:8000/v1/chat/completions" \
-  -H "Authorization: Bearer han1234" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "veo-3.1-fast-8s-landscape",
-    "messages": [
-      {
-        "role": "user",
-        "content": "一只小猫在草地上追逐蝴蝶"
-      }
-    ],
-    "stream": true
-  }'
-```
-
-### 首尾帧生成视频
-
-```bash
-curl -X POST "http://localhost:8000/v1/chat/completions" \
-  -H "Authorization: Bearer han1234" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "veo-3.1-fast-i2v-4s-landscape",
-    "messages": [
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "text",
-            "text": "从第一张图过渡到第二张图"
-          },
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": "data:image/jpeg;base64,<首帧base64>"
-            }
-          },
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": "data:image/jpeg;base64,<尾帧base64>"
-            }
-          }
-        ]
-      }
-    ],
-    "stream": true
-  }'
-```
-
-### 多图生成视频
-
-> `R2V` 会由服务端自动组装新版视频请求体，调用方仍然使用 OpenAI 兼容输入即可。
-> 服务端会将横屏 `R2V` 自动映射到最新的 `*_landscape` 上游模型键。
-> 当前最多传 **3 张参考图**。
-
-```bash
-curl -X POST "http://localhost:8000/v1/chat/completions" \
-  -H "Authorization: Bearer han1234" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "veo-3.1-fast-r2v-8s-portrait",
-    "messages": [
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "text",
-            "text": "以三张参考图的人物和场景为基础，生成一段镜头平滑推进的竖屏视频"
-          },
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": "data:image/jpeg;base64/<参考图1base64>"
-            }
-          },
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": "data:image/jpeg;base64/<参考图2base64>"
-            }
-          },
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": "data:image/jpeg;base64/<参考图3base64>"
-            }
-          }
-        ]
-      }
-    ],
+    "model": "omni-1.2-flash-8s-landscape",
+    "messages": [{"role": "user", "content": [
+      {"type": "text", "text": "一只小猫在草地上追逐蝴蝶"}
+    ]}],
     "stream": true
   }'
 ```
@@ -619,3 +213,9 @@ curl -X POST "http://localhost:8000/v1/chat/completions" \
 ## Star History
 
 [![Star History Chart](https://star-history.dera.page/svg?repos=TheSmallHanCat/flow2api&type=date&legend=top-left)](https://star-history.dera.page/#TheSmallHanCat/flow2api&type=date&legend=top-left)
+
+## 👥 贡献者
+
+<a href="https://github.com/TheSmallHanCat/flow2api/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=TheSmallHanCat/flow2api" alt="Contributors" />
+</a>
