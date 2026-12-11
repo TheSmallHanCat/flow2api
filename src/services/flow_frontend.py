@@ -162,15 +162,75 @@ class FlowFrontendMixin:
             )
         return cookie_header
 
+    IMAGE_THINKING_LEVEL_MAP = {
+        "minimal": 1,
+        "low": 2,
+        "medium": 3,
+        "med": 3,
+        "high": 4,
+    }
+
+    IMAGE_NATIVE_RESOLUTION_MAP = {
+        "1k": 1,
+        "2k": 2,
+    }
+
     @staticmethod
     def _map_frontend_image_aspect_ratio(aspect_ratio: str) -> int:
         mapping = {
             "IMAGE_ASPECT_RATIO_SQUARE": 1,
+            "SQUARE": 1,
+            "1:1": 1,
             "IMAGE_ASPECT_RATIO_PORTRAIT": 2,
+            "PORTRAIT": 2,
+            "9:16": 2,
             "IMAGE_ASPECT_RATIO_16_9": 3,
             "IMAGE_ASPECT_RATIO_LANDSCAPE": 3,
-            "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE": 5,
+            "LANDSCAPE": 3,
+            "16:9": 3,
             "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR": 4,
+            "THREE-FOUR": 4,
+            "THREE_FOUR": 4,
+            "3:4": 4,
+            "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE": 5,
+            "FOUR-THREE": 5,
+            "FOUR_THREE": 5,
+            "4:3": 5,
+            "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE": 6,
+            "TWO-THREE": 6,
+            "TWO_THREE": 6,
+            "2:3": 6,
+            "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO": 7,
+            "THREE-TWO": 7,
+            "THREE_TWO": 7,
+            "3:2": 7,
+            "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE": 8,
+            "FOUR-FIVE": 8,
+            "FOUR_FIVE": 8,
+            "4:5": 8,
+            "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR": 9,
+            "FIVE-FOUR": 9,
+            "FIVE_FOUR": 9,
+            "5:4": 9,
+            "IMAGE_ASPECT_RATIO_ULTRAWIDE": 10,
+            "ULTRAWIDE": 10,
+            "21:9": 10,
+            "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR": 11,
+            "ONE-FOUR": 11,
+            "ONE_FOUR": 11,
+            "1:4": 11,
+            "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE": 12,
+            "FOUR-ONE": 12,
+            "FOUR_ONE": 12,
+            "4:1": 12,
+            "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT": 13,
+            "ONE-EIGHT": 13,
+            "ONE_EIGHT": 13,
+            "1:8": 13,
+            "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE": 14,
+            "EIGHT-ONE": 14,
+            "EIGHT_ONE": 14,
+            "8:1": 14,
         }
         try:
             return mapping[str(aspect_ratio or "").strip().upper()]
@@ -178,6 +238,92 @@ class FlowFrontendMixin:
             raise ValueError(
                 f"Unsupported Flow image aspect ratio: {aspect_ratio}"
             ) from exc
+
+    @staticmethod
+    def _encode_frontend_segment_box(box: Any) -> List[int]:
+        if isinstance(box, dict):
+            coords = [
+                box.get("y1", box.get("ymin", box.get("top", 0))),
+                box.get("x1", box.get("xmin", box.get("left", 0))),
+                box.get("y2", box.get("ymax", box.get("bottom", 0))),
+                box.get("x2", box.get("xmax", box.get("right", 0))),
+            ]
+        elif isinstance(box, (list, tuple)) and len(box) >= 4:
+            coords = list(box[:4])
+        else:
+            raise ValueError(f"Invalid segment bounding box: {box!r}")
+        encoded: List[int] = []
+        for value in coords:
+            num = float(value)
+            # Accept either [0, 1] normalized floats or [0, 1000] integers.
+            if 0.0 <= num <= 1.0 and not isinstance(value, int):
+                num *= 1000.0
+            encoded.append(max(0, min(1000, int(round(num)))))
+        return encoded
+
+    @classmethod
+    def _encode_frontend_segment_edits(
+        cls,
+        segment_edits: Optional[List[Any]],
+    ) -> Optional[List[Any]]:
+        if not segment_edits:
+            return None
+
+        encoded_edits: List[Any] = []
+        action_slot_map = {
+            "prompt": 1,
+            "remove": 2,
+            "isolate": 3,
+            "preserve": 4,
+            "color": 5,
+            "move": 6,
+        }
+        for edit in segment_edits:
+            if isinstance(edit, list):
+                encoded_edits.append(edit)
+                continue
+            if not isinstance(edit, dict):
+                raise ValueError(f"Invalid segment edit payload: {edit!r}")
+
+            raw_segments = edit.get("segments") or (
+                [edit["segment"]] if isinstance(edit.get("segment"), (dict, list)) else []
+            )
+            encoded_segments: List[Any] = []
+            for seg in raw_segments:
+                if isinstance(seg, list):
+                    encoded_segments.append(seg)
+                    continue
+                if not isinstance(seg, dict):
+                    raise ValueError(f"Invalid segment item: {seg!r}")
+                box_val = seg.get("box") if "box" in seg else seg
+                encoded_box = cls._encode_frontend_segment_box(box_val)
+                seg_entry: List[Any] = [encoded_box, str(seg.get("label") or "")]
+                if seg.get("priority") is not None:
+                    seg_entry.append(int(seg["priority"]))
+                encoded_segments.append(seg_entry)
+
+            action = str(edit.get("action") or edit.get("type") or "").strip().lower()
+            if action not in action_slot_map:
+                raise ValueError(f"Unsupported segment edit action: {action!r}")
+
+            slot = action_slot_map[action]
+            item: List[Any] = [encoded_segments] + [None] * slot
+            if action == "prompt":
+                prompt_text = str(edit.get("prompt") or "")
+                item[slot] = [cls._frontend_prompt(prompt_text)]
+            elif action in {"remove", "isolate", "preserve"}:
+                item[slot] = []
+            elif action == "color":
+                item[slot] = [str(edit.get("color") or "")]
+            elif action == "move":
+                target_box_raw = edit.get("targetBox") or edit.get("target_box") or edit.get("box")
+                target_box = cls._encode_frontend_segment_box(target_box_raw)
+                rotation = float(edit.get("rotation") or 0.0)
+                item[slot] = [target_box, rotation]
+
+            encoded_edits.append(item)
+
+        return encoded_edits or None
 
     @staticmethod
     def _frontend_project_context(
@@ -198,6 +344,28 @@ class FlowFrontendMixin:
             [recaptcha_token, 1],
         ]
 
+    @classmethod
+    def _normalize_thinking_level(cls, thinking_level: Optional[str]) -> Optional[int]:
+        if thinking_level is None:
+            return None
+        if isinstance(thinking_level, int):
+            return thinking_level if thinking_level in {1, 2, 3, 4} else None
+        key = str(thinking_level).strip().lower()
+        return cls.IMAGE_THINKING_LEVEL_MAP.get(key)
+
+    @classmethod
+    def _normalize_native_resolution(cls, image_resolution: Optional[Any]) -> Optional[int]:
+        if image_resolution is None:
+            return None
+        if isinstance(image_resolution, int):
+            return image_resolution if image_resolution in {1, 2} else None
+        key = str(image_resolution).strip().lower()
+        if "2k" in key:
+            return 2
+        if "1k" in key:
+            return 1
+        return cls.IMAGE_NATIVE_RESOLUTION_MAP.get(key)
+
     def _build_frontend_image_generation_argument(
         self,
         *,
@@ -208,19 +376,33 @@ class FlowFrontendMixin:
         recaptcha_token: str,
         session_id: str,
         image_inputs: Optional[List[Dict[str, Any]]] = None,
+        thinking_level: Optional[Any] = None,
+        segment_edits: Optional[List[Any]] = None,
+        image_resolution: Optional[Any] = None,
     ) -> List[Any]:
-        reference_media_ids = [
-            str(image_input.get("name") or image_input.get("mediaId") or "").strip()
-            for image_input in image_inputs or []
-            if isinstance(image_input, dict)
-        ]
-        reference_media_ids = [item for item in reference_media_ids if item]
+        formatted_refs: List[List[Any]] = []
+        for image_input in image_inputs or []:
+            if not isinstance(image_input, dict):
+                continue
+            media_id = str(
+                image_input.get("name") or image_input.get("mediaId") or ""
+            ).strip()
+            if not media_id:
+                continue
+            raw_type = str(image_input.get("imageInputType") or "").strip().upper()
+            explicit_type = image_input.get("inputType") or image_input.get("type")
+            if explicit_type in (2, "2") or "SOURCE" in raw_type:
+                input_type = 2
+            else:
+                input_type = 1
+            formatted_refs.append([media_id, None, None, None, input_type])
+
         client_context = self._frontend_project_context(project_id, recaptcha_token)
         seed = random.randint(1, 2147483647)
         request: List[Any] = [
             None,
             None,
-            [[media_id, None, None, None, 1] for media_id in reference_media_ids] or None,
+            formatted_refs or None,
             seed,
             self._map_frontend_image_aspect_ratio(aspect_ratio),
             model_name,
@@ -233,8 +415,20 @@ class FlowFrontendMixin:
             session_id,
             str(uuid.uuid4()).upper(),
         ]
-        if reference_media_ids:
-            request.append(4)
+
+        thinking_enum = self._normalize_thinking_level(thinking_level)
+        if thinking_enum is None and formatted_refs:
+            thinking_enum = 4
+        encoded_segments = self._encode_frontend_segment_edits(segment_edits)
+        resolution_enum = self._normalize_native_resolution(image_resolution)
+
+        if resolution_enum is not None:
+            request.extend([thinking_enum, encoded_segments, None, resolution_enum])
+        elif encoded_segments is not None:
+            request.extend([thinking_enum, encoded_segments])
+        elif thinking_enum is not None:
+            request.append(thinking_enum)
+
         return [
             None,
             [request],
@@ -308,6 +502,34 @@ class FlowFrontendMixin:
         )
 
     @classmethod
+    def _find_uuid_value(
+        cls,
+        value: Any,
+        excluded: Optional[set[str]] = None,
+    ) -> str:
+        excluded = {item.lower() for item in (excluded or set())}
+        if isinstance(value, str):
+            for candidate in re.findall(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                value,
+                re.IGNORECASE,
+            ):
+                if candidate.lower() not in excluded:
+                    return candidate
+            return ""
+        if isinstance(value, list):
+            for item in value:
+                candidate = cls._find_uuid_value(item, excluded)
+                if candidate:
+                    return candidate
+        elif isinstance(value, dict):
+            for item in value.values():
+                candidate = cls._find_uuid_value(item, excluded)
+                if candidate:
+                    return candidate
+        return ""
+
+    @classmethod
     def _normalize_frontend_image_generation_response(
         cls, payload: Any
     ) -> Dict[str, Any]:
@@ -332,6 +554,176 @@ class FlowFrontendMixin:
         if not media:
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
         return {"media": media, "frontendRpc": "ogiZ0b"}
+
+    @staticmethod
+    def _normalize_frontend_segments_response(payload: Any) -> Dict[str, Any]:
+        """Normalize CsdYNb object segmentation response into structured segments."""
+        raw_items = payload
+        if isinstance(raw_items, list) and len(raw_items) == 1 and isinstance(raw_items[0], list):
+            # Unwrap outer list if payload is [[seg1, seg2, ...]]
+            if raw_items[0] and isinstance(raw_items[0][0], list) and (
+                not raw_items[0][0] or not isinstance(raw_items[0][0][0], (int, float))
+            ):
+                raw_items = raw_items[0]
+
+        segments: List[Dict[str, Any]] = []
+        if isinstance(raw_items, list):
+            for entry in raw_items:
+                if not isinstance(entry, list) or not entry:
+                    continue
+                box = entry[0] if isinstance(entry[0], list) else []
+                label = str(entry[1] or "").strip() if len(entry) > 1 and entry[1] is not None else ""
+                priority = entry[2] if len(entry) > 2 else None
+                segments.append(
+                    {
+                        "box": [int(coord) for coord in box[:4]] if len(box) >= 4 else box,
+                        "label": label,
+                        "priority": int(priority) if isinstance(priority, (int, float)) else priority,
+                    }
+                )
+        return {"segments": segments, "frontendRpc": "CsdYNb"}
+
+    @classmethod
+    def _normalize_frontend_layers_response(cls, payload: Any) -> Dict[str, Any]:
+        """Normalize b7qELb decompose-image-layers response."""
+        layers_raw = (
+            payload[0]
+            if isinstance(payload, list) and payload and isinstance(payload[0], list)
+            else []
+        )
+        layers: List[Dict[str, Any]] = []
+        for idx, item in enumerate(layers_raw):
+            if not isinstance(item, list):
+                continue
+            name = str(item[0] or "").strip() if len(item) > 0 and item[0] is not None else f"layer-{idx + 1}"
+            media_id = str(item[2] or "").strip() if len(item) > 2 and item[2] is not None else ""
+            if not media_id:
+                media_id = cls._find_uuid_value(item)
+            url = cls._find_flow_content_url(item, "image")
+            layers.append(
+                {
+                    "index": idx,
+                    "name": name,
+                    "mediaId": media_id or None,
+                    "url": url or None,
+                    "raw": item,
+                }
+            )
+        return {"layers": layers, "frontendRpc": "b7qELb"}
+
+    @staticmethod
+    def _find_svg_markup(value: Any) -> str:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if "<svg" in stripped.lower() and "</svg>" in stripped.lower():
+                return stripped
+            return ""
+        if isinstance(value, list):
+            for item in value:
+                found = FlowFrontendMixin._find_svg_markup(item)
+                if found:
+                    return found
+        elif isinstance(value, dict):
+            for item in value.values():
+                found = FlowFrontendMixin._find_svg_markup(item)
+                if found:
+                    return found
+        return ""
+
+    @classmethod
+    def _normalize_frontend_svg_response(
+        cls,
+        payload: Any,
+        *,
+        fetch_mode: bool = False,
+    ) -> Dict[str, Any]:
+        """Normalize NY6MHc (generate SVG) or IeYTke (fetch SVG) response."""
+        svg_text = ""
+        media_id = ""
+        raw_layers: Any = []
+
+        if isinstance(payload, list):
+            if fetch_mode:
+                # _.AA: f1=mediaId, f3=svg, f4=layers
+                if len(payload) > 0 and payload[0]:
+                    media_id = str(payload[0]).strip()
+                if len(payload) > 2 and isinstance(payload[2], str):
+                    svg_text = payload[2]
+                if len(payload) > 3 and isinstance(payload[3], list):
+                    raw_layers = payload[3]
+            else:
+                # _.zA: f1=svg, f2=layers, f8=mediaId
+                if len(payload) > 0 and isinstance(payload[0], str):
+                    svg_text = payload[0]
+                if len(payload) > 1 and isinstance(payload[1], list):
+                    raw_layers = payload[1]
+                if len(payload) > 7 and payload[7]:
+                    media_id = str(payload[7]).strip()
+
+        if not svg_text:
+            svg_text = cls._find_svg_markup(payload)
+        if not media_id:
+            media_id = cls._find_uuid_value(payload)
+
+        layers: List[Dict[str, Any]] = []
+        for idx, item in enumerate(raw_layers or []):
+            if not isinstance(item, list):
+                continue
+            layers.append(
+                {
+                    "index": idx,
+                    "name": str(item[0] or "") if len(item) > 0 and item[0] is not None else "",
+                    "mimeType": str(item[1] or "") if len(item) > 1 and item[1] is not None else "image/svg+xml",
+                    "mediaId": str(item[3] or "") if len(item) > 3 and item[3] is not None else "",
+                }
+            )
+
+        if not svg_text and not media_id and not layers:
+            raise RuntimeError("Flow frontend SVG RPC returned no SVG content")
+
+        return {
+            "svg": svg_text,
+            "mediaId": media_id or None,
+            "layers": layers,
+            "frontendRpc": "IeYTke" if fetch_mode else "NY6MHc",
+        }
+
+    def _build_frontend_svg_generation_argument(
+        self,
+        *,
+        project_id: str,
+        prompt: str,
+        recaptcha_token: str,
+        aspect_ratio: Optional[str] = None,
+        source_media_id: Optional[str] = None,
+        reference_media_ids: Optional[List[str]] = None,
+    ) -> List[Any]:
+        """Build NY6MHc (_.yA) request argument."""
+        aspect_enum = (
+            self._map_frontend_image_aspect_ratio(aspect_ratio)
+            if aspect_ratio
+            else None
+        )
+        client_context = self._frontend_project_context(project_id, recaptcha_token)
+        formatted_refs: List[List[Any]] = []
+        if source_media_id:
+            formatted_refs.append([str(source_media_id).strip(), None, None, None, 2])
+        for ref_id in reference_media_ids or []:
+            cleaned = str(ref_id or "").strip()
+            if cleaned:
+                formatted_refs.append([cleaned, None, None, None, 1])
+
+        argument: List[Any] = [
+            str(prompt or ""),
+            aspect_enum,
+            None,
+            None,
+            None,
+            client_context,
+        ]
+        if formatted_refs:
+            argument.extend([None, None, None, None, formatted_refs])
+        return argument
 
     def _build_frontend_video_generation_argument(
         self,

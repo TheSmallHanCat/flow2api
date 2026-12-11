@@ -37,7 +37,22 @@ def _safe_updated_flow_cookies(owner, original) -> str:
 
 class CurrentFlowClientMixin:
     FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
-    CURRENT_IMAGE_MODELS = frozenset({"BELUGA", "HARBOR_SEAL", "GEM_PIX_2"})
+    CURRENT_IMAGE_MODELS = frozenset(
+        {
+            "BELUGA",
+            "BELUGA_THINKING_LOW",
+            "BELUGA_THINKING_MED",
+            "BELUGA_THINKING_HIGH",
+            "BELUGA_VERTEX",
+            "HARBOR_SEAL",
+            "GEM_PIX_2",
+            "GEM_PIX_VERTEX",
+            "GEM_PIX_2_VERTEX",
+            "GEM_PIX_PRO_VERTEX",
+            "GEM_PIX_2_LITE_VERTEX",
+            "PAPER_VOLCANO_VERTEX",
+        }
+    )
 
     def _get_runtime_config(self):
         raise NotImplementedError
@@ -378,6 +393,9 @@ class CurrentFlowClientMixin:
         token_image_concurrency: Optional[int] = None,
         progress_callback: Optional[Callable[[str, int], Awaitable[None]]] = None,
         google_cookies: Optional[str] = None,
+        thinking_level: Optional[Any] = None,
+        segment_edits: Optional[List[Any]] = None,
+        image_resolution: Optional[Any] = None,
     ) -> tuple[dict, str, Dict[str, Any]]:
         # Older internal callers may still use the retired Nano Banana 2 key.
         # Update it before submission; never retry an unavailable current model
@@ -431,6 +449,9 @@ class CurrentFlowClientMixin:
                         recaptcha_token=token,
                         session_id=session_id,
                         image_inputs=image_inputs,
+                        thinking_level=thinking_level,
+                        segment_edits=segment_edits,
+                        image_resolution=image_resolution,
                     ),
                     google_cookies=google_cookies,
                     token_id=token_id,
@@ -483,6 +504,38 @@ class CurrentFlowClientMixin:
                     await self._notify_browser_captcha_request_finished(browser_id)
         raise last_error or RuntimeError("Flow frontend image generation failed")
 
+    async def _poll_async_image_media(
+        self,
+        *,
+        project_id: str,
+        media_id: str,
+        operation_id: Optional[str] = None,
+        timeout: int = 300,
+        poll_interval: int = 3,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> str:
+        deadline = time.monotonic() + max(int(timeout or 90), 10)
+        lookup_id = self._normalize_media_name(operation_id or media_id)
+        while time.monotonic() < deadline:
+            media_payload = await self.get_media(
+                self.FRONTEND_ACCESS_TOKEN,
+                media_id,
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+                operation_id=lookup_id if lookup_id != self._normalize_media_name(media_id) else None,
+            )
+            media_url = str(
+                ((media_payload.get("image") or {}).get("generatedImage") or {}).get("fifeUrl")
+                or ((media_payload.get("video") or {}).get("fifeUrl"))
+                or ""
+            ).strip()
+            if media_url:
+                return media_url
+            await asyncio.sleep(poll_interval)
+        raise RuntimeError(f"Flow async image operation timed out: {lookup_id}")
+
     async def upsample_image(
         self,
         at: str,
@@ -504,26 +557,187 @@ class CurrentFlowClientMixin:
         if not token:
             raise RuntimeError("Failed to obtain reCAPTCHA token for image upsample")
         try:
-            # The page sends enum values (verified by capturing the real UI request):
-            # 1 = 2K, 2 = 4K.
-            resolution = 2 if "4K" in str(target_resolution).upper() else 1
+            # Enum values from Flow frontend qVb:
+            # 1 = 2K, 2 = 4K, 3 = 8K (UPSAMPLE_IMAGE_RESOLUTION_E).
+            normalized_res = str(target_resolution or "").strip().upper()
+            if "8K" in normalized_res or normalized_res.endswith("_E"):
+                resolution = 3
+            elif "4K" in normalized_res:
+                resolution = 2
+            else:
+                resolution = 1
+
+            timeout = max(
+                int(self._get_runtime_config().upsample_timeout or 300), 90
+            )
+            normalized_media = self._normalize_media_name(media_id)
+            argument = [
+                normalized_media,
+                resolution,
+                self._frontend_project_context(project_id, token),
+            ]
+
+            if resolution == 3:
+                payload = await self._current_rpc(
+                    rpc_id="LcEY2c",
+                    argument=argument,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                    timeout=timeout,
+                )
+                direct = self._find_media_url(payload) or self._find_encoded_media(payload)
+                if direct:
+                    return direct
+                op_id = self._find_uuid_value(payload, excluded={project_id})
+                return await self._poll_async_image_media(
+                    project_id=project_id,
+                    media_id=normalized_media,
+                    operation_id=op_id or normalized_media,
+                    timeout=timeout,
+                    token_id=token_id,
+                    google_cookies=google_cookies,
+                )
+
             payload = await self._current_rpc(
                 rpc_id="SPrCad",
+                argument=argument,
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+                timeout=timeout,
+            )
+            return self._find_media_url(payload) or self._find_encoded_media(payload)
+        finally:
+            await self._notify_browser_captcha_request_finished(browser_id)
+
+    async def segment_image(
+        self,
+        at: str,
+        project_id: str,
+        media_id: str,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Run CsdYNb object segmentation on a Flow media asset."""
+        normalized_media = self._normalize_media_name(media_id)
+        payload = await self._current_rpc(
+            rpc_id="CsdYNb",
+            argument=[normalized_media],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+            timeout=max(
+                int(self._get_runtime_config().flow_image_request_timeout or 90), 60
+            ),
+        )
+        return self._normalize_frontend_segments_response(payload)
+
+    async def decompose_image_layers(
+        self,
+        at: str,
+        project_id: str,
+        media_id: str,
+        prompt: Optional[str] = None,
+        *,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run b7qELb decompose-image-layers on a Flow media asset."""
+        token, browser_id = await self._get_recaptcha_token(
+            project_id,
+            action="IMAGE_GENERATION",
+            token_id=token_id,
+            website_url=self._build_flow_frontend_project_page_url(project_id),
+        )
+        if not token:
+            raise RuntimeError("Failed to obtain reCAPTCHA token for decompose layers")
+        try:
+            payload = await self._current_rpc(
+                rpc_id="b7qELb",
                 argument=[
                     self._normalize_media_name(media_id),
-                    resolution,
+                    prompt or None,
                     self._frontend_project_context(project_id, token),
                 ],
                 google_cookies=google_cookies,
                 token_id=token_id,
                 project_id=project_id,
                 timeout=max(
-                    int(self._get_runtime_config().upsample_timeout or 300), 90
+                    int(self._get_runtime_config().flow_image_request_timeout or 120),
+                    90,
                 ),
             )
-            return self._find_media_url(payload) or self._find_encoded_media(payload)
+            return self._normalize_frontend_layers_response(payload)
         finally:
             await self._notify_browser_captcha_request_finished(browser_id)
+
+    async def generate_svg_layers(
+        self,
+        at: str,
+        project_id: str,
+        prompt: str,
+        *,
+        aspect_ratio: Optional[str] = None,
+        source_media_id: Optional[str] = None,
+        reference_media_ids: Optional[List[str]] = None,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run NY6MHc layered SVG generation."""
+        token, browser_id = await self._get_recaptcha_token(
+            project_id,
+            action="IMAGE_GENERATION",
+            token_id=token_id,
+            website_url=self._build_flow_frontend_project_page_url(project_id),
+        )
+        if not token:
+            raise RuntimeError("Failed to obtain reCAPTCHA token for SVG generation")
+        try:
+            payload = await self._current_rpc(
+                rpc_id="NY6MHc",
+                argument=self._build_frontend_svg_generation_argument(
+                    project_id=project_id,
+                    prompt=prompt,
+                    recaptcha_token=token,
+                    aspect_ratio=aspect_ratio,
+                    source_media_id=source_media_id,
+                    reference_media_ids=reference_media_ids,
+                ),
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+                timeout=max(
+                    int(self._get_runtime_config().flow_image_request_timeout or 120),
+                    90,
+                ),
+            )
+            return self._normalize_frontend_svg_response(payload, fetch_mode=False)
+        finally:
+            await self._notify_browser_captcha_request_finished(browser_id)
+
+    async def get_svg_layers(
+        self,
+        at: str,
+        project_id: str,
+        media_id: str,
+        *,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run IeYTke to retrieve an existing layered SVG."""
+        payload = await self._current_rpc(
+            rpc_id="IeYTke",
+            argument=[self._normalize_media_name(media_id)],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+            timeout=max(
+                int(self._get_runtime_config().flow_image_request_timeout or 60), 60
+            ),
+        )
+        return self._normalize_frontend_svg_response(payload, fetch_mode=True)
 
     async def _current_generate_video(
         self,

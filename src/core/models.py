@@ -252,11 +252,20 @@ class ChatMessage(BaseModel):
     content: Union[str, List[dict]]  # string or multimodal array
 
 
+class ThinkingConfig(BaseModel):
+    """Gemini thinkingConfig parameters"""
+
+    thinkingLevel: Optional[str] = None  # "minimal", "low", "medium", "high"
+
+    model_config = ConfigDict(extra="allow")
+
+
 class ImageConfig(BaseModel):
     """Gemini imageConfig parameters"""
 
-    aspectRatio: Optional[str] = None  # "16:9", "9:16", "1:1", "4:3", "3:4"
-    imageSize: Optional[str] = None  # "2k", "4k"
+    aspectRatio: Optional[str] = None  # 16:9, 9:16, 1:1, 4:3, 3:4, 2:3, 3:2, 4:5, 5:4, 21:9, 1:4, 4:1, 1:8, 8:1
+    imageSize: Optional[str] = None  # "1k", "2k", "4k", "8k"
+    segmentEdits: Optional[List[Any]] = None
 
     # 兼容 OpenAI/NewAPI 等上游可能透传的 size/quality 或 snake_case 字段
     model_config = ConfigDict(extra="allow")
@@ -266,7 +275,9 @@ class GenerationConfigParam(BaseModel):
     """Gemini generationConfig parameters (for model name resolution)"""
 
     responseModalities: Optional[List[str]] = None  # ["IMAGE", "TEXT"]
+    responseMimeType: Optional[str] = None  # e.g. "image/svg+xml"
     imageConfig: Optional[ImageConfig] = None
+    thinkingConfig: Optional[ThinkingConfig] = None
 
     model_config = ConfigDict(extra="allow")
 

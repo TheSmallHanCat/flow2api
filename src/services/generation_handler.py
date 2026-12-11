@@ -13,7 +13,10 @@ from ..core.monitoring import record_generation_result
 from ..core.models import Task, RequestLog
 from ..core.account_tiers import (
     PAYGATE_TIER_NOT_PAID,
+    PAYGATE_TIER_ONE,
+    PAYGATE_TIER_TIER1P5,
     get_paygate_tier_label,
+    get_paygate_tier_rank,
     get_required_paygate_tier_for_model,
     normalize_user_paygate_tier,
     supports_model_for_tier,
@@ -1128,22 +1131,101 @@ def _apply_current_flow_model_catalog():
         config_entry["display_name"] = display_name
         MODEL_CONFIG[model_id] = config_entry
 
-    image_variants = [
-        (model_id, dict(entry)) for model_id, entry in MODEL_CONFIG.items()
-        if entry.get("type") == "image"
-        and model_id.startswith("gemini-3.1-flash-image-")
-        and entry.get("model_name") == "BELUGA"
-    ]
-    for model_id, entry in image_variants:
-        entry["model_name"] = "BELUGA"
-        register(model_id, entry, "Nano Banana 2.1")
-        lite_entry = dict(entry)
-        lite_entry["model_name"] = "HARBOR_SEAL"
-        register(
-            model_id.replace("gemini-3.1-flash-image-", "gemini-3.1-flash-lite-image-", 1),
-            lite_entry,
-            "Nano Banana 2 Lite",
-        )
+    IMAGE_ASPECT_CONFIGS = (
+        ("landscape", "IMAGE_ASPECT_RATIO_LANDSCAPE"),
+        ("portrait", "IMAGE_ASPECT_RATIO_PORTRAIT"),
+        ("square", "IMAGE_ASPECT_RATIO_SQUARE"),
+        ("four-three", "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE"),
+        ("three-four", "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR"),
+        ("two-three", "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE"),
+        ("three-two", "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO"),
+        ("four-five", "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE"),
+        ("five-four", "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR"),
+        ("ultrawide", "IMAGE_ASPECT_RATIO_ULTRAWIDE"),
+        ("one-four", "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR"),
+        ("four-one", "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE"),
+        ("one-eight", "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT"),
+        ("eight-one", "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE"),
+    )
+    IMAGE_SIZE_CONFIGS = (
+        ("", None),
+        ("-2k", "UPSAMPLE_IMAGE_RESOLUTION_2K"),
+        ("-4k", "UPSAMPLE_IMAGE_RESOLUTION_4K"),
+        ("-8k", "UPSAMPLE_IMAGE_RESOLUTION_E"),
+    )
+
+    def _register_image_family(
+        prefix: str,
+        upstream_model: str,
+        display_name: str,
+        *,
+        is_listed: bool,
+    ) -> None:
+        for aspect_suffix, aspect_enum in IMAGE_ASPECT_CONFIGS:
+            for size_suffix, upsample_enum in IMAGE_SIZE_CONFIGS:
+                entry: Dict[str, Any] = {
+                    "type": "image",
+                    "model_name": upstream_model,
+                    "aspect_ratio": aspect_enum,
+                    "listed": is_listed,
+                    "display_name": display_name,
+                }
+                if upsample_enum:
+                    entry["upsample"] = upsample_enum
+                MODEL_CONFIG[f"{prefix}-{aspect_suffix}{size_suffix}"] = entry
+
+    _register_image_family(
+        "gemini-3.0-pro-image",
+        "GEM_PIX_2",
+        "Nano Banana Pro",
+        is_listed=False,
+    )
+    _register_image_family(
+        "gemini-3.1-flash-image",
+        "BELUGA",
+        "Nano Banana 2.1",
+        is_listed=True,
+    )
+    _register_image_family(
+        "gemini-3.1-flash-lite-image",
+        "HARBOR_SEAL",
+        "Nano Banana 2 Lite",
+        is_listed=True,
+    )
+    _register_image_family(
+        "gemini-3.1-flash-image-thinking-low",
+        "BELUGA_THINKING_LOW",
+        "Nano Banana 2.1 Thinking (Low)",
+        is_listed=True,
+    )
+    _register_image_family(
+        "gemini-3.1-flash-image-thinking-medium",
+        "BELUGA_THINKING_MED",
+        "Nano Banana 2.1 Thinking (Medium)",
+        is_listed=True,
+    )
+    _register_image_family(
+        "gemini-3.1-flash-image-thinking-high",
+        "BELUGA_THINKING_HIGH",
+        "Nano Banana 2.1 Thinking (High)",
+        is_listed=True,
+    )
+
+    register(
+        "gemini-flow-svg",
+        {"type": "svg", "model_name": "FLOW_SVG"},
+        "Flow Layered SVG",
+    )
+    register(
+        "gemini-flow-layers",
+        {"type": "layers", "model_name": "FLOW_LAYERS"},
+        "Flow Image to Layers",
+    )
+    register(
+        "gemini-flow-segments",
+        {"type": "segments", "model_name": "FLOW_SEGMENTS"},
+        "Flow Object Segmentation",
+    )
 
     def t2v(model_key: str, aspect_ratio: str) -> Dict[str, Any]:
         return _make_t2v_config(
@@ -1620,6 +1702,9 @@ class GenerationHandler:
         stream: bool = False,
         base_url_override: Optional[str] = None,
         video_media_id: Optional[str] = None,
+        thinking_level: Optional[str] = None,
+        segment_edits: Optional[List[Any]] = None,
+        aspect_ratio_override: Optional[str] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -1717,7 +1802,7 @@ class GenerationHandler:
             debug_logger.log_info(f"[GENERATION] 正在选择可用Token...")
             token_select_started_at = time.time()
 
-            if generation_type == "image":
+            if generation_type != "video":
                 token = await self.load_balancer.select_token(
                     for_image_generation=True,
                     model=model,
@@ -1745,7 +1830,7 @@ class GenerationHandler:
                     self.load_balancer, "get_unavailable_reason"
                 ):
                     error_msg = await self.load_balancer.get_unavailable_reason(
-                        for_image_generation=(generation_type == "image"),
+                        for_image_generation=(generation_type != "video"),
                         for_video_generation=(generation_type == "video"),
                         model=model,
                     )
@@ -1848,7 +1933,7 @@ class GenerationHandler:
                     response_extra={"project_id": project_id},
                 )
                 prefill_action = (
-                    "IMAGE_GENERATION" if generation_type == "image" else "VIDEO_GENERATION"
+                    "IMAGE_GENERATION" if generation_type != "video" else "VIDEO_GENERATION"
                 )
                 await self.flow_client.prefill_remote_browser_pool(
                     project_id=project_id,
@@ -1872,6 +1957,44 @@ class GenerationHandler:
                         response_state=response_state,
                         request_log_state=request_log_state,
                         pending_token_state=pending_token_state,
+                        thinking_level=thinking_level,
+                        segment_edits=segment_edits,
+                    ):
+                        yield chunk
+                elif generation_type == "svg":
+                    debug_logger.log_info(f"[GENERATION] 开始分层 SVG 生成流程...")
+                    async for chunk in self._handle_svg_generation(
+                        token,
+                        project_id,
+                        prompt,
+                        images,
+                        stream,
+                        aspect_ratio=aspect_ratio_override,
+                        generation_result=generation_result,
+                        response_state=response_state,
+                    ):
+                        yield chunk
+                elif generation_type == "layers":
+                    debug_logger.log_info(f"[GENERATION] 开始图像拆图层流程...")
+                    async for chunk in self._handle_layers_generation(
+                        token,
+                        project_id,
+                        prompt,
+                        images,
+                        stream,
+                        generation_result=generation_result,
+                        response_state=response_state,
+                    ):
+                        yield chunk
+                elif generation_type == "segments":
+                    debug_logger.log_info(f"[GENERATION] 开始图像对象分割流程...")
+                    async for chunk in self._handle_segments_generation(
+                        token,
+                        project_id,
+                        images,
+                        stream,
+                        generation_result=generation_result,
+                        response_state=response_state,
                     ):
                         yield chunk
                 else:  # video
@@ -2032,7 +2155,7 @@ class GenerationHandler:
                     and not getattr(e, "submission_uncertain", False)
                     and not getattr(e, "outcome_unknown", False)
                 ):
-                    scope = "image" if generation_type == "image" else "video"
+                    scope = "image" if generation_type != "video" else "video"
                     if is_quota_error:
                         credits = await self._refresh_token_credits(token)
                         self.load_balancer.mark_quota_cooldown(
@@ -2102,7 +2225,7 @@ class GenerationHandler:
                 if pending_token_state.get("active") and token and self.load_balancer:
                     await self.load_balancer.release_pending(
                         token.id,
-                        for_image_generation=(generation_type == "image"),
+                        for_image_generation=(generation_type != "video"),
                         for_video_generation=(generation_type == "video"),
                     )
                     pending_token_state["active"] = False
@@ -2112,7 +2235,7 @@ class GenerationHandler:
 
     def _get_no_token_error_message(self, generation_type: str) -> str:
         """获取无可用Token时的详细错误信息"""
-        if generation_type == "image":
+        if generation_type != "video":
             return "没有可用的Token进行图片生成。所有Token都处于禁用、冷却、锁定或已过期状态。"
         else:
             return "没有可用的Token进行视频生成。所有Token都处于禁用、冷却、配额耗尽或已过期状态。"
@@ -2194,6 +2317,8 @@ class GenerationHandler:
         response_state: Optional[Dict[str, Any]] = None,
         request_log_state: Optional[Dict[str, Any]] = None,
         pending_token_state: Optional[Dict[str, bool]] = None,
+        thinking_level: Optional[str] = None,
+        segment_edits: Optional[List[Any]] = None,
     ) -> AsyncGenerator:
         """处理图片生成 (同步返回)"""
 
@@ -2248,8 +2373,12 @@ class GenerationHandler:
                     )
                     image_inputs.append(
                         {
-                        "name": media_id,
-                            "imageInputType": "IMAGE_INPUT_TYPE_REFERENCE",
+                            "name": media_id,
+                            "imageInputType": (
+                                "IMAGE_INPUT_TYPE_SOURCE"
+                                if (segment_edits and idx == 0)
+                                else "IMAGE_INPUT_TYPE_REFERENCE"
+                            ),
                         }
                     )
                     if stream:
@@ -2280,23 +2409,86 @@ class GenerationHandler:
                     progress=progress,
                 )
 
-            generate_started_at = time.time()
-            (
-                result,
-                generation_session_id,
-                upstream_trace,
-            ) = await self.flow_client.generate_image(
-                at=token.at,
-                project_id=project_id,
-                prompt=prompt,
-                model_name=model_config["model_name"],
-                aspect_ratio=model_config["aspect_ratio"],
-                image_inputs=image_inputs,
-                token_id=token.id,
-                token_image_concurrency=token.image_concurrency,
-                progress_callback=_image_progress_callback,
-                google_cookies=getattr(token, "google_cookies", None),
+            upsample_resolution = model_config.get("upsample")
+            use_native_2k = (
+                upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K"
+                and get_paygate_tier_rank(normalized_tier)
+                >= get_paygate_tier_rank(PAYGATE_TIER_ONE)
+                and not segment_edits
             )
+            extra_gen_kwargs: Dict[str, Any] = {}
+            if thinking_level is not None:
+                extra_gen_kwargs["thinking_level"] = thinking_level
+            if segment_edits is not None:
+                extra_gen_kwargs["segment_edits"] = segment_edits
+
+            native_2k_used = False
+            generate_started_at = time.time()
+            if use_native_2k:
+                try:
+                    (
+                        result,
+                        generation_session_id,
+                        upstream_trace,
+                    ) = await self.flow_client.generate_image(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_name=model_config["model_name"],
+                        aspect_ratio=model_config["aspect_ratio"],
+                        image_inputs=image_inputs,
+                        token_id=token.id,
+                        token_image_concurrency=token.image_concurrency,
+                        progress_callback=_image_progress_callback,
+                        google_cookies=getattr(token, "google_cookies", None),
+                        image_resolution="2k",
+                        **extra_gen_kwargs,
+                    )
+                    native_2k_used = True
+                    upsample_resolution = None
+                except Exception as native_err:
+                    if getattr(native_err, "outcome_unknown", False) or getattr(
+                        native_err, "submission_uncertain", False
+                    ):
+                        raise
+                    debug_logger.log_warning(
+                        f"[GENERATION] 原生 2K 生图失败，回退默认生图 + SPrCad 2K 放大: {native_err}"
+                    )
+                    (
+                        result,
+                        generation_session_id,
+                        upstream_trace,
+                    ) = await self.flow_client.generate_image(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_name=model_config["model_name"],
+                        aspect_ratio=model_config["aspect_ratio"],
+                        image_inputs=image_inputs,
+                        token_id=token.id,
+                        token_image_concurrency=token.image_concurrency,
+                        progress_callback=_image_progress_callback,
+                        google_cookies=getattr(token, "google_cookies", None),
+                        **extra_gen_kwargs,
+                    )
+            else:
+                (
+                    result,
+                    generation_session_id,
+                    upstream_trace,
+                ) = await self.flow_client.generate_image(
+                    at=token.at,
+                    project_id=project_id,
+                    prompt=prompt,
+                    model_name=model_config["model_name"],
+                    aspect_ratio=model_config["aspect_ratio"],
+                    image_inputs=image_inputs,
+                    token_id=token.id,
+                    token_image_concurrency=token.image_concurrency,
+                    progress_callback=_image_progress_callback,
+                    google_cookies=getattr(token, "google_cookies", None),
+                    **extra_gen_kwargs,
+                )
             if image_trace is not None:
                 image_trace["generate_api_ms"] = int(
                     (time.time() - generate_started_at) * 1000
@@ -2338,11 +2530,16 @@ class GenerationHandler:
                 "origin_image_url": image_url,
             }
 
-            # 检查是否需要 upsample
-            upsample_resolution = model_config.get("upsample")
+            # 检查是否需要 upsample (原生 2K 成功时跳过 SPrCad)
             if upsample_resolution and media_id:
                 upsample_started_at = time.time()
-                resolution_name = "4K" if "4K" in upsample_resolution else "2K"
+                upper_res = str(upsample_resolution).upper()
+                if "8K" in upper_res or upper_res.endswith("_E"):
+                    resolution_name = "8K"
+                elif "4K" in upper_res:
+                    resolution_name = "4K"
+                else:
+                    resolution_name = "2K"
                 await self._update_request_log_progress(
                     request_log_state,
                     token_id=token.id,
@@ -2579,6 +2776,8 @@ class GenerationHandler:
                 "origin_image_url": image_url,
                 "final_image_url": local_url,
             }
+            if native_2k_used:
+                final_assets["native_2k"] = True
             # 保留放大失败回退标记（如有），便于调用方感知实际交付分辨率
             upscaled_marker = (response_state.get("generated_assets") or {}).get(
                 "upscaled_image"
@@ -2600,6 +2799,162 @@ class GenerationHandler:
 
         finally:
             pass
+
+    async def _handle_svg_generation(
+        self,
+        token,
+        project_id: str,
+        prompt: str,
+        images: Optional[List[bytes]],
+        stream: bool,
+        *,
+        aspect_ratio: Optional[str] = None,
+        generation_result: Optional[Dict[str, Any]] = None,
+        response_state: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator:
+        if response_state is None:
+            response_state = self._create_response_state()
+
+        source_media_id: Optional[str] = None
+        reference_media_ids: List[str] = []
+        aspect_for_upload = aspect_ratio or "IMAGE_ASPECT_RATIO_LANDSCAPE"
+        for idx, image_bytes in enumerate(images or []):
+            media_id = await self.flow_client.upload_image(
+                token.at,
+                image_bytes,
+                aspect_for_upload,
+                project_id=project_id,
+                token_id=token.id,
+                google_cookies=getattr(token, "google_cookies", None),
+            )
+            if idx == 0:
+                source_media_id = media_id
+            else:
+                reference_media_ids.append(media_id)
+
+        svg_result = await self.flow_client.generate_svg_layers(
+            token.at,
+            project_id,
+            prompt,
+            aspect_ratio=aspect_ratio,
+            source_media_id=source_media_id,
+            reference_media_ids=reference_media_ids or None,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        svg_markup = svg_result.get("svg") or ""
+        if svg_markup:
+            svg_b64 = base64.b64encode(svg_markup.encode("utf-8")).decode("ascii")
+            payload_uri = f"data:image/svg+xml;base64,{svg_b64}"
+            media_type = "image"
+            formatted_stream = f"![Generated Image]({payload_uri})"
+        else:
+            payload_uri = json.dumps(svg_result, ensure_ascii=False)
+            media_type = "text"
+            formatted_stream = payload_uri
+
+        response_state["generated_assets"] = {
+            "type": "svg",
+            "media_id": svg_result.get("mediaId"),
+            "layers": svg_result.get("layers") or [],
+        }
+        self._mark_generation_succeeded(generation_result)
+        if stream:
+            yield self._create_stream_chunk(formatted_stream, finish_reason="stop")
+        else:
+            yield self._create_completion_response(payload_uri, media_type=media_type)
+
+    async def _handle_layers_generation(
+        self,
+        token,
+        project_id: str,
+        prompt: str,
+        images: Optional[List[bytes]],
+        stream: bool,
+        *,
+        generation_result: Optional[Dict[str, Any]] = None,
+        response_state: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator:
+        if response_state is None:
+            response_state = self._create_response_state()
+
+        if not images:
+            self._mark_generation_failed(
+                generation_result, "图像拆图层需要至少提供 1 张输入图片"
+            )
+            yield self._create_error_response(
+                "图像拆图层需要至少提供 1 张输入图片", status_code=400
+            )
+            return
+
+        media_id = await self.flow_client.upload_image(
+            token.at,
+            images[0],
+            "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            project_id=project_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        layers_result = await self.flow_client.decompose_image_layers(
+            token.at,
+            project_id,
+            media_id,
+            prompt=prompt or None,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        output_text = json.dumps(layers_result, ensure_ascii=False)
+        response_state["generated_assets"] = {"type": "layers", **layers_result}
+        self._mark_generation_succeeded(generation_result)
+        if stream:
+            yield self._create_stream_chunk(output_text, finish_reason="stop")
+        else:
+            yield self._create_completion_response(output_text, media_type="text")
+
+    async def _handle_segments_generation(
+        self,
+        token,
+        project_id: str,
+        images: Optional[List[bytes]],
+        stream: bool,
+        *,
+        generation_result: Optional[Dict[str, Any]] = None,
+        response_state: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator:
+        if response_state is None:
+            response_state = self._create_response_state()
+
+        if not images:
+            self._mark_generation_failed(
+                generation_result, "对象分割需要至少提供 1 张输入图片"
+            )
+            yield self._create_error_response(
+                "对象分割需要至少提供 1 张输入图片", status_code=400
+            )
+            return
+
+        media_id = await self.flow_client.upload_image(
+            token.at,
+            images[0],
+            "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            project_id=project_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        segments_result = await self.flow_client.segment_image(
+            token.at,
+            project_id,
+            media_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        output_text = json.dumps(segments_result, ensure_ascii=False)
+        response_state["generated_assets"] = {"type": "segments", **segments_result}
+        self._mark_generation_succeeded(generation_result)
+        if stream:
+            yield self._create_stream_chunk(output_text, finish_reason="stop")
+        else:
+            yield self._create_completion_response(output_text, media_type="text")
 
     async def _handle_video_generation(
         self,
@@ -3065,6 +3420,162 @@ class GenerationHandler:
         finally:
             pass
 
+    async def _handle_svg_generation(
+        self,
+        token,
+        project_id: str,
+        prompt: str,
+        images: Optional[List[bytes]],
+        stream: bool,
+        *,
+        aspect_ratio: Optional[str] = None,
+        generation_result: Optional[Dict[str, Any]] = None,
+        response_state: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator:
+        if response_state is None:
+            response_state = self._create_response_state()
+
+        source_media_id: Optional[str] = None
+        reference_media_ids: List[str] = []
+        aspect_for_upload = aspect_ratio or "IMAGE_ASPECT_RATIO_LANDSCAPE"
+        for idx, image_bytes in enumerate(images or []):
+            media_id = await self.flow_client.upload_image(
+                token.at,
+                image_bytes,
+                aspect_for_upload,
+                project_id=project_id,
+                token_id=token.id,
+                google_cookies=getattr(token, "google_cookies", None),
+            )
+            if idx == 0:
+                source_media_id = media_id
+            else:
+                reference_media_ids.append(media_id)
+
+        svg_result = await self.flow_client.generate_svg_layers(
+            token.at,
+            project_id,
+            prompt,
+            aspect_ratio=aspect_ratio,
+            source_media_id=source_media_id,
+            reference_media_ids=reference_media_ids or None,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        svg_markup = svg_result.get("svg") or ""
+        if svg_markup:
+            svg_b64 = base64.b64encode(svg_markup.encode("utf-8")).decode("ascii")
+            payload_uri = f"data:image/svg+xml;base64,{svg_b64}"
+            media_type = "image"
+            formatted_stream = f"![Generated Image]({payload_uri})"
+        else:
+            payload_uri = json.dumps(svg_result, ensure_ascii=False)
+            media_type = "text"
+            formatted_stream = payload_uri
+
+        response_state["generated_assets"] = {
+            "type": "svg",
+            "media_id": svg_result.get("mediaId"),
+            "layers": svg_result.get("layers") or [],
+        }
+        self._mark_generation_succeeded(generation_result)
+        if stream:
+            yield self._create_stream_chunk(formatted_stream, finish_reason="stop")
+        else:
+            yield self._create_completion_response(payload_uri, media_type=media_type)
+
+    async def _handle_layers_generation(
+        self,
+        token,
+        project_id: str,
+        prompt: str,
+        images: Optional[List[bytes]],
+        stream: bool,
+        *,
+        generation_result: Optional[Dict[str, Any]] = None,
+        response_state: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator:
+        if response_state is None:
+            response_state = self._create_response_state()
+
+        if not images:
+            self._mark_generation_failed(
+                generation_result, "图像拆图层需要至少提供 1 张输入图片"
+            )
+            yield self._create_error_response(
+                "图像拆图层需要至少提供 1 张输入图片", status_code=400
+            )
+            return
+
+        media_id = await self.flow_client.upload_image(
+            token.at,
+            images[0],
+            "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            project_id=project_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        layers_result = await self.flow_client.decompose_image_layers(
+            token.at,
+            project_id,
+            media_id,
+            prompt=prompt or None,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        output_text = json.dumps(layers_result, ensure_ascii=False)
+        response_state["generated_assets"] = {"type": "layers", **layers_result}
+        self._mark_generation_succeeded(generation_result)
+        if stream:
+            yield self._create_stream_chunk(output_text, finish_reason="stop")
+        else:
+            yield self._create_completion_response(output_text, media_type="text")
+
+    async def _handle_segments_generation(
+        self,
+        token,
+        project_id: str,
+        images: Optional[List[bytes]],
+        stream: bool,
+        *,
+        generation_result: Optional[Dict[str, Any]] = None,
+        response_state: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator:
+        if response_state is None:
+            response_state = self._create_response_state()
+
+        if not images:
+            self._mark_generation_failed(
+                generation_result, "对象分割需要至少提供 1 张输入图片"
+            )
+            yield self._create_error_response(
+                "对象分割需要至少提供 1 张输入图片", status_code=400
+            )
+            return
+
+        media_id = await self.flow_client.upload_image(
+            token.at,
+            images[0],
+            "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            project_id=project_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        segments_result = await self.flow_client.segment_image(
+            token.at,
+            project_id,
+            media_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        output_text = json.dumps(segments_result, ensure_ascii=False)
+        response_state["generated_assets"] = {"type": "segments", **segments_result}
+        self._mark_generation_succeeded(generation_result)
+        if stream:
+            yield self._create_stream_chunk(output_text, finish_reason="stop")
+        else:
+            yield self._create_completion_response(output_text, media_type="text")
+
     async def _poll_video_result(
         self,
         token,
@@ -3466,8 +3977,8 @@ class GenerationHandler:
         import json
         import time
 
-        # 可用性检查: 返回纯文本消息
-        if is_availability_check:
+        # 可用性检查或纯文本/JSON工具响应: 返回纯文本消息
+        if is_availability_check or media_type == "text":
             formatted_content = content
         else:
             # 媒体生成: 根据媒体类型格式化内容为Markdown
