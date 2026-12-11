@@ -1130,9 +1130,15 @@ def _apply_current_flow_model_catalog():
     for config_entry in MODEL_CONFIG.values():
         config_entry["listed"] = False
 
-    def register(model_id: str, config_entry: Dict[str, Any], display_name: str):
+    def register(
+        model_id: str,
+        config_entry: Dict[str, Any],
+        display_name: str,
+        *,
+        listed: bool = False,
+    ):
         config_entry = dict(config_entry)
-        config_entry["listed"] = True
+        config_entry["listed"] = listed
         config_entry["display_name"] = display_name
         MODEL_CONFIG[model_id] = config_entry
 
@@ -1189,47 +1195,70 @@ def _apply_current_flow_model_catalog():
         "gemini-3.1-flash-image",
         "BELUGA",
         "Nano Banana 2.1",
-        is_listed=True,
+        is_listed=False,
     )
     _register_image_family(
         "gemini-3.1-flash-lite-image",
         "HARBOR_SEAL",
         "Nano Banana 2 Lite",
-        is_listed=True,
+        is_listed=False,
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-low",
         "BELUGA_THINKING_LOW",
         "Nano Banana 2.1 Thinking (Low)",
-        is_listed=True,
+        is_listed=False,
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-medium",
         "BELUGA_THINKING_MED",
         "Nano Banana 2.1 Thinking (Medium)",
-        is_listed=True,
+        is_listed=False,
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-high",
         "BELUGA_THINKING_HIGH",
         "Nano Banana 2.1 Thinking (High)",
-        is_listed=True,
+        is_listed=False,
     )
 
+    register(
+        "gemini-3.1-flash-image",
+        {
+            "type": "image",
+            "model_name": "BELUGA",
+            "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+        },
+        "Nano Banana 2.1",
+        listed=True,
+    )
+    register(
+        "gemini-3.1-flash-lite-image",
+        {
+            "type": "image",
+            "model_name": "HARBOR_SEAL",
+            "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+        },
+        "Nano Banana 2 Lite",
+        listed=True,
+    )
     register(
         "gemini-flow-svg",
         {"type": "svg", "model_name": "FLOW_SVG"},
         "Flow Layered SVG",
+        listed=True,
     )
     register(
         "gemini-flow-layers",
         {"type": "layers", "model_name": "FLOW_LAYERS"},
         "Flow Image to Layers",
+        listed=True,
     )
     register(
         "gemini-flow-segments",
         {"type": "segments", "model_name": "FLOW_SEGMENTS"},
         "Flow Object Segmentation",
+        listed=True,
     )
 
     def t2v(model_key: str, aspect_ratio: str) -> Dict[str, Any]:
@@ -1452,19 +1481,64 @@ def _apply_current_flow_model_catalog():
             )
 
     register(
-        "veo-3.1-lite",
-        t2v("veo_3_1_t2v_lite", landscape),
-        "Veo 3.1 - Lite · 8s · landscape",
+        "omni-1.2-flash",
+        {
+            "type": "video",
+            "video_type": "omni",
+            "model_key": "macaron_cookie_t2v_8s",
+            "reference_model_key": "macaron_cookie_r2v_8s",
+            "reference_duration": 8,
+            "aspect_ratio": landscape,
+            "supports_images": True,
+            "min_images": 0,
+            "max_images": 3,
+            "use_v2_model_config": True,
+            "allow_tier_upgrade": False,
+        },
+        "Omni 1.2 Flash",
+        listed=True,
+    )
+    register(
+        "omni-1.2-flash-extend",
+        extend("macaron_cookie_extend_8s", landscape),
+        "Omni 1.2 Flash Extend",
+        listed=True,
     )
     register(
         "veo-3.1-fast",
         t2v("veo_3_1_t2v_fast", landscape),
-        "Veo 3.1 - Fast · 8s · landscape",
+        "Veo 3.1 Fast",
+        listed=True,
     )
     register(
         "veo-3.1-quality",
         t2v("veo_3_1_t2v", landscape),
-        "Veo 3.1 - Quality · 8s · landscape",
+        "Veo 3.1 Quality",
+        listed=True,
+    )
+    register(
+        "veo-3.1-lite",
+        t2v("veo_3_1_t2v_lite", landscape),
+        "Veo 3.1 Lite",
+        listed=True,
+    )
+    register(
+        "veo-3.1-fast-extend",
+        extend("veo_3_1_extend_fast_landscape_ultra_relaxed", landscape),
+        "Veo 3.1 Fast Extend",
+        listed=True,
+    )
+    register(
+        "veo-3.1-quality-extend",
+        extend("veo_3_1_extend_landscape", landscape),
+        "Veo 3.1 Quality Extend",
+        listed=True,
+    )
+    register(
+        "veo-3.1-lite-extend",
+        extend("veo_3_1_extension_lite", landscape),
+        "Veo 3.1 Lite Extend",
+        listed=True,
     )
     register(
         "omni-1.1-flash",
@@ -1482,23 +1556,6 @@ def _apply_current_flow_model_catalog():
             "allow_tier_upgrade": False,
         },
         "Omni 1.1 Flash · 8s · landscape",
-    )
-    register(
-        "omni-1.2-flash",
-        {
-            "type": "video",
-            "video_type": "omni",
-            "model_key": "macaron_cookie_t2v_8s",
-            "reference_model_key": "macaron_cookie_r2v_8s",
-            "reference_duration": 8,
-            "aspect_ratio": landscape,
-            "supports_images": True,
-            "min_images": 0,
-            "max_images": 3,
-            "use_v2_model_config": True,
-            "allow_tier_upgrade": False,
-        },
-        "Omni 1.2 Flash · 8s · landscape",
     )
 
 

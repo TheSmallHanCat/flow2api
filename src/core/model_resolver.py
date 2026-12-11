@@ -786,6 +786,132 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
     }
 
 
+_CANONICAL_VIDEO_FAMILIES = ("fast", "quality", "lite")
+_CANONICAL_VEO_MODELS = {f"veo-3.1-{family}" for family in _CANONICAL_VIDEO_FAMILIES}
+_CANONICAL_VEO_EXTEND_MODELS = {
+    f"veo-3.1-{family}-extend" for family in _CANONICAL_VIDEO_FAMILIES
+}
+_VEO_DEFAULT_I2V_MAP = {
+    "fast": {
+        "landscape": "veo_3_1_i2v_s_fast_fl",
+        "portrait": "veo_3_1_i2v_s_fast_portrait_fl",
+    },
+    "quality": {
+        "landscape": "veo_3_1_i2v_s_landscape",
+        "portrait": "veo_3_1_i2v_s_portrait",
+    },
+    "lite": {
+        "landscape": "veo_3_1_i2v_lite_landscape",
+        "portrait": "veo_3_1_i2v_lite_portrait",
+    },
+}
+
+
+def _parse_duration_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = int(round(value))
+        return parsed if parsed > 0 else None
+    text = str(value).strip().rstrip("sS").strip()
+    if text.isdigit():
+        parsed = int(text)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _extract_duration_seconds(request: Any) -> Optional[int]:
+    """Extract durationSeconds from videoConfig / generationConfig / extra fields."""
+    if request is None:
+        return None
+
+    def _from_container(container: Any) -> Optional[int]:
+        if container is None:
+            return None
+        video_cfg = _read_value(container, "videoConfig", "video_config")
+        for src in (video_cfg, container):
+            val = _read_value(src, "durationSeconds", "duration_seconds", "duration")
+            parsed = _parse_duration_int(val)
+            if parsed is not None:
+                return parsed
+        return None
+
+    gen_config = getattr(request, "generationConfig", None)
+    parsed = _from_container(gen_config)
+    if parsed is not None:
+        return parsed
+
+    extra = getattr(request, "__pydantic_extra__", None) or {}
+    if isinstance(extra, dict):
+        gen_raw = extra.get("generationConfig")
+        if not isinstance(gen_raw, dict):
+            extra_body = extra.get("extra_body") or extra.get("extraBody")
+            if isinstance(extra_body, dict):
+                gen_raw = extra_body.get("generationConfig")
+        parsed = _from_container(gen_raw)
+        if parsed is not None:
+            return parsed
+        parsed = _from_container(extra)
+        if parsed is not None:
+            return parsed
+
+    return None
+
+
+def _resolve_canonical_video_model(
+    model: str,
+    request: Any,
+    model_config: Optional[Dict[str, Any]],
+    images: Any,
+) -> Optional[str]:
+    aspect_ratio, _ = _extract_generation_params(request) if request else (None, None)
+    if aspect_ratio not in ("landscape", "portrait"):
+        aspect_ratio = _infer_aspect_ratio_from_images(images, video_mode=True)
+    if aspect_ratio not in ("landscape", "portrait"):
+        aspect_ratio = "landscape"
+
+    seconds = _extract_duration_seconds(request)
+    candidate: Optional[str] = None
+
+    if model == "omni-1.2-flash":
+        dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
+        candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}"
+    elif model == "omni-1.2-flash-extend":
+        dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
+        candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}"
+    elif model == "omni-1.1-flash":
+        dur = seconds if seconds in (4, 6, 8, 10) else 8
+        candidate = f"omni-1.1-flash-{dur}s-{aspect_ratio}"
+    elif model in _CANONICAL_VEO_EXTEND_MODELS:
+        family = model.split("-")[2]
+        candidate = f"veo-3.1-{family}-extend-8s-{aspect_ratio}"
+    elif model in _CANONICAL_VEO_MODELS:
+        family = model.rsplit("-", 1)[-1]
+        img_count = len(images) if isinstance(images, (list, tuple)) else 0
+        if img_count >= 3 and family in ("fast", "lite"):
+            candidate = f"veo-3.1-{family}-r2v-8s-{aspect_ratio}"
+        elif img_count >= 1:
+            if seconds in (4, 6):
+                candidate = f"veo-3.1-{family}-i2v-{seconds}s-{aspect_ratio}"
+            else:
+                default_i2v = _VEO_DEFAULT_I2V_MAP[family][aspect_ratio]
+                if not model_config or default_i2v in model_config:
+                    candidate = default_i2v
+                else:
+                    candidate = f"veo-3.1-{family}-i2v-6s-{aspect_ratio}"
+        else:
+            dur = seconds if seconds in (4, 6, 8) else 8
+            candidate = f"veo-3.1-{family}-{dur}s-{aspect_ratio}"
+
+    if candidate and (not model_config or candidate in model_config):
+        debug_logger.log_info(
+            f"[MODEL_RESOLVER] 视频模型名转换: {model} → {candidate} "
+            f"(aspectRatio={aspect_ratio}, durationSeconds={seconds or 'default'})"
+        )
+        return candidate
+    return None
+
+
 def resolve_model_name(
     model: str, request=None, model_config: Dict[str, Any] = None, images: Any = None
 ) -> str:
@@ -862,7 +988,19 @@ def resolve_model_name(
         )
         return resolved
 
-    # ────── 视频模型解析 ──────
+    # ────── 标准精简视频模型解析 (aspectRatio + durationSeconds + 参考图数量) ──────
+    if (
+        model in _CANONICAL_VEO_MODELS
+        or model in _CANONICAL_VEO_EXTEND_MODELS
+        or model in {"omni-1.2-flash", "omni-1.2-flash-extend", "omni-1.1-flash"}
+    ):
+        resolved_canonical = _resolve_canonical_video_model(
+            model, request, model_config, images
+        )
+        if resolved_canonical:
+            return resolved_canonical
+
+    # ────── 兼容视频基础别名解析 ──────
     if model in VIDEO_BASE_MODELS:
         aspect_ratio, image_size = (
             _extract_generation_params(request) if request else (None, None)
@@ -906,7 +1044,7 @@ def resolve_model_name(
 
 
 def get_base_model_aliases() -> Dict[str, str]:
-    """返回所有简化模型名（别名）及其描述，用于 /v1/models 接口展示。"""
+    """返回标准基础模型名及其能力说明，用于 /v1/models/aliases 接口展示。"""
     aliases = {}
 
     for alias, base in IMAGE_BASE_MODELS.items():
@@ -917,9 +1055,15 @@ def get_base_model_aliases() -> Dict[str, str]:
             desc_parts.append(f"sizes: {', '.join(sizes)}")
         aliases[alias] = f"Image generation (alias) - {'; '.join(desc_parts)}"
 
-    for alias in VIDEO_BASE_MODELS:
-        aliases[alias] = (
-            "Video generation (alias) - supports landscape/portrait via generationConfig"
-        )
-
+    canonical_videos = {
+        "omni-1.2-flash": "Omni 1.2 Flash - supports aspectRatio (16:9/9:16), durationSeconds (3-15), and up to 3 images",
+        "omni-1.2-flash-extend": "Omni 1.2 Flash Extend - supports aspectRatio (16:9/9:16) and durationSeconds (3-10)",
+        "veo-3.1-fast": "Veo 3.1 Fast - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
+        "veo-3.1-quality": "Veo 3.1 Quality - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8) and I2V",
+        "veo-3.1-lite": "Veo 3.1 Lite - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
+        "veo-3.1-fast-extend": "Veo 3.1 Fast Extend - supports aspectRatio (16:9/9:16)",
+        "veo-3.1-quality-extend": "Veo 3.1 Quality Extend - supports aspectRatio (16:9/9:16)",
+        "veo-3.1-lite-extend": "Veo 3.1 Lite Extend - supports aspectRatio (16:9/9:16)",
+    }
+    aliases.update(canonical_videos)
     return aliases

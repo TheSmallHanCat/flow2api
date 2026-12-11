@@ -98,8 +98,10 @@ class FlowBootstrapCacheTests(unittest.IsolatedAsyncioTestCase):
 
 class CatalogI18nAndFileCachePerfTests(unittest.IsolatedAsyncioTestCase):
     async def test_cached_model_catalog_routes_and_known_video_keys(self):
+        import types
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
+        from src.core.model_resolver import resolve_model_name
 
         app = FastAPI()
         app.include_router(routes.router)
@@ -113,8 +115,75 @@ class CatalogI18nAndFileCachePerfTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r3.status_code, 200)
+        self.assertEqual(len(r1.json()["data"]), 13)
+        self.assertEqual(len(r2.json()["models"]), 13)
         self.assertEqual(len(r1.json()["data"]), len(routes._get_openai_model_catalog()))
         self.assertEqual(len(r2.json()["models"]), len(routes._get_gemini_model_catalog()))
+
+        # Legacy suffixed SKUs stay hidden from public list yet still resolve on direct lookup
+        r_legacy = test_client.get("/v1beta/models/gemini-3.1-flash-image-landscape-2k")
+        self.assertEqual(r_legacy.status_code, 200)
+
+        # Canonical models resolve cleanly via generationConfig params & image count
+        self.assertEqual(
+            resolve_model_name(
+                "omni-1.2-flash",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="9:16", videoConfig=types.SimpleNamespace(durationSeconds=15))),
+                model_config=MODEL_CONFIG,
+            ),
+            "omni-1.2-flash-15s-portrait",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "omni-1.2-flash-extend",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="16:9", durationSeconds=6)),
+                model_config=MODEL_CONFIG,
+            ),
+            "omni-1.2-flash-extend-6s-landscape",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "veo-3.1-fast",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="9:16", videoConfig=types.SimpleNamespace(durationSeconds=4))),
+                model_config=MODEL_CONFIG,
+            ),
+            "veo-3.1-fast-4s-portrait",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "veo-3.1-fast",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="16:9", durationSeconds=6)),
+                model_config=MODEL_CONFIG,
+                images=[b"img1"],
+            ),
+            "veo-3.1-fast-i2v-6s-landscape",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "veo-3.1-fast",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="9:16")),
+                model_config=MODEL_CONFIG,
+                images=[b"img1", b"img2", b"img3"],
+            ),
+            "veo-3.1-fast-r2v-8s-portrait",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "veo-3.1-fast-extend",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="9:16")),
+                model_config=MODEL_CONFIG,
+            ),
+            "veo-3.1-fast-extend-8s-portrait",
+        )
+        self.assertEqual(
+            resolve_model_name(
+                "gemini-3.1-flash-image",
+                types.SimpleNamespace(generationConfig=types.SimpleNamespace(aspectRatio="21:9", imageSize="4K")),
+                model_config=MODEL_CONFIG,
+            ),
+            "gemini-3.1-flash-image-ultrawide-4k",
+        )
+
         self.assertEqual(translate_message("Invalid API key", "zh-CN"), "API Key 无效")
         self.assertIn("veo_3_1_t2v_fast", _known_video_model_keys())
         self.assertGreater(len(MODEL_CONFIG), 500)
@@ -135,9 +204,11 @@ class EmbeddedTestUiTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         manage_html = (root / "static" / "manage.html").read_text(encoding="utf-8")
         self.assertNotIn('href="/test"', manage_html)
+        self.assertNotIn("/v1/models/aliases", manage_html)
         self.assertIn("switchTab('test')", manage_html)
         self.assertIn('id="panelTest"', manage_html)
         self.assertIn('id="testApiKey"', manage_html)
+        self.assertIn('id="testDurationSeconds"', manage_html)
         self.assertIn("ensureTestApiKey", manage_html)
         self.assertIn("runEmbeddedTestGeneration", manage_html)
         self.assertIn("PAYGATE_TIER_TIER1P5", manage_html)

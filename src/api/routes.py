@@ -999,10 +999,14 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
     catalog = _get_gemini_model_catalog()
     description = catalog.get(model)
     if not description:
-        return JSONResponse(
-            status_code=404,
-            content=_build_gemini_error_payload(404, f"Model not found: {model}"),
-        )
+        legacy_cfg = MODEL_CONFIG.get(model)
+        if legacy_cfg:
+            description = _build_model_description(legacy_cfg)
+        else:
+            return JSONResponse(
+                status_code=404,
+                content=_build_gemini_error_payload(404, f"Model not found: {model}"),
+            )
 
     return _build_gemini_model_resource(model, description)
 

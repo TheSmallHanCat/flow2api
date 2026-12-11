@@ -117,12 +117,16 @@ class ImageModelCatalogTests(unittest.TestCase):
             self.assertEqual(counterpart["model_name"], "HARBOR_SEAL")
             self.assertEqual(entry["aspect_ratio"], counterpart["aspect_ratio"])
             self.assertEqual(entry.get("upsample"), counterpart.get("upsample"))
-            self.assertTrue(entry["listed"])
-            self.assertTrue(counterpart["listed"])
+            self.assertFalse(entry["listed"])
+            self.assertFalse(counterpart["listed"])
         openai = {entry["id"] for entry in _get_openai_model_catalog()}
         gemini = _get_gemini_model_catalog()
-        self.assertTrue(set(primary) | set(lite) <= openai)
-        self.assertTrue(set(primary) | set(lite) <= set(gemini))
+        self.assertIn("gemini-3.1-flash-image", openai)
+        self.assertIn("gemini-3.1-flash-lite-image", openai)
+        self.assertIn("gemini-3.1-flash-image", gemini)
+        self.assertIn("gemini-3.1-flash-lite-image", gemini)
+        self.assertTrue((set(primary) | set(lite)).isdisjoint(openai))
+        self.assertTrue((set(primary) | set(lite)).isdisjoint(set(gemini)))
         self.assertEqual(
             MODEL_CONFIG["gemini-3.0-pro-image-landscape"]["model_name"], "GEM_PIX_2"
         )

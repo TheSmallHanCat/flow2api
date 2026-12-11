@@ -24,13 +24,19 @@ class VeoLiteModelResolverTests(unittest.TestCase):
     def test_public_catalog_exposes_current_flow_families(self):
         listed = {item["id"] for item in _get_openai_model_catalog()}
 
-        self.assertIn("veo-3.1-lite-4s-landscape", listed)
-        self.assertIn("veo-3.1-fast-4s-landscape", listed)
-        self.assertIn("veo-3.1-quality-4s-landscape", listed)
-        self.assertIn("omni-1.1-flash-4s-landscape", listed)
+        self.assertIn("veo-3.1-lite", listed)
         self.assertIn("veo-3.1-fast", listed)
-        self.assertIn("omni-1.1-flash", listed)
+        self.assertIn("veo-3.1-quality", listed)
+        self.assertIn("veo-3.1-lite-extend", listed)
+        self.assertIn("veo-3.1-fast-extend", listed)
+        self.assertIn("veo-3.1-quality-extend", listed)
+        self.assertNotIn("veo-3.1-lite-4s-landscape", listed)
+        self.assertNotIn("veo-3.1-fast-4s-landscape", listed)
+        self.assertNotIn("veo-3.1-quality-4s-landscape", listed)
+        self.assertNotIn("omni-1.1-flash-4s-landscape", listed)
+        self.assertNotIn("omni-1.1-flash", listed)
         self.assertNotIn("veo_3_1_t2v_fast_landscape_4s", listed)
+        self.assertIn("veo-3.1-fast-4s-landscape", MODEL_CONFIG)
         self.assertIn("veo_3_1_t2v_fast_landscape_4s", MODEL_CONFIG)
 
     def test_current_aliases_use_live_upstream_keys(self):
@@ -57,12 +63,12 @@ class VeoLiteModelResolverTests(unittest.TestCase):
         listed = {item["id"] for item in _get_openai_model_catalog()}
 
         self.assertIn("omni-1.2-flash", listed)
-        for seconds in (3, 4, 5, 6, 7, 8, 9, 10):
-            self.assertIn(f"omni-1.2-flash-{seconds}s-landscape", listed)
-            self.assertIn(f"omni-1.2-flash-{seconds}s-portrait", listed)
-        for seconds in (11, 12, 13, 14, 15):
-            self.assertIn(f"omni-1.2-flash-{seconds}s-portrait", listed)
-            self.assertIn(f"omni-1.2-flash-{seconds}s-landscape", listed)
+        self.assertIn("omni-1.2-flash-extend", listed)
+        for seconds in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+            self.assertNotIn(f"omni-1.2-flash-{seconds}s-landscape", listed)
+            self.assertNotIn(f"omni-1.2-flash-{seconds}s-portrait", listed)
+            self.assertIn(f"omni-1.2-flash-{seconds}s-landscape", MODEL_CONFIG)
+            self.assertIn(f"omni-1.2-flash-{seconds}s-portrait", MODEL_CONFIG)
 
         landscape_8s = MODEL_CONFIG["omni-1.2-flash-8s-landscape"]
         self.assertEqual(landscape_8s["model_key"], "macaron_cookie_t2v_8s")
