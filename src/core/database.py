@@ -3,9 +3,11 @@
 import asyncio
 import aiosqlite
 import json
+import os
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
 from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type
 from .models import (
@@ -29,25 +31,130 @@ from .models import (
 class Database:
     """SQLite database manager"""
 
-    def __init__(self, db_path: str = None):
+    def __init__(self, db_path: str = None, *, pool_connections: Optional[bool] = None):
+        explicit_db_path = db_path is not None
         if db_path is None:
             # Store database in data directory
             data_dir = Path(__file__).parent.parent.parent / "data"
             data_dir.mkdir(exist_ok=True)
             db_path = str(data_dir / "flow.db")
         self.db_path = db_path
+        self._pool_enabled = (not explicit_db_path) if pool_connections is None else bool(pool_connections)
         self._write_lock = asyncio.Lock()
         self._connect_timeout = 30
         self._busy_timeout_ms = 30000
+        self._pool_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pool_db_stat: Optional[Tuple[int, int]] = None
+        self._write_conn: Optional[aiosqlite.Connection] = None
+        self._read_pool: Optional[asyncio.Queue] = None
+        self._read_pool_size = 4
+        self._pool_init_lock: Optional[asyncio.Lock] = None
 
     def db_exists(self) -> bool:
         """Check if database file exists"""
         return Path(self.db_path).exists()
 
-    async def _configure_connection(self, db):
+    def _is_memory_db(self) -> bool:
+        path = str(self.db_path or "")
+        return path == ":memory:" or path.startswith("file::memory:")
+
+    def _current_file_stat(self) -> Optional[Tuple[int, int]]:
+        if self._is_memory_db():
+            return None
+        try:
+            st = os.stat(self.db_path)
+            return (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            return None
+
+    async def _configure_connection(self, db, *, enable_wal: bool = False):
         """Apply SQLite runtime settings for better concurrent behavior."""
         await db.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         await db.execute("PRAGMA foreign_keys = ON")
+        if enable_wal and not self._is_memory_db():
+            await db.execute("PRAGMA journal_mode = WAL")
+        await db.execute("PRAGMA synchronous = NORMAL")
+        await db.execute("PRAGMA temp_store = MEMORY")
+        await db.execute("PRAGMA cache_size = -32000")
+        if not self._is_memory_db():
+            await db.execute("PRAGMA mmap_size = 134217728")
+
+    async def _open_configured_connection(self, *, enable_wal: bool = False) -> aiosqlite.Connection:
+        db = await aiosqlite.connect(self.db_path, timeout=self._connect_timeout)
+        try:
+            await self._configure_connection(db, enable_wal=enable_wal)
+            return db
+        except Exception:
+            try:
+                await db.close()
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
+    async def _close_conn_quietly(conn: Optional[aiosqlite.Connection]) -> None:
+        if conn is None:
+            return
+        try:
+            await conn.close()
+        except Exception:
+            pass
+
+    async def _reset_pool_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        old_loop = self._pool_loop
+        old_write = self._write_conn
+        old_queue = self._read_pool
+        self._write_conn = None
+        self._read_pool = asyncio.Queue(maxsize=self._read_pool_size)
+        self._pool_loop = loop
+        self._pool_db_stat = self._current_file_stat()
+
+        # Only await closing if the cached connections belong to this still-open loop.
+        if old_loop is loop:
+            await self._close_conn_quietly(old_write)
+            if old_queue is not None:
+                while not old_queue.empty():
+                    try:
+                        await self._close_conn_quietly(old_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+
+    async def _ensure_pool_ready(self) -> None:
+        loop = asyncio.get_running_loop()
+        current_stat = self._current_file_stat()
+        if (
+            self._pool_loop is not loop
+            or self._read_pool is None
+            or (
+                self._pool_db_stat is not None
+                and current_stat is not None
+                and current_stat != self._pool_db_stat
+            )
+            or (self._pool_db_stat is not None and current_stat is None and not self._is_memory_db())
+        ):
+            await self._reset_pool_for_loop(loop)
+        elif self._pool_db_stat is None and current_stat is not None:
+            self._pool_db_stat = current_stat
+
+    async def close(self) -> None:
+        """Close all pooled SQLite connections."""
+        loop = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and self._pool_loop is loop:
+            await self._close_conn_quietly(self._write_conn)
+            if self._read_pool is not None:
+                while not self._read_pool.empty():
+                    try:
+                        await self._close_conn_quietly(self._read_pool.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+        self._write_conn = None
+        self._read_pool = None
+        self._pool_loop = None
+        self._pool_db_stat = None
 
     def _current_stats_date(self) -> str:
         """Return the logical date used by daily token statistics."""
@@ -55,19 +162,88 @@ class Database:
 
     @asynccontextmanager
     async def _connect(self, *, write: bool = False):
-        """Open a configured SQLite connection and optionally serialize writes."""
-        if write:
-            async with self._write_lock:
-                async with aiosqlite.connect(
-                    self.db_path, timeout=self._connect_timeout
-                ) as db:
-                    await self._configure_connection(db)
-                    yield db
+        """Borrow a configured pooled SQLite connection (serializing writes)."""
+        if not self._pool_enabled and not self._is_memory_db():
+            if write:
+                async with self._write_lock:
+                    db = await self._open_configured_connection(enable_wal=True)
+                    try:
+                        yield db
+                    finally:
+                        await self._close_conn_quietly(db)
+                return
+            db = await self._open_configured_connection(enable_wal=False)
+            try:
+                yield db
+            finally:
+                await self._close_conn_quietly(db)
             return
 
-        async with aiosqlite.connect(self.db_path, timeout=self._connect_timeout) as db:
-            await self._configure_connection(db)
+        if write or self._is_memory_db():
+            async with self._write_lock:
+                await self._ensure_pool_ready()
+                db = self._write_conn
+                if db is None:
+                    db = await self._open_configured_connection(enable_wal=True)
+                    self._write_conn = db
+                    self._pool_db_stat = self._current_file_stat()
+                broken = False
+                try:
+                    yield db
+                except (sqlite3.ProgrammingError, sqlite3.OperationalError):
+                    broken = True
+                    raise
+                except Exception:
+                    if getattr(db, "in_transaction", False):
+                        try:
+                            await db.rollback()
+                        except Exception:
+                            broken = True
+                    raise
+                finally:
+                    if not broken and getattr(db, "in_transaction", False):
+                        try:
+                            await db.rollback()
+                        except Exception:
+                            broken = True
+                    if broken:
+                        if self._write_conn is db:
+                            self._write_conn = None
+                        await self._close_conn_quietly(db)
+                    else:
+                        db.row_factory = None
+            return
+
+        await self._ensure_pool_ready()
+        pool = self._read_pool
+        db: Optional[aiosqlite.Connection] = None
+        if pool is not None and not pool.empty():
+            try:
+                db = pool.get_nowait()
+            except asyncio.QueueEmpty:
+                db = None
+        if db is None:
+            db = await self._open_configured_connection(enable_wal=False)
+            self._pool_db_stat = self._current_file_stat()
+
+        broken = False
+        try:
             yield db
+        except (sqlite3.ProgrammingError, sqlite3.OperationalError):
+            broken = True
+            raise
+        finally:
+            if not broken:
+                db.row_factory = None
+                current_pool = self._read_pool
+                if current_pool is pool and current_pool is not None:
+                    try:
+                        current_pool.put_nowait(db)
+                        db = None
+                    except asyncio.QueueFull:
+                        pass
+            if db is not None:
+                await self._close_conn_quietly(db)
 
     async def _table_exists(self, db, table_name: str) -> bool:
         """Check if a table exists in the database"""

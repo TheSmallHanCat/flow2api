@@ -668,14 +668,27 @@ function renderResult(content) {
   }
 }
 
-// Auto-detect base URL
+// Auto-detect base URL and adapt API Key from current admin session when available
 (function() {
   const baseUrlInput = document.getElementById("baseUrl");
   const apiKeyInput = document.getElementById("apiKey");
   baseUrlInput.value = window.location.origin;
   baseUrlInput.addEventListener("change", loadModels);
   apiKeyInput.addEventListener("change", loadModels);
-  loadModels();
+  (async () => {
+    try {
+      if (!apiKeyInput.value.trim()) {
+        const r = await fetch("/api/admin/config", { credentials: "include" });
+        if (r.ok) {
+          const d = await r.json();
+          if (d && d.api_key && !apiKeyInput.value.trim()) {
+            apiKeyInput.value = d.api_key;
+          }
+        }
+      }
+    } catch (_) {}
+    loadModels();
+  })();
 })();
 
 

@@ -1,9 +1,11 @@
 """Current flow.google.com frontend RPC transport and response adapters."""
 
+import hashlib
 import json
 import contextvars
 import random
 import re
+import time
 import uuid
 from http.cookiejar import CookieJar
 from typing import Any, Dict, List, Optional
@@ -36,6 +38,16 @@ class FlowFrontendMixin:
                 "flow_cookie_storage", default=None
             )
         self._flow_cookie_storage_ctx.set((original, cookie_jar.export_storage()))
+
+    BOOTSTRAP_CACHE_TTL_SECONDS = 300.0
+    BOOTSTRAP_CACHE_MAX_ENTRIES = 256
+
+    def _get_bootstrap_cache(self) -> Dict[tuple[str, str], Dict[str, Any]]:
+        cache = getattr(self, "_frontend_bootstrap_cache", None)
+        if cache is None:
+            cache = {}
+            self._frontend_bootstrap_cache = cache
+        return cache
 
     STREAM_CHAT_RPC_PATH = (
         "/_/AiSandboxAngularFrontend/data/"
@@ -1145,22 +1157,51 @@ class FlowFrontendMixin:
             cookie_storage if str(cookie_storage or "").strip() else cookie_header
         )
         cookie_jar = FlowCookieJar(self.get_updated_flow_cookies(original_cookies))
-        bootstrap_text = await self._load_flow_frontend_bootstrap(
-            page_url,
-            bootstrap_cookie_header,
-            timeout,
-            cookie_jar=cookie_jar,
-        )
-        self._remember_flow_cookies(original_cookies, cookie_jar)
-        bootloader_match = re.search(
-            r"boq_labs-ai-sandbox-frontend_[A-Za-z0-9_.-]+",
-            bootstrap_text,
-        )
-        session_match = re.search(r'"FdrFJe":"(-?[0-9]+)"', bootstrap_text)
-        if not bootloader_match or not session_match:
-            raise RuntimeError("Flow frontend bootstrap metadata is unavailable")
-        bootloader_id = bootloader_match.group(0)
-        frontend_session_id = session_match.group(1)
+        cookie_digest = hashlib.sha256(original_cookies.encode("utf-8")).hexdigest()
+        cache_key = (cookie_digest, resolved_source_path)
+        bootstrap_cache = self._get_bootstrap_cache()
+        now = time.monotonic()
+        cached_entry = bootstrap_cache.get(cache_key)
+        if (
+            cached_entry is not None
+            and (now - float(cached_entry.get("cached_at") or 0.0))
+            < self.BOOTSTRAP_CACHE_TTL_SECONDS
+        ):
+            bootloader_id = cached_entry["bootloader_id"]
+            frontend_session_id = cached_entry["frontend_session_id"]
+            at_token = cached_entry.get("at_token") or ""
+        else:
+            bootstrap_text = await self._load_flow_frontend_bootstrap(
+                page_url,
+                bootstrap_cookie_header,
+                timeout,
+                cookie_jar=cookie_jar,
+            )
+            self._remember_flow_cookies(original_cookies, cookie_jar)
+            bootloader_match = re.search(
+                r"boq_labs-ai-sandbox-frontend_[A-Za-z0-9_.-]+",
+                bootstrap_text,
+            )
+            session_match = re.search(r'"FdrFJe":"(-?[0-9]+)"', bootstrap_text)
+            if not bootloader_match or not session_match:
+                raise RuntimeError("Flow frontend bootstrap metadata is unavailable")
+            bootloader_id = bootloader_match.group(0)
+            frontend_session_id = session_match.group(1)
+            at_token = self._extract_stream_chat_at_token(bootstrap_text) or ""
+            if len(bootstrap_cache) >= self.BOOTSTRAP_CACHE_MAX_ENTRIES:
+                oldest_key = min(
+                    bootstrap_cache,
+                    key=lambda k: float(bootstrap_cache[k].get("cached_at") or 0.0),
+                )
+                bootstrap_cache.pop(oldest_key, None)
+            cached_entry = {
+                "bootloader_id": bootloader_id,
+                "frontend_session_id": frontend_session_id,
+                "at_token": at_token,
+                "cached_at": now,
+            }
+            bootstrap_cache[cache_key] = cached_entry
+
         request_counter = random.randint(10_000, 90_000)
         url = (
             "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute"
@@ -1193,41 +1234,47 @@ class FlowFrontendMixin:
             [[[rpc_id, self._compact_json_dumps(argument), None, "generic"]]]
         )
         request_fields = {"f.req": f_request}
-        at_token = self._extract_stream_chat_at_token(bootstrap_text)
         if at_token:
             request_fields["at"] = at_token
         request_body = urlencode(request_fields)
-        response_text = await self._make_text_request(
-            method="POST",
-            url=url,
-            headers=headers,
-            raw_body=request_body,
-            timeout=timeout,
-            apply_default_client_headers=False,
-            return_error_response=True,
-            redact_sensitive_logs=True,
-            cookie_jar=cookie_jar,
-        )
-        xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', response_text)
-        if xsrf_match:
-            request_fields["at"] = json.loads('"' + xsrf_match.group(1) + '"')
+        try:
             response_text = await self._make_text_request(
                 method="POST",
                 url=url,
                 headers=headers,
-                raw_body=urlencode(request_fields),
+                raw_body=request_body,
                 timeout=timeout,
                 apply_default_client_headers=False,
                 return_error_response=True,
                 redact_sensitive_logs=True,
                 cookie_jar=cookie_jar,
             )
+            xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', response_text)
+            if xsrf_match:
+                refreshed_at = json.loads('"' + xsrf_match.group(1) + '"')
+                request_fields["at"] = refreshed_at
+                if cache_key in bootstrap_cache:
+                    bootstrap_cache[cache_key]["at_token"] = refreshed_at
+                response_text = await self._make_text_request(
+                    method="POST",
+                    url=url,
+                    headers=headers,
+                    raw_body=urlencode(request_fields),
+                    timeout=timeout,
+                    apply_default_client_headers=False,
+                    return_error_response=True,
+                    redact_sensitive_logs=True,
+                    cookie_jar=cookie_jar,
+                )
 
-        frames = self._parse_batchexecute_frames(response_text)
-        self._raise_batchexecute_error(frames, rpc_id)
-        payload = self._extract_batchexecute_payload(frames, rpc_id)
-        if payload is None:
-            raise RuntimeError(f"Flow frontend RPC returned no payload: rpc={rpc_id}")
+            frames = self._parse_batchexecute_frames(response_text)
+            self._raise_batchexecute_error(frames, rpc_id)
+            payload = self._extract_batchexecute_payload(frames, rpc_id)
+            if payload is None:
+                raise RuntimeError(f"Flow frontend RPC returned no payload: rpc={rpc_id}")
+        except Exception:
+            bootstrap_cache.pop(cache_key, None)
+            raise
         self._remember_flow_cookies(original_cookies, cookie_jar)
         return payload
 

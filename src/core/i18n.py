@@ -59,10 +59,14 @@ def _patterns():
     )
 
 
-def translate_message(message: str, language: str = "zh-CN", *, _depth: int = 0) -> str:
-    """Translate known messages and nested errors, preserving other parameters."""
-    if language not in SUPPORTED_LANGUAGES:
-        language = "zh-CN"
+@lru_cache(maxsize=4096)
+def _translate_message_cached(message: str, language: str) -> str:
+    return _translate_message_impl(message, language, _depth=0)
+
+
+def _translate_message_impl(
+    message: str, language: str = "zh-CN", *, _depth: int = 0
+) -> str:
     catalog = _catalog()[language]
     if message in catalog:
         return catalog[message]
@@ -73,7 +77,7 @@ def translate_message(message: str, language: str = "zh-CN", *, _depth: int = 0)
         if match:
             params = dict(zip(names, match.groups()))
             if "error" in params and _depth < 4:
-                params["error"] = translate_message(
+                params["error"] = _translate_message_impl(
                     params["error"], language, _depth=_depth + 1
                 )
             return re.sub(
@@ -82,6 +86,15 @@ def translate_message(message: str, language: str = "zh-CN", *, _depth: int = 0)
                 catalog.get(source, source),
             )
     return message
+
+
+def translate_message(message: str, language: str = "zh-CN", *, _depth: int = 0) -> str:
+    """Translate known messages and nested errors, preserving other parameters."""
+    if language not in SUPPORTED_LANGUAGES:
+        language = "zh-CN"
+    if _depth == 0:
+        return _translate_message_cached(message, language)
+    return _translate_message_impl(message, language, _depth=_depth)
 
 
 def _translate_payload(payload, language):
@@ -181,13 +194,19 @@ class I18nMiddleware:
                 if message.get("more_body", False):
                     return
                 body = b"".join(chunks)
-                try:
-                    payload = _translate_payload(json.loads(body), language)
-                    body = json.dumps(
-                        payload, ensure_ascii=False, separators=(",", ":")
-                    ).encode("utf-8")
-                except (ValueError, UnicodeDecodeError):
-                    pass
+                # Fast path: skip JSON parse/serialize when payload has no localizable message keys.
+                if (
+                    b'"message"' in body
+                    or b'"detail"' in body
+                    or b'"error"' in body
+                ):
+                    try:
+                        payload = _translate_payload(json.loads(body), language)
+                        body = json.dumps(
+                            payload, ensure_ascii=False, separators=(",", ":")
+                        ).encode("utf-8")
+                    except (ValueError, UnicodeDecodeError):
+                        pass
                 headers = [
                     (name, value)
                     for name, value in pending_start["headers"]

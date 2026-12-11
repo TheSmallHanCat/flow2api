@@ -1505,12 +1505,22 @@ def _apply_current_flow_model_catalog():
 _apply_current_flow_model_catalog()
 
 
-def _known_video_model_keys() -> set[str]:
-    return {
+_KNOWN_VIDEO_MODEL_KEYS_CACHE: tuple[int, frozenset[str]] = (0, frozenset())
+
+
+def _known_video_model_keys() -> frozenset[str]:
+    global _KNOWN_VIDEO_MODEL_KEYS_CACHE
+    cached_len, cached_keys = _KNOWN_VIDEO_MODEL_KEYS_CACHE
+    current_len = len(MODEL_CONFIG)
+    if cached_len == current_len and cached_keys:
+        return cached_keys
+    keys = frozenset(
         cfg["model_key"]
         for cfg in MODEL_CONFIG.values()
         if cfg.get("type") == "video" and cfg.get("model_key")
-    }
+    )
+    _KNOWN_VIDEO_MODEL_KEYS_CACHE = (current_len, keys)
+    return keys
 
 
 def _resolve_tier_two_model_key(model_key: str) -> str:
