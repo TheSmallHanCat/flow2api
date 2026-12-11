@@ -6,7 +6,7 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Optional, AsyncGenerator, List, Dict, Any
+from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple
 from ..core.logger import debug_logger
 from ..core.config import config
 from ..core.monitoring import record_generation_result
@@ -22,6 +22,11 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
+
+# media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
+# as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
+_VIDEO_MEDIA_ORIGINS: Dict[str, Tuple[Optional[int], str]] = {}
+_VIDEO_MEDIA_ORIGINS_MAX = 5000
 
 
 def _video_poll_attempt_budget(
@@ -1437,6 +1442,14 @@ def _apply_current_flow_model_catalog():
             extend("veo_3_1_extension_lite", ratio),
             f"Veo 3.1 - Lite Extend · {orientation}",
         )
+        # Omni 1.2 Flash native extend (fZytfe, macaron_cookie_extend_{3..10}s) returns the cumulative clip
+        # with audio, vocal timbre and beat continued in one take.
+        for seconds in range(3, 11):
+            register(
+                f"omni-1.2-flash-extend-{seconds}s-{orientation}",
+                extend(f"macaron_cookie_extend_{seconds}s", ratio),
+                f"Omni 1.2 Flash Extend · {seconds}s · {orientation}",
+            )
 
     register(
         "veo-3.1-lite",
@@ -1812,6 +1825,11 @@ class GenerationHandler:
                     exclude_token_ids=failed_token_ids,
                 )
             else:
+                extend_origin = (
+                    _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
+                    if video_media_id and model_config.get("video_type") == "extend"
+                    else None
+                )
                 token = await self.load_balancer.select_token(
                     for_video_generation=True,
                     model=model,
@@ -1819,6 +1837,7 @@ class GenerationHandler:
                     enforce_concurrency_filter=False,
                     track_pending=True,
                     exclude_token_ids=failed_token_ids,
+                    preferred_token_id=extend_origin[0] if extend_origin else None,
                 )
             perf_trace["token_select_ms"] = int(
                 (time.time() - token_select_started_at) * 1000
@@ -1921,6 +1940,10 @@ class GenerationHandler:
 
                 ensure_project_started_at = time.time()
                 project_id = await self.token_manager.ensure_project_exists(token.id)
+                if video_media_id and model_config.get("video_type") == "extend":
+                    extend_origin = _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
+                    if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):
+                        project_id = extend_origin[1] or project_id
                 perf_trace["ensure_project_ms"] = int(
                     (time.time() - ensure_project_started_at) * 1000
                 )
@@ -3859,6 +3882,13 @@ class GenerationHandler:
                     )
 
                     # 存储URL用于日志记录
+                    if video_media_id:
+                        if len(_VIDEO_MEDIA_ORIGINS) >= _VIDEO_MEDIA_ORIGINS_MAX:
+                            _VIDEO_MEDIA_ORIGINS.clear()
+                        _VIDEO_MEDIA_ORIGINS[str(video_media_id)] = (
+                            getattr(token, "id", None),
+                            project_id,
+                        )
                     response_state["url"] = local_url
                     response_state["generated_assets"] = {
                         "type": "video",
