@@ -5502,7 +5502,12 @@ class _FlowClientBase(FlowFrontendMixin):
             if captcha_user_agent:
                 existing_fp = self._request_fingerprint_ctx.get()
                 merged_fp = dict(existing_fp) if isinstance(existing_fp, dict) else {}
-                merged_fp["user_agent"] = captcha_user_agent
+                rebuilt_fp = self._build_fingerprint_from_user_agent(
+                    captcha_user_agent,
+                    accept_language=merged_fp.get("accept_language"),
+                    proxy_url=merged_fp.get("proxy_url"),
+                )
+                merged_fp.update(rebuilt_fp)
                 self._set_request_fingerprint(merged_fp)
                 debug_logger.log_info(
                     f"[reCAPTCHA {captcha_method}] 已将打码 UA 注入请求指纹: "

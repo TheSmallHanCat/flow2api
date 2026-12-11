@@ -279,6 +279,94 @@ class EmbeddedTestUiTests(unittest.TestCase):
 
         test_html = (root / "static" / "test.html").read_text(encoding="utf-8")
         self.assertIn("/api/admin/config", test_html)
+        self.assertIn("非 JSON 响应", manage_html)
+        self.assertIn("normalizeTestBaseUrl", manage_html)
+        self.assertIn("videoMediaId", manage_html)
+
+
+class RegressionBugAuditTests(unittest.IsolatedAsyncioTestCase):
+    async def test_captcha_solver_ua_rebuilds_matching_client_hints(self):
+        client = FlowClient(None)
+        client._set_request_fingerprint(
+            {
+                "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "sec_ch_ua_platform": '"macOS"',
+                "sec_ch_ua": '"Chromium";v="131"',
+            }
+        )
+        win_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+        client._get_api_captcha_token = AsyncMock(return_value=("tok-123", win_ua))
+
+        with patch("src.services.flow_client.config") as cfg:
+            cfg.captcha_method = "yescaptcha"
+            tok, _ = await client._get_recaptcha_token("proj-1", action="IMAGE_GENERATION")
+
+        self.assertEqual(tok, "tok-123")
+        fp = client.get_request_fingerprint()
+        self.assertEqual(fp["user_agent"], win_ua)
+        self.assertEqual(fp["sec_ch_ua_platform"], '"Windows"')
+        self.assertIn("136", fp["sec_ch_ua"])
+
+    async def test_bootstrap_cache_skips_logged_out_empty_at_token(self):
+        client = FlowClient(None)
+        client._load_flow_frontend_bootstrap = AsyncMock(
+            return_value='boq_labs-ai-sandbox-frontend_20261211.01_p0 {"FdrFJe":"999"}'
+        )
+        client._make_text_request = AsyncMock(
+            side_effect=[
+                json.dumps([["xsrf", "AT-REFRESH"]]),
+                json.dumps([["wrb.fr", "ogiZ0b", json.dumps({"ok": 1})]]),
+            ]
+        )
+        res = await client._call_flow_frontend_rpc(
+            "ogiZ0b", [1], "OSID=abc", 10, project_id="01234567-89ab-cdef-0123-456789abcdef"
+        )
+        self.assertEqual(res, {"ok": 1})
+        self.assertEqual(len(client._get_bootstrap_cache()), 0)
+
+    async def test_concurrent_pooled_db_init_and_gemini_extend_and_omni_tiers(self):
+        from src.api.routes import _normalize_gemini_request
+        from src.core.account_tiers import PAYGATE_TIER_ONE, get_required_paygate_tier_for_model
+        from src.core.models import (
+            GeminiContent,
+            GeminiFileData,
+            GeminiGenerateContentRequest,
+            GeminiPart,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(str(Path(tmpdir) / "race.db"), pool_connections=True)
+            try:
+                await asyncio.gather(*(db._ensure_pool_ready() for _ in range(12)))
+                self.assertIsNotNone(db._read_pool)
+            finally:
+                await db.close()
+
+        req1 = GeminiGenerateContentRequest(
+            contents=[GeminiContent(role="user", parts=[GeminiPart(text="extend clip")])],
+            generationConfig={"aspectRatio": "9:16", "videoConfig": {"videoMediaId": "media-xyz", "durationSeconds": 6}},
+        )
+        norm1 = await _normalize_gemini_request("omni-1.2-flash-extend", req1)
+        self.assertEqual(norm1.model, "omni-1.2-flash-extend-6s-portrait")
+        self.assertEqual(norm1.video_media_id, "media-xyz")
+
+        req2 = GeminiGenerateContentRequest(
+            contents=[
+                GeminiContent(
+                    role="user",
+                    parts=[
+                        GeminiPart(text="extend clip"),
+                        GeminiPart(fileData=GeminiFileData(mimeType="video/mp4", fileUri="extend://media-file-9")),
+                    ],
+                )
+            ],
+        )
+        norm2 = await _normalize_gemini_request("veo-3.1-fast-extend", req2)
+        self.assertEqual(norm2.model, "veo-3.1-fast-extend-8s-landscape")
+        self.assertEqual(norm2.video_media_id, "media-file-9")
+
+        self.assertEqual(get_required_paygate_tier_for_model("omni-1.2-flash-11s-landscape"), PAYGATE_TIER_ONE)
+        self.assertEqual(get_required_paygate_tier_for_model("omni-1.2-flash-14s-portrait"), PAYGATE_TIER_ONE)
 
 
 if __name__ == "__main__":

@@ -502,6 +502,9 @@ async def _extract_prompt_and_images_from_gemini_contents(
                 )
             images.append(base64.b64decode(part.inlineData.data))
         elif part.fileData is not None:
+            file_uri = (part.fileData.fileUri or "").strip()
+            if file_uri.startswith("extend://"):
+                continue
             mime_type = (part.fileData.mimeType or "").lower()
             if mime_type and not mime_type.startswith("image/"):
                 raise HTTPException(
@@ -512,6 +515,64 @@ async def _extract_prompt_and_images_from_gemini_contents(
 
     prompt = "\n".join(part for part in prompt_parts if part).strip()
     return prompt, images
+
+
+def _extract_gemini_video_media_id(
+    request: GeminiGenerateContentRequest,
+    contents: List[GeminiContent],
+) -> Optional[str]:
+    """Extract optional source video media ID for extend requests in Gemini format."""
+    for content in reversed(contents or []):
+        for part in getattr(content, "parts", None) or []:
+            file_data = getattr(part, "fileData", None)
+            file_uri = str(getattr(file_data, "fileUri", "") or "").strip()
+            if file_uri.startswith("extend://"):
+                return file_uri[len("extend://"):].strip() or None
+
+    def _read_media_id(container: Any) -> Optional[str]:
+        if container is None:
+            return None
+        if isinstance(container, dict):
+            video_cfg = container.get("videoConfig") or container.get("video_config")
+            sources = (video_cfg, container)
+        else:
+            video_cfg = getattr(container, "videoConfig", None) or getattr(
+                container, "video_config", None
+            )
+            extra_c = getattr(container, "__pydantic_extra__", None) or {}
+            if video_cfg is None and isinstance(extra_c, dict):
+                video_cfg = extra_c.get("videoConfig") or extra_c.get("video_config")
+            sources = (video_cfg, container, extra_c)
+
+        for src in sources:
+            if not src:
+                continue
+            for key in ("videoMediaId", "video_media_id", "mediaGenerationId"):
+                val = (
+                    src.get(key)
+                    if isinstance(src, dict)
+                    else getattr(src, key, None)
+                )
+                if val:
+                    return str(val).strip() or None
+        return None
+
+    gen_cfg = getattr(request, "generationConfig", None)
+    found = _read_media_id(gen_cfg)
+    if found:
+        return found
+
+    extra = getattr(request, "__pydantic_extra__", None) or {}
+    if isinstance(extra, dict):
+        gen_raw = extra.get("generationConfig")
+        if not isinstance(gen_raw, dict):
+            extra_body = extra.get("extra_body") or extra.get("extraBody")
+            if isinstance(extra_body, dict):
+                gen_raw = extra_body.get("generationConfig")
+        found = _read_media_id(gen_raw) or _read_media_id(extra)
+        if found:
+            return found
+    return None
 
 
 def _resolve_request_model(
@@ -589,6 +650,7 @@ async def _normalize_gemini_request(
     prompt, images = await _extract_prompt_and_images_from_gemini_contents(
         request.contents
     )
+    video_media_id = _extract_gemini_video_media_id(request, request.contents)
     resolved_model = _resolve_request_model(model, request, images=images)
     extras = extract_generation_extras(request)
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
@@ -614,6 +676,7 @@ async def _normalize_gemini_request(
         model=resolved_model,
         prompt=prompt,
         images=images,
+        video_media_id=video_media_id,
         thinking_level=extras.get("thinking_level"),
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),

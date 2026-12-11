@@ -67,7 +67,10 @@ def get_required_paygate_tier_for_model(model_name: Optional[str]) -> str:
     if (
         normalized.endswith("_1080p")
         or normalized in {"gemini-flow-svg", "gemini-flow-layers"}
-        or ("omni" in normalized and "15s" in normalized)
+        or (
+            "omni" in normalized
+            and any(f"{seconds}s" in normalized for seconds in (11, 12, 13, 14, 15))
+        )
     ):
         return PAYGATE_TIER_ONE
 

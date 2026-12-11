@@ -1188,19 +1188,22 @@ class FlowFrontendMixin:
             bootloader_id = bootloader_match.group(0)
             frontend_session_id = session_match.group(1)
             at_token = self._extract_stream_chat_at_token(bootstrap_text) or ""
-            if len(bootstrap_cache) >= self.BOOTSTRAP_CACHE_MAX_ENTRIES:
-                oldest_key = min(
-                    bootstrap_cache,
-                    key=lambda k: float(bootstrap_cache[k].get("cached_at") or 0.0),
-                )
-                bootstrap_cache.pop(oldest_key, None)
-            cached_entry = {
-                "bootloader_id": bootloader_id,
-                "frontend_session_id": frontend_session_id,
-                "at_token": at_token,
-                "cached_at": now,
-            }
-            bootstrap_cache[cache_key] = cached_entry
+            if at_token:
+                if len(bootstrap_cache) >= self.BOOTSTRAP_CACHE_MAX_ENTRIES:
+                    oldest_key = min(
+                        bootstrap_cache,
+                        key=lambda k: float(bootstrap_cache[k].get("cached_at") or 0.0),
+                    )
+                    bootstrap_cache.pop(oldest_key, None)
+                cached_entry = {
+                    "bootloader_id": bootloader_id,
+                    "frontend_session_id": frontend_session_id,
+                    "at_token": at_token,
+                    "cached_at": now,
+                }
+                bootstrap_cache[cache_key] = cached_entry
+            else:
+                bootstrap_cache.pop(cache_key, None)
 
         request_counter = random.randint(10_000, 90_000)
         url = (
@@ -1255,6 +1258,11 @@ class FlowFrontendMixin:
                 request_fields["at"] = refreshed_at
                 if cache_key in bootstrap_cache:
                     bootstrap_cache[cache_key]["at_token"] = refreshed_at
+                refreshed_cookie_header = serialize_cookie_header_for_url(
+                    cookie_jar.export_storage(), url
+                )
+                if refreshed_cookie_header:
+                    headers["Cookie"] = refreshed_cookie_header
                 response_text = await self._make_text_request(
                     method="POST",
                     url=url,

@@ -49,6 +49,7 @@ class Database:
         self._read_pool: Optional[asyncio.Queue] = None
         self._read_pool_size = 4
         self._pool_init_lock: Optional[asyncio.Lock] = None
+        self._pool_init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def db_exists(self) -> bool:
         """Check if database file exists"""
@@ -119,10 +120,12 @@ class Database:
                     except asyncio.QueueEmpty:
                         break
 
-    async def _ensure_pool_ready(self) -> None:
-        loop = asyncio.get_running_loop()
-        current_stat = self._current_file_stat()
-        if (
+    def _needs_pool_reset(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        current_stat: Optional[Tuple[int, int]],
+    ) -> bool:
+        return (
             self._pool_loop is not loop
             or self._read_pool is None
             or (
@@ -130,11 +133,30 @@ class Database:
                 and current_stat is not None
                 and current_stat != self._pool_db_stat
             )
-            or (self._pool_db_stat is not None and current_stat is None and not self._is_memory_db())
-        ):
-            await self._reset_pool_for_loop(loop)
-        elif self._pool_db_stat is None and current_stat is not None:
-            self._pool_db_stat = current_stat
+            or (
+                self._pool_db_stat is not None
+                and current_stat is None
+                and not self._is_memory_db()
+            )
+        )
+
+    async def _ensure_pool_ready(self) -> None:
+        loop = asyncio.get_running_loop()
+        current_stat = self._current_file_stat()
+        if not self._needs_pool_reset(loop, current_stat):
+            if self._pool_db_stat is None and current_stat is not None:
+                self._pool_db_stat = current_stat
+            return
+
+        if self._pool_init_lock is None or self._pool_init_lock_loop is not loop:
+            self._pool_init_lock = asyncio.Lock()
+            self._pool_init_lock_loop = loop
+        async with self._pool_init_lock:
+            current_stat = self._current_file_stat()
+            if self._needs_pool_reset(loop, current_stat):
+                await self._reset_pool_for_loop(loop)
+            elif self._pool_db_stat is None and current_stat is not None:
+                self._pool_db_stat = current_stat
 
     async def close(self) -> None:
         """Close all pooled SQLite connections."""
