@@ -6,12 +6,20 @@ from typing import Optional
 PAYGATE_TIER_NOT_PAID = "PAYGATE_TIER_NOT_PAID"
 PAYGATE_TIER_ONE = "PAYGATE_TIER_ONE"
 PAYGATE_TIER_TWO = "PAYGATE_TIER_TWO"
+PAYGATE_TIER_TIER1P5 = "PAYGATE_TIER_TIER1P5"
+
+KNOWN_PAYGATE_TIERS = {
+    PAYGATE_TIER_NOT_PAID,
+    PAYGATE_TIER_ONE,
+    PAYGATE_TIER_TWO,
+    PAYGATE_TIER_TIER1P5,
+}
 
 
 def normalize_user_paygate_tier(user_paygate_tier: Optional[str]) -> str:
     """Normalize an account tier, defaulting unknown values to free tier."""
     normalized = (user_paygate_tier or "").strip()
-    if normalized in {PAYGATE_TIER_NOT_PAID, PAYGATE_TIER_ONE, PAYGATE_TIER_TWO}:
+    if normalized in KNOWN_PAYGATE_TIERS:
         return normalized
     return PAYGATE_TIER_NOT_PAID
 
@@ -19,6 +27,8 @@ def normalize_user_paygate_tier(user_paygate_tier: Optional[str]) -> str:
 def get_paygate_tier_rank(user_paygate_tier: Optional[str]) -> int:
     """Map account tier to a comparable rank."""
     normalized = normalize_user_paygate_tier(user_paygate_tier)
+    if normalized == PAYGATE_TIER_TIER1P5:
+        return 3
     if normalized == PAYGATE_TIER_TWO:
         return 2
     if normalized == PAYGATE_TIER_ONE:
@@ -29,10 +39,12 @@ def get_paygate_tier_rank(user_paygate_tier: Optional[str]) -> int:
 def get_paygate_tier_label(user_paygate_tier: Optional[str]) -> str:
     """Return a readable account tier label."""
     normalized = normalize_user_paygate_tier(user_paygate_tier)
+    if normalized == PAYGATE_TIER_TIER1P5:
+        return "Ultra"
     if normalized == PAYGATE_TIER_TWO:
         return "Ult"
     if normalized == PAYGATE_TIER_ONE:
-        return "Pro"
+        return "Plus"
     return "Free"
 
 
@@ -42,6 +54,9 @@ def get_required_paygate_tier_for_model(model_name: Optional[str]) -> str:
     if not normalized:
         return PAYGATE_TIER_NOT_PAID
 
+    if normalized.endswith("-8k") or normalized.endswith("_8k"):
+        return PAYGATE_TIER_TIER1P5
+
     if (
         normalized.endswith("-4k")
         or normalized.endswith("_4k")
@@ -49,7 +64,11 @@ def get_required_paygate_tier_for_model(model_name: Optional[str]) -> str:
     ):
         return PAYGATE_TIER_TWO
 
-    if normalized.endswith("-2k") or normalized.endswith("_1080p"):
+    if (
+        normalized.endswith("_1080p")
+        or normalized in {"gemini-flow-svg", "gemini-flow-layers"}
+        or ("omni" in normalized and "15s" in normalized)
+    ):
         return PAYGATE_TIER_ONE
 
     return PAYGATE_TIER_NOT_PAID
