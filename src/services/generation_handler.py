@@ -2026,7 +2026,15 @@ class GenerationHandler:
                     return
 
                 ensure_project_started_at = time.time()
-                project_id = await self.token_manager.ensure_project_exists(token.id)
+                try:
+                    project_id = await self.token_manager.ensure_project_exists(
+                        token.id,
+                        reference_images=images,
+                    )
+                except TypeError as exc:
+                    if "reference_images" not in str(exc):
+                        raise
+                    project_id = await self.token_manager.ensure_project_exists(token.id)
                 if video_media_id and model_config.get("video_type") == "extend":
                     extend_origin = _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
                     if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):

@@ -38,6 +38,14 @@ from ..core.models import (
 )
 from ..services.generation_handler import MODEL_CONFIG, GenerationHandler
 from ..services.browser_captcha_extension import ExtensionCaptchaService
+from ..services.idempotency_store import (
+    IdempotencyConflictError,
+    InvalidIdempotencyKeyError,
+    build_generation_fingerprint,
+    build_upsample_fingerprint,
+    extract_request_id_from_headers,
+    resolve_idempotency_store,
+)
 
 router = APIRouter()
 
@@ -1087,8 +1095,17 @@ async def create_chat_completion(
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
+        try:
+            client_request_id = extract_request_id_from_headers(raw_request.headers)
+        except InvalidIdempotencyKeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if request.stream:
+            if client_request_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Idempotency-Key / X-Flow-Request-ID requires stream=false",
+                )
             return StreamingResponse(
                 _iterate_openai_stream(normalized, request_base_url),
                 media_type="text/event-stream",
@@ -1099,18 +1116,48 @@ async def create_chat_completion(
                 },
             )
 
-        payload = _parse_handler_result(
-            await _collect_non_stream_result(
-                normalized.model,
-                normalized.prompt,
-                normalized.images,
-                base_url_override=request_base_url,
+        async def _compute_openai_completion():
+            res_payload = _parse_handler_result(
+                await _collect_non_stream_result(
+                    normalized.model,
+                    normalized.prompt,
+                    normalized.images,
+                    base_url_override=request_base_url,
+                    video_media_id=normalized.video_media_id,
+                    thinking_level=normalized.thinking_level,
+                    segment_edits=normalized.segment_edits,
+                    aspect_ratio_override=normalized.aspect_ratio_override,
+                )
+            )
+            return _get_error_status_code(res_payload), res_payload
+
+        if client_request_id:
+            store = resolve_idempotency_store(_ensure_generation_handler())
+            fingerprint = build_generation_fingerprint(
+                endpoint="/v1/chat/completions",
+                model=normalized.model,
+                prompt=normalized.prompt,
+                images=normalized.images,
                 video_media_id=normalized.video_media_id,
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,
             )
-        )
+            try:
+                status_code, payload, replayed = await store.execute(
+                    request_id=client_request_id,
+                    endpoint="/v1/chat/completions",
+                    fingerprint=fingerprint,
+                    compute=_compute_openai_completion,
+                )
+            except IdempotencyConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            resp_headers = {"X-Flow-Request-ID": client_request_id}
+            if replayed:
+                resp_headers["X-Idempotent-Replayed"] = "true"
+            return JSONResponse(content=payload, status_code=status_code, headers=resp_headers)
+
+        _, payload = await _compute_openai_completion()
         return _build_openai_json_response(payload)
 
     except HTTPException:
@@ -1134,27 +1181,60 @@ async def generate_content(
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
+        try:
+            client_request_id = extract_request_id_from_headers(raw_request.headers)
+        except InvalidIdempotencyKeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        payload = _enrich_payload_with_direct_url(
-            _parse_handler_result(
-                await _collect_non_stream_result(
-                    normalized.model,
-                    normalized.prompt,
-                    normalized.images,
-                    base_url_override=request_base_url,
-                    video_media_id=normalized.video_media_id,
-                    thinking_level=normalized.thinking_level,
-                    segment_edits=normalized.segment_edits,
-                    aspect_ratio_override=normalized.aspect_ratio_override,
+        async def _compute_gemini_content():
+            raw_payload = _enrich_payload_with_direct_url(
+                _parse_handler_result(
+                    await _collect_non_stream_result(
+                        normalized.model,
+                        normalized.prompt,
+                        normalized.images,
+                        base_url_override=request_base_url,
+                        video_media_id=normalized.video_media_id,
+                        thinking_level=normalized.thinking_level,
+                        segment_edits=normalized.segment_edits,
+                        aspect_ratio_override=normalized.aspect_ratio_override,
+                    )
                 )
             )
-        )
-        if "error" in payload:
-            return _build_gemini_error_response_from_handler(payload)
+            if "error" in raw_payload:
+                err_status = _get_error_status_code(raw_payload)
+                err_msg = raw_payload.get("error", {}).get("message", "Generation failed")
+                return err_status, _build_gemini_error_payload(err_status, err_msg)
+            return 200, await _build_gemini_success_payload(raw_payload, normalized.model)
 
-        return JSONResponse(
-            content=await _build_gemini_success_payload(payload, normalized.model)
-        )
+        if client_request_id:
+            store = resolve_idempotency_store(_ensure_generation_handler())
+            fingerprint = build_generation_fingerprint(
+                endpoint="gemini:generateContent",
+                model=normalized.model,
+                prompt=normalized.prompt,
+                images=normalized.images,
+                video_media_id=normalized.video_media_id,
+                thinking_level=normalized.thinking_level,
+                segment_edits=normalized.segment_edits,
+                aspect_ratio_override=normalized.aspect_ratio_override,
+            )
+            try:
+                status_code, body, replayed = await store.execute(
+                    request_id=client_request_id,
+                    endpoint="gemini:generateContent",
+                    fingerprint=fingerprint,
+                    compute=_compute_gemini_content,
+                )
+            except IdempotencyConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            resp_headers = {"X-Flow-Request-ID": client_request_id}
+            if replayed:
+                resp_headers["X-Idempotent-Replayed"] = "true"
+            return JSONResponse(status_code=status_code, content=body, headers=resp_headers)
+
+        status_code, body = await _compute_gemini_content()
+        return JSONResponse(status_code=status_code, content=body)
 
     except HTTPException as exc:
         return JSONResponse(
@@ -1395,9 +1475,31 @@ async def flow_get_svg(
     )
 
 
+@router.get("/v1/generations/{request_id}")
+async def retrieve_generation(
+    request_id: str,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Retrieve a previously recorded idempotent generation or upsample response."""
+    store = resolve_idempotency_store(_ensure_generation_handler())
+    try:
+        record = store.lookup(request_id)
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Generation request not found")
+    status_code = 202 if record.get("status") == "processing" else 200
+    return JSONResponse(
+        status_code=status_code,
+        content=record,
+        headers={"X-Flow-Request-ID": request_id},
+    )
+
+
 @router.post("/v1/flow/images/upsample")
 async def flow_upsample_image(
     request: FlowUpsampleRequest,
+    raw_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Upsample a Flow image to 2K (SPrCad), 4K (SPrCad), or 8K (LcEY2c)."""
@@ -1412,27 +1514,63 @@ async def flow_upsample_image(
         target_res = "UPSAMPLE_IMAGE_RESOLUTION_2K"
         tier_model = "gemini-3.1-flash-image-landscape-2k"
 
-    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
-        model_for_tier=tier_model,
-        media_id=request.mediaId,
-        image=request.image,
-        aspect_ratio=request.aspectRatio,
-        require_media=True,
-    )
-    upscaled = await handler.flow_client.upsample_image(
-        token.at,
-        project_id,
-        resolved_media_id,
-        target_resolution=target_res,
-        user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
-        token_id=token.id,
-        google_cookies=getattr(token, "google_cookies", None),
-    )
-    return {
-        "mediaId": resolved_media_id,
-        "resolution": target_res,
-        "result": upscaled,
-    }
+    try:
+        client_request_id = extract_request_id_from_headers(raw_request.headers)
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    preloaded_image_bytes: Optional[bytes] = None
+    if not (request.mediaId or "").strip() and request.image:
+        preloaded_image_bytes = await _load_flow_tool_image_bytes(request.image)
+
+    async def _compute_upsample():
+        handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+            model_for_tier=tier_model,
+            media_id=request.mediaId,
+            image=request.image,
+            aspect_ratio=request.aspectRatio,
+            require_media=True,
+        )
+        upscaled = await handler.flow_client.upsample_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            target_resolution=target_res,
+            user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        return 200, {
+            "mediaId": resolved_media_id,
+            "resolution": target_res,
+            "result": upscaled,
+        }
+
+    if client_request_id:
+        store = resolve_idempotency_store(_ensure_generation_handler())
+        fingerprint = build_upsample_fingerprint(
+            endpoint="/v1/flow/images/upsample",
+            media_id=request.mediaId,
+            image_bytes=preloaded_image_bytes,
+            resolution=target_res,
+            aspect_ratio=request.aspectRatio,
+        )
+        try:
+            status_code, body, replayed = await store.execute(
+                request_id=client_request_id,
+                endpoint="/v1/flow/images/upsample",
+                fingerprint=fingerprint,
+                compute=_compute_upsample,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        resp_headers = {"X-Flow-Request-ID": client_request_id}
+        if replayed:
+            resp_headers["X-Idempotent-Replayed"] = "true"
+        return JSONResponse(status_code=status_code, content=body, headers=resp_headers)
+
+    _, body = await _compute_upsample()
+    return body
 
 
 @router.websocket("/captcha_ws")

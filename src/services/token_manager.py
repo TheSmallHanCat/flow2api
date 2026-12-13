@@ -1380,8 +1380,12 @@ class TokenManager:
         except Exception as e:
             debug_logger.log_warning(f"[PROTOCOL_REFRESH] 停止后台任务时出错: {e}")
 
-    async def ensure_project_exists(self, token_id: int) -> str:
-        """Ensure a token has a pooled set of projects and return one in round-robin order."""
+    async def ensure_project_exists(
+        self,
+        token_id: int,
+        reference_images: Optional[List[bytes]] = None,
+    ) -> str:
+        """Ensure a token has a pooled set of projects and return one (preferring cached-reference affinity)."""
         project_lock = await self._get_token_lock(
             self._project_locks,
             self._project_lock_guard,
@@ -1413,7 +1417,22 @@ class TokenManager:
                     await self.persist_rotated_cookies(token)
 
                 selectable_projects = projects[:project_pool_size]
-                selected_project = self._select_next_project(token, selectable_projects)
+                selected_project = None
+                if reference_images:
+                    from .upload_media_cache import resolve_upload_cache
+
+                    preferred_id = resolve_upload_cache(self).preferred_project(
+                        token_id,
+                        [p.project_id for p in selectable_projects],
+                        reference_images,
+                    )
+                    if preferred_id:
+                        selected_project = next(
+                            (p for p in selectable_projects if p.project_id == preferred_id),
+                            None,
+                        )
+                if selected_project is None:
+                    selected_project = self._select_next_project(token, selectable_projects)
                 await self.db.update_token(
                     token_id,
                     current_project_id=selected_project.project_id,

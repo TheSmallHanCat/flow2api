@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from ..core.logger import debug_logger
 from .browser_cookie_utils import validate_flow_cookie_storage
+from .upload_media_cache import resolve_upload_cache
 
 # 视频提交被 PUBLIC_ERROR_UNUSUAL_ACTIVITY 拒绝时，同账号最多再重试的次数；
 # 之后交给上层切换账号（同账号同 IP 立刻重试大概率仍被风控）。
@@ -316,6 +317,41 @@ class CurrentFlowClientMixin:
         )
 
     async def upload_image(
+        self,
+        at: str,
+        image_bytes: bytes,
+        aspect_ratio: str = "IMAGE_ASPECT_RATIO_LANDSCAPE",
+        project_id: Optional[str] = None,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> str:
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError("Flow frontend image upload requires project_id")
+
+        cache = resolve_upload_cache(self)
+        cache_key = cache.key(token_id, normalized_project_id, image_bytes, aspect_ratio)
+        async with cache.singleflight(cache_key):
+            cached_media_id = cache.get(cache_key)
+            if cached_media_id:
+                debug_logger.log_info(
+                    f"[UPLOAD CACHE] Hit mediaId={cached_media_id} "
+                    f"(token_id={token_id}, project_id={normalized_project_id[:8]})"
+                )
+                return cached_media_id
+
+            media_id = await self._upload_image_uncached(
+                at=at,
+                image_bytes=image_bytes,
+                aspect_ratio=aspect_ratio,
+                project_id=normalized_project_id,
+                token_id=token_id,
+                google_cookies=google_cookies,
+            )
+            cache.put(cache_key, media_id)
+            return media_id
+
+    async def _upload_image_uncached(
         self,
         at: str,
         image_bytes: bytes,

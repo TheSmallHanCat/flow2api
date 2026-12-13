@@ -1689,6 +1689,21 @@ class _FlowClientBase(FlowFrontendMixin):
         if aspect_ratio.startswith("VIDEO_"):
             aspect_ratio = aspect_ratio.replace("VIDEO_", "IMAGE_")
 
+        normalized_project_id = str(project_id or "").strip()
+        cache = None
+        cache_key = None
+        if normalized_project_id:
+            from .upload_media_cache import resolve_upload_cache
+
+            cache = resolve_upload_cache(self)
+            cache_key = cache.key(None, normalized_project_id, image_bytes, aspect_ratio)
+            cached_media_id = cache.get(cache_key)
+            if cached_media_id:
+                debug_logger.log_info(
+                    f"[UPLOAD CACHE] Hit mediaId={cached_media_id} (project_id={normalized_project_id[:8]})"
+                )
+                return cached_media_id
+
         # 自动检测图片 MIME 类型
         mime_type = self._detect_image_mime_type(image_bytes)
 
@@ -1762,6 +1777,8 @@ class _FlowClientBase(FlowFrontendMixin):
                     new_result.get("media")
                 ) or new_result.get("mediaGenerationId", {}).get("mediaGenerationId")
                 if media_id:
+                    if cache is not None and cache_key is not None:
+                        cache.put(cache_key, media_id)
                     return media_id
                 raise Exception(
                     f"Invalid upload response: missing media id, keys={list(new_result.keys())}"
@@ -1807,6 +1824,8 @@ class _FlowClientBase(FlowFrontendMixin):
                     "mediaGenerationId"
                 ) or legacy_result.get("media", {}).get("name")
                 if media_id:
+                    if cache is not None and cache_key is not None:
+                        cache.put(cache_key, media_id)
                     return media_id
                 raise Exception(
                     f"Legacy upload response missing media id: keys={list(legacy_result.keys())}"
