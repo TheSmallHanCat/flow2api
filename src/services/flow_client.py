@@ -4731,6 +4731,17 @@ class _FlowClientBase(FlowFrontendMixin):
         if "public_error_user_quota_reached" in error_lower:
             # 账号额度不足，同号重试只会白白消耗打码；交给上层换号
             return None
+        if any(
+            marker in error_lower
+            for marker in (
+                "unknown_model_key",
+                "invalid_argument",
+                "permission_denied",
+                "error_zero_balance",
+            )
+        ):
+            # 确定性参数/模型key/余额错误，同号重试不会改变结果
+            return None
         if "403" in error_lower:
             return "403错误"
         if "429" in error_lower or "too many requests" in error_lower:

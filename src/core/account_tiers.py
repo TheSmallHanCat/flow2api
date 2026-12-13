@@ -54,13 +54,13 @@ def get_required_paygate_tier_for_model(model_name: Optional[str]) -> str:
     if not normalized:
         return PAYGATE_TIER_NOT_PAID
 
-    if normalized.endswith("-8k") or normalized.endswith("_8k"):
-        return PAYGATE_TIER_TIER1P5
-
     if (
-        normalized.endswith("-4k")
+        normalized.endswith("-8k")
+        or normalized.endswith("_8k")
+        or normalized.endswith("-4k")
         or normalized.endswith("_4k")
         or "_ultra" in normalized
+        or normalized.startswith(("gemini-3.0-pro-image", "nano-banana-pro"))
     ):
         return PAYGATE_TIER_TWO
 

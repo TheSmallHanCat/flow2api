@@ -392,5 +392,153 @@ class RequestIdempotencyRouteTests(unittest.TestCase):
         asyncio.run(_run())
 
 
+class FlowTierThinkingAndFailoverRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_nzlxg_get_credits_decodes_ultra_and_plus_tiers(self):
+        client = FlowClient(proxy_manager=None)
+        client._current_rpc = AsyncMock(
+            side_effect=[
+                [25050, 2, 3, 3, None, 25050, [1799665867]],
+                [900, 1, 2, 2, None, 900, [1797671834, 975000000]],
+                [920],
+            ]
+        )
+        ultra = await client.get_credits("at", google_cookies="SID=1", token_id=18)
+        plus = await client.get_credits("at", google_cookies="SID=2", token_id=6)
+        legacy = await client.get_credits("at", google_cookies="SID=3", token_id=9)
+
+        self.assertEqual((ultra["credits"], ultra["userPaygateTier"]), (25050, "PAYGATE_TIER_TWO"))
+        self.assertEqual((plus["credits"], plus["userPaygateTier"]), (900, "PAYGATE_TIER_ONE"))
+        self.assertEqual((legacy["credits"], legacy["userPaygateTier"]), (920, "PAYGATE_TIER_ONE"))
+
+    async def test_thinking_high_and_low_translate_to_beluga_thinking_med_wire_key(self):
+        client = FlowClient(proxy_manager=None)
+        client._get_runtime_config = lambda: SimpleNamespace(
+            flow_max_retries=1,
+            flow_image_request_timeout=30,
+        )
+        client._frontend_cookie = AsyncMock(return_value="cookie")
+        client._resolve_flow_frontend_cookie_storage = AsyncMock(return_value="SID=1")
+        client._get_recaptcha_token = AsyncMock(return_value=("CAP-1", None))
+        client._current_rpc = AsyncMock(return_value={"ok": True})
+        client._normalize_frontend_image_generation_response = lambda payload: {"media": ["m1"]}
+        client._notify_browser_captcha_request_finished = AsyncMock()
+
+        await client.generate_image(
+            "at",
+            PROJ_1,
+            "snow ridge",
+            "BELUGA_THINKING_HIGH",
+            "IMAGE_ASPECT_RATIO_PORTRAIT",
+            image_resolution="2k",
+            token_id=18,
+        )
+        req_high = client._current_rpc.call_args.kwargs["argument"][1][0]
+        self.assertEqual(req_high[5], "BELUGA_THINKING_MED")
+        self.assertEqual(req_high[14], 4)  # high thinking enum
+        self.assertEqual(req_high[17], 2)  # native 2k
+
+        client._current_rpc.reset_mock()
+        await client.generate_image(
+            "at",
+            PROJ_1,
+            "snow ridge",
+            "BELUGA_THINKING_LOW",
+            "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            token_id=6,
+        )
+        req_low = client._current_rpc.call_args.kwargs["argument"][1][0]
+        self.assertEqual(req_low[5], "BELUGA_THINKING_MED")
+        self.assertEqual(req_low[14], 2)  # low thinking enum
+
+    async def test_native_2k_fast_fails_and_handle_generation_fails_over_on_access_denied(self):
+        from src.services.generation_handler import GenerationHandler
+        from src.services.load_balancer import LoadBalancer
+        from unittest.mock import MagicMock
+
+        tok_denied = SimpleNamespace(
+            id=6,
+            at="at-6",
+            email="user6@example.com",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+            image_enabled=True,
+            video_enabled=True,
+            credits=900,
+            image_concurrency=-1,
+            video_concurrency=-1,
+            google_cookies="SID=6",
+        )
+        tok_ok = SimpleNamespace(
+            id=18,
+            at="at-18",
+            email="user18@example.com",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+            image_enabled=True,
+            video_enabled=True,
+            credits=25050,
+            image_concurrency=-1,
+            video_concurrency=-1,
+            google_cookies="SID=18",
+        )
+        token_manager = MagicMock()
+        token_manager.get_active_tokens = AsyncMock(return_value=[tok_denied, tok_ok])
+        token_manager.ensure_valid_token = AsyncMock(side_effect=lambda t: t)
+        token_manager.ensure_project_exists = AsyncMock(return_value=PROJ_1)
+        token_manager.record_error = AsyncMock()
+        token_manager.record_usage = AsyncMock()
+        token_manager.record_success = AsyncMock()
+
+        lb = LoadBalancer(token_manager)
+        lb._check_extension_route = AsyncMock(return_value=(True, ""))
+
+        flow_client = MagicMock()
+        flow_client.prefill_remote_browser_pool = AsyncMock()
+        flow_client._get_retry_reason = MagicMock(return_value=None)
+        flow_client.upsample_image = AsyncMock()
+
+        async def _fake_gen(*, token_id=None, **kwargs):
+            if token_id == 6:
+                raise RuntimeError("Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_MODEL_ACCESS_DENIED")
+            return (
+                {"media": [{"name": "m-ok", "image": {"generatedImage": {"fifeUrl": "https://flow-content.google/image/ok.png"}}}]},
+                "SESS-18",
+                {},
+            )
+
+        flow_client.generate_image = AsyncMock(side_effect=_fake_gen)
+
+        handler = GenerationHandler.__new__(GenerationHandler)
+        handler.token_manager = token_manager
+        handler.load_balancer = lb
+        handler.flow_client = flow_client
+        handler.file_cache = MagicMock()
+        handler.file_cache.download_and_cache = AsyncMock(return_value="ok.png")
+        handler._log_request = AsyncMock(return_value=1)
+        handler._update_request_log_progress = AsyncMock()
+        handler._get_base_url = lambda _s=None: "http://localhost:8000"
+
+        with (
+            patch("src.services.load_balancer.random.random", side_effect=[0.1, 0.9] * 4),
+            patch("src.services.generation_handler.record_generation_result"),
+            patch("src.services.generation_handler.config") as cfg,
+        ):
+            cfg.cache_enabled = False
+            cfg.flow_max_retries = 1
+            chunks = [
+                c
+                async for c in handler.handle_generation(
+                    "gemini-3.1-flash-image-thinking-high-portrait-2k",
+                    "alpine ridge",
+                    stream=False,
+                )
+            ]
+
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("https://flow-content.google/image/ok.png", chunks[0])
+        # Token #6 must fail-fast ONCE on native_2k (not double-try generate_image), then fail over to Token #18
+        self.assertEqual(flow_client.generate_image.await_count, 2)
+        self.assertEqual([c.kwargs["token_id"] for c in flow_client.generate_image.call_args_list], [6, 18])
+        token_manager.record_error.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

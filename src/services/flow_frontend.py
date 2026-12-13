@@ -409,6 +409,16 @@ class FlowFrontendMixin:
                 input_type = 1
             formatted_refs.append([media_id, None, None, None, input_type])
 
+        thinking_wire_map = {
+            "BELUGA_THINKING_LOW": ("BELUGA_THINKING_MED", "low"),
+            "BELUGA_THINKING_MED": ("BELUGA_THINKING_MED", "medium"),
+            "BELUGA_THINKING_HIGH": ("BELUGA_THINKING_MED", "high"),
+        }
+        if model_name in thinking_wire_map:
+            model_name, default_thinking = thinking_wire_map[model_name]
+            if thinking_level is None:
+                thinking_level = default_thinking
+
         client_context = self._frontend_project_context(project_id, recaptcha_token)
         seed = random.randint(1, 2147483647)
         request: List[Any] = [

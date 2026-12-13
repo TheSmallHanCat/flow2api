@@ -59,7 +59,11 @@ class AccountTierUpgradeTests(unittest.TestCase):
         )
         self.assertEqual(
             get_required_paygate_tier_for_model("gemini-3.1-flash-image-landscape-8k"),
-            PAYGATE_TIER_TIER1P5,
+            PAYGATE_TIER_TWO,
+        )
+        self.assertEqual(
+            get_required_paygate_tier_for_model("gemini-3.0-pro-image-portrait-2k"),
+            PAYGATE_TIER_TWO,
         )
         self.assertEqual(
             get_required_paygate_tier_for_model("gemini-flow-svg"),
@@ -75,6 +79,11 @@ class AccountTierUpgradeTests(unittest.TestCase):
         )
 
         self.assertFalse(
+            supports_model_for_tier(
+                "gemini-3.1-flash-image-landscape-8k", PAYGATE_TIER_ONE
+            )
+        )
+        self.assertTrue(
             supports_model_for_tier(
                 "gemini-3.1-flash-image-landscape-8k", PAYGATE_TIER_TWO
             )
