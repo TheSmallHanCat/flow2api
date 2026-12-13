@@ -702,8 +702,13 @@ class _FlowClientBase(FlowFrontendMixin):
         redact_sensitive_logs: bool = False,
         impersonate: str = "chrome",
         cookie_jar: Optional[CookieJar] = None,
+        response_headers_out: Optional[Dict[str, str]] = None,
     ) -> str:
-        """执行原始文本请求（如 SSE），返回响应文本。"""
+        """执行原始文本请求（如 SSE），返回响应文本。
+
+        response_headers_out: when given, receives the response headers with
+        lower-cased names (resumable uploads read X-Goog-Upload-URL from it).
+        """
         fingerprint = self._request_fingerprint_ctx.get()
 
         proxy_url = None
@@ -891,6 +896,11 @@ class _FlowClientBase(FlowFrontendMixin):
                     updater = getattr(self, "_update_flow_cookie_jar", None)
                     if updater is not None:
                         updater(cookie_jar, response)
+
+                if response_headers_out is not None:
+                    response_headers_out.update(
+                        {str(k).lower(): str(v) for k, v in response.headers.items()}
+                    )
 
                 duration_ms = (time.time() - start_time) * 1000
                 response_text = response.text
