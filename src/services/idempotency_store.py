@@ -1,12 +1,12 @@
-"""Non-streaming request idempotency and generation result recovery for Flow2API.
+"""Request idempotency (non-streaming and streaming) and generation result recovery for Flow2API.
 
 Supports optional `Idempotency-Key` and `X-Flow-Request-ID` HTTP headers across
-non-streaming generation and image upsample endpoints:
+streaming/non-streaming generation and image upsample endpoints:
   - Coalesces concurrent duplicate requests (`singleflight`) so Flow credits are
     never double-charged on parallel retries;
   - Rejects key reuse with mismatched request parameters (`HTTP 409 Conflict`);
-  - Persists completed `2xx` JSON responses (never caching transient `4xx`/`5xx`
-    errors) and exposes `lookup()` for `GET /v1/generations/{request_id}`.
+  - Persists completed `2xx` JSON responses (and background-driven SSE completions)
+    and exposes `lookup()` for `GET /v1/generations/{request_id}`.
 """
 
 from __future__ import annotations
@@ -117,6 +117,7 @@ class IdempotencyStore:
         self._schema_ready = False
         self._mem: Dict[str, Dict[str, Any]] = {}
         self._in_flight: Dict[str, str] = {}
+        self._stream_events: Dict[str, asyncio.Event] = {}
         self._locks: Dict[str, List[Any]] = {}
         self._last_prune_ts = 0.0
 
@@ -269,10 +270,14 @@ class IdempotencyStore:
     ) -> Tuple[int, Dict[str, Any], bool]:
         """Run `compute()` idempotently, returning `(status_code, payload, replayed)`."""
         in_flight_fp = self._in_flight.get(request_id)
-        if in_flight_fp is not None and in_flight_fp != fingerprint:
-            raise IdempotencyConflictError(
-                f"Idempotency key '{request_id}' is currently in flight with different request parameters"
-            )
+        if in_flight_fp is not None:
+            if in_flight_fp != fingerprint:
+                raise IdempotencyConflictError(
+                    f"Idempotency key '{request_id}' is currently in flight with different request parameters"
+                )
+            stream_evt = self._stream_events.get(request_id)
+            if stream_evt is not None:
+                await stream_evt.wait()
 
         async with self._singleflight(request_id):
             existing = self._get_stored(request_id)
@@ -298,6 +303,66 @@ class IdempotencyStore:
                     response=payload,
                 )
             return int(status_code), payload, False
+
+    async def prepare_stream(
+        self,
+        *,
+        request_id: str,
+        endpoint: str,
+        fingerprint: str,
+    ) -> Tuple[str, Optional[Dict[str, Any]], Optional[asyncio.Event]]:
+        """Claim leadership, coalesce onto an active stream, or replay a completed stream."""
+        async with self._singleflight(request_id):
+            existing = self._get_stored(request_id)
+            if existing is not None:
+                if existing["request_fingerprint"] != fingerprint:
+                    raise IdempotencyConflictError(
+                        f"Idempotency key '{request_id}' was already used with different request parameters"
+                    )
+                return "replay", existing["response"], None
+
+            in_flight_fp = self._in_flight.get(request_id)
+            if in_flight_fp is not None:
+                if in_flight_fp != fingerprint:
+                    raise IdempotencyConflictError(
+                        f"Idempotency key '{request_id}' is currently in flight with different request parameters"
+                    )
+                evt = self._stream_events.setdefault(request_id, asyncio.Event())
+                return "wait", None, evt
+
+            self._in_flight[request_id] = fingerprint
+            evt = asyncio.Event()
+            self._stream_events[request_id] = evt
+            return "leader", None, evt
+
+    def finish_stream(
+        self,
+        *,
+        request_id: str,
+        endpoint: str,
+        fingerprint: str,
+        status_code: int,
+        response: Optional[Dict[str, Any]],
+    ) -> None:
+        """Finalize an active SSE leader stream, persisting 2xx responses and releasing waiters."""
+        try:
+            if (
+                200 <= int(status_code) < 300
+                and isinstance(response, dict)
+                and "error" not in response
+            ):
+                self._put_stored(
+                    request_id=request_id,
+                    endpoint=endpoint,
+                    fingerprint=fingerprint,
+                    status_code=int(status_code),
+                    response=response,
+                )
+        finally:
+            self._in_flight.pop(request_id, None)
+            evt = self._stream_events.pop(request_id, None)
+            if evt is not None:
+                evt.set()
 
     def lookup(self, request_id: str) -> Optional[Dict[str, Any]]:
         """Inspect a request record by `request_id` for `GET /v1/generations/{request_id}`."""

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -219,17 +220,146 @@ class RequestIdempotencyRouteTests(unittest.TestCase):
             self.assertEqual(body["status"], "completed")
             self.assertIn("choices", body)
 
-            # Stream=true with X-Flow-Request-ID is rejected with 400
+    def test_streaming_chat_completion_idempotency_replay_conflict_and_lookup(self):
+        stream_calls = {"count": 0}
+
+        async def _fake_stream(*args, **kwargs):
+            stream_calls["count"] += 1
+            yield 'data: {"choices":[{"index":0,"delta":{"reasoning_content":"生成进度: 45%\\n"},"finish_reason":null}]}\n\n'
+            yield 'data: {"choices":[{"index":0,"delta":{"content":"<video src=\'https://example.com/v.mp4\' controls></video>"},"finish_reason":"stop"}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        with (
+            patch.object(routes, "_ensure_generation_handler", return_value=self.fake_handler),
+            patch.object(routes, "_iterate_openai_stream", side_effect=_fake_stream),
+        ):
             r_stream = self.client.post(
                 "/v1/chat/completions",
                 headers={"X-Flow-Request-ID": "req-stream-0001"},
                 json={
-                    "model": "gemini-3.1-flash-image-landscape",
+                    "model": "omni-1.2-flash-8s-portrait",
                     "messages": [{"role": "user", "content": "sunlit workshop"}],
                     "stream": True,
                 },
             )
-            self.assertEqual(r_stream.status_code, 400)
+            self.assertEqual(r_stream.status_code, 200)
+            self.assertEqual(r_stream.headers.get("X-Flow-Request-ID"), "req-stream-0001")
+            self.assertIsNone(r_stream.headers.get("X-Idempotent-Replayed"))
+            self.assertIn("生成进度: 45%", r_stream.text)
+            self.assertIn("https://example.com/v.mp4", r_stream.text)
+            self.assertEqual(stream_calls["count"], 1)
+
+            # GET /v1/generations/{request_id} retrieves persisted stream result
+            r_get = self.client.get("/v1/generations/req-stream-0001")
+            self.assertEqual(r_get.status_code, 200)
+            rec = r_get.json()
+            self.assertEqual(rec["status"], "completed")
+            self.assertIn("https://example.com/v.mp4", rec["choices"][0]["message"]["content"])
+
+            # Identical streaming retry replays cached result without re-calling handler
+            r_replay = self.client.post(
+                "/v1/chat/completions",
+                headers={"Idempotency-Key": "req-stream-0001"},
+                json={
+                    "model": "omni-1.2-flash-8s-portrait",
+                    "messages": [{"role": "user", "content": "sunlit workshop"}],
+                    "stream": True,
+                },
+            )
+            self.assertEqual(r_replay.status_code, 200)
+            self.assertEqual(r_replay.headers.get("X-Idempotent-Replayed"), "true")
+            self.assertIn("https://example.com/v.mp4", r_replay.text)
+            self.assertEqual(stream_calls["count"], 1)
+
+            # Mismatched stream request payload with same key fails with 409 Conflict
+            r_conflict = self.client.post(
+                "/v1/chat/completions",
+                headers={"X-Flow-Request-ID": "req-stream-0001"},
+                json={
+                    "model": "omni-1.2-flash-8s-portrait",
+                    "messages": [{"role": "user", "content": "different video prompt"}],
+                    "stream": True,
+                },
+            )
+            self.assertEqual(r_conflict.status_code, 409)
+            self.assertEqual(stream_calls["count"], 1)
+
+    def test_openai_images_upsample_by_request_id(self):
+        token_obj = SimpleNamespace(
+            id=1,
+            at="cookie-at",
+            google_cookies="SID=1",
+            user_paygate_tier="PAYGATE_TIER_TWO",
+        )
+        fake_handler = SimpleNamespace(
+            db=SimpleNamespace(db_path=self.db_path),
+            file_cache=SimpleNamespace(
+                cache_dir=Path(self._tmpdir.name),
+                cache_base64_image=AsyncMock(return_value="up_4k.jpg"),
+            ),
+            flow_client=SimpleNamespace(
+                upsample_image=AsyncMock(return_value="https://flow-content.google/up/4k.png"),
+            ),
+            token_manager=SimpleNamespace(
+                ensure_valid_token=AsyncMock(return_value=token_obj),
+                ensure_project_exists=AsyncMock(return_value=PROJ_1),
+            ),
+            load_balancer=SimpleNamespace(
+                select_token=AsyncMock(return_value=token_obj),
+            ),
+            _get_base_url=lambda _st=None: "http://testserver",
+        )
+
+        async def _fake_collect(*args, **kwargs):
+            return json.dumps({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": f"![Generated Image](https://flow-content.google/image/{MEDIA_1}?sig=1)",
+                    },
+                    "finish_reason": "stop",
+                }],
+            })
+
+        with (
+            patch.object(routes, "_ensure_generation_handler", return_value=fake_handler),
+            patch.object(routes, "_collect_non_stream_result", side_effect=_fake_collect),
+        ):
+            r_src = self.client.post(
+                "/v1/chat/completions",
+                headers={"X-Flow-Request-ID": "req-img-src-1"},
+                json={
+                    "model": "gemini-3.0-pro-image-landscape",
+                    "messages": [{"role": "user", "content": "mountain sunrise"}],
+                    "stream": False,
+                },
+            )
+            self.assertEqual(r_src.status_code, 200)
+
+            r_up = self.client.post(
+                "/v1/images/upsample",
+                headers={"X-Flow-Request-ID": "req-img-up-4k"},
+                json={"request_id": "req-img-src-1", "resolution": "4K"},
+            )
+            self.assertEqual(r_up.status_code, 200)
+            up_body = r_up.json()
+            self.assertEqual(up_body["resolution"], "4K")
+            self.assertEqual(up_body["mediaId"], MEDIA_1)
+            self.assertEqual(up_body["url"], "https://flow-content.google/up/4k.png")
+            self.assertEqual(fake_handler.flow_client.upsample_image.await_count, 1)
+
+            # Retry same upsample idempotency key replays without re-invoking Flow upsample
+            r_up_replay = self.client.post(
+                "/v1/images/upsample",
+                headers={"Idempotency-Key": "req-img-up-4k"},
+                json={"request_id": "req-img-src-1", "resolution": "4K"},
+            )
+            self.assertEqual(r_up_replay.status_code, 200)
+            self.assertEqual(r_up_replay.headers.get("X-Idempotent-Replayed"), "true")
+            self.assertEqual(fake_handler.flow_client.upsample_image.await_count, 1)
 
     def test_transient_errors_are_not_cached_by_idempotency_store(self):
         store = IdempotencyStore(None)
