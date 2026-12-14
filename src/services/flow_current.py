@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from ..core.account_tiers import paygate_tier_from_flow_number
 from ..core.logger import debug_logger
 from .browser_cookie_utils import validate_flow_cookie_storage
 from .flow_cookies import FlowCookieJar
@@ -27,6 +28,34 @@ FLOW_VIDEO_UPLOAD_POLL_INTERVAL_SECONDS = 2.0
 # 视频提交被 PUBLIC_ERROR_UNUSUAL_ACTIVITY 拒绝时，同账号最多再重试的次数；
 # 之后交给上层切换账号（同账号同 IP 立刻重试大概率仍被风控）。
 UNUSUAL_ACTIVITY_SAME_TOKEN_RETRIES = 1
+
+def _flow_number(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def parse_flow_credits_reply(reply: Any) -> Dict[str, Any]:
+    """Read credits and account tier from Flow's nzlxg reply.
+
+    The reply is a list whose first field is the credit balance and whose
+    second is the account's PaygateTier number, for example
+    [9965, 8, 9, 3, None, 9965, [1799472973, 737000000]] for an Ultra
+    (PAYGATE_TIER_TIER1P5) account with 9,965 credits.
+    """
+    values = reply if isinstance(reply, list) else []
+    credits = _flow_number(values[0]) if values else None
+    credits = credits if credits is not None else 0
+    tier_number = _flow_number(values[1]) if len(values) > 1 else None
+    return {
+        "credits": credits,
+        "userPaygateTier": paygate_tier_from_flow_number(tier_number, credits),
+    }
+
 
 def _safe_updated_flow_cookies(owner, original) -> str:
     """读取 Cookie 最新快照，缺失实现时安全降级。
@@ -232,22 +261,7 @@ class CurrentFlowClientMixin:
             google_cookies=google_cookies,
             token_id=token_id,
         )
-        values = payload if isinstance(payload, list) else []
-        credits = next(
-            (
-                int(value)
-                for value in values
-                if isinstance(value, (int, float)) and not isinstance(value, bool)
-            ),
-            0,
-        )
-        return {
-            "credits": credits,
-            "userPaygateTier": (
-                "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
-            ),
-            "frontendRpc": "nzlxg",
-        }
+        return {**parse_flow_credits_reply(payload), "frontendRpc": "nzlxg"}
 
     async def get_media(
         self,

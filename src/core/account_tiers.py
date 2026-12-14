@@ -1,6 +1,6 @@
 """Account tier and model capability helpers."""
 
-from typing import Optional
+from typing import Any, Optional
 
 
 PAYGATE_TIER_NOT_PAID = "PAYGATE_TIER_NOT_PAID"
@@ -14,6 +14,28 @@ KNOWN_PAYGATE_TIERS = {
     PAYGATE_TIER_TWO,
     PAYGATE_TIER_TIER1P5,
 }
+
+# Numbers of Flow's PaygateTier enum (flow.google.com web bundle, Dec 2026) for
+# the tiers above. The others (0 unspecified, 4 unsubscribed with credits,
+# 5 zero, 6 exempt, 7 gemnova) have no tier of their own here.
+FLOW_PAYGATE_TIER_BY_NUMBER = {
+    1: PAYGATE_TIER_ONE,
+    2: PAYGATE_TIER_TWO,
+    3: PAYGATE_TIER_NOT_PAID,
+    8: PAYGATE_TIER_TIER1P5,
+}
+
+
+def paygate_tier_from_flow_number(tier_number: Any, credits: int) -> str:
+    """Map Flow's numeric PaygateTier to a tier name.
+
+    A number without a tier of its own falls back to the credits-based guess
+    used before Flow's tier field was read: Plus with credits, Free without.
+    """
+    fallback = PAYGATE_TIER_ONE if credits > 0 else PAYGATE_TIER_NOT_PAID
+    if isinstance(tier_number, bool) or not isinstance(tier_number, int):
+        return fallback
+    return FLOW_PAYGATE_TIER_BY_NUMBER.get(tier_number, fallback)
 
 
 def normalize_user_paygate_tier(user_paygate_tier: Optional[str]) -> str:
