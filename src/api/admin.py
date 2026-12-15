@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import hmac
 import importlib
 import sys
 import json
@@ -57,9 +58,54 @@ db: Database = None
 concurrency_manager: Optional[ConcurrencyManager] = None
 captcha_runtime_prepare_tasks: Dict[str, asyncio.Task] = {}
 
-# Store active admin session tokens (in production, use Redis or database)
+# Store active admin session tokens (kept alongside stateless HMAC tokens for compatibility)
 active_admin_tokens = set()
+revoked_admin_tokens = set()
 ADMIN_SESSION_COOKIE_NAME = "admin_session"
+ADMIN_SESSION_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _get_admin_session_signing_key() -> bytes:
+    """Derive a deterministic HMAC key shared across all replicas from admin credentials."""
+    seed = f"flow2api-admin-session:{config.admin_username}:{config.admin_password}"
+    return hashlib.sha256(seed.encode("utf-8")).digest()
+
+
+def _issue_admin_session_token() -> str:
+    """Issue a stateless HMAC-SHA256 signed admin session token valid across all replicas."""
+    exp = int(time.time()) + ADMIN_SESSION_TTL_SECONDS
+    nonce = secrets.token_urlsafe(16)
+    payload = f"admin-v1.{exp}.{nonce}"
+    sig = hmac.new(
+        _get_admin_session_signing_key(),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_signed_admin_session_token(token: str) -> bool:
+    if not token or token in revoked_admin_tokens:
+        return False
+    parts = token.split(".")
+    if len(parts) != 4 or parts[0] != "admin-v1":
+        return False
+    _, exp_str, nonce, provided_sig = parts
+    if not nonce or not provided_sig:
+        return False
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp <= int(time.time()):
+        return False
+    payload = f"admin-v1.{exp_str}.{nonce}"
+    expected_sig = hmac.new(
+        _get_admin_session_signing_key(),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected_sig, provided_sig)
 # 历史版本曾把「账号邮箱与 Cookie 不匹配」当作失败原因写进 last_st_refresh_result。
 # 现在邮箱一律以 Flow 页面为准自动更正，这类旧记录不再回显给前端。
 _LEGACY_IDENTITY_ERROR_MARKERS = (
@@ -913,10 +959,10 @@ async def verify_admin_token(request: Request, authorization: str = Header(None)
 
     cookie_token = get_admin_token_from_cookie(request) or ""
 
-    if header_token and header_token in active_admin_tokens:
+    if header_token and is_admin_session_token_valid(header_token):
         return header_token
 
-    if cookie_token and cookie_token in active_admin_tokens:
+    if cookie_token and is_admin_session_token_valid(cookie_token):
         return cookie_token
 
     if header_token or cookie_token:
@@ -932,7 +978,11 @@ def get_admin_token_from_cookie(request: Request) -> Optional[str]:
 
 def is_admin_session_token_valid(token: Optional[str]) -> bool:
     normalized = str(token or "").strip()
-    return bool(normalized) and normalized in active_admin_tokens
+    if not normalized or normalized in revoked_admin_tokens:
+        return False
+    if normalized in active_admin_tokens:
+        return True
+    return _verify_signed_admin_session_token(normalized)
 
 
 # ========== Auth Endpoints ==========
@@ -946,15 +996,16 @@ async def admin_login(request: LoginRequest, response: Response):
     if not AuthManager.verify_admin(request.username, request.password):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    # Generate independent session token
-    session_token = f"admin-{secrets.token_urlsafe(32)}"
+    # Generate stateless HMAC-signed session token so multi-replica deployments validate consistently
+    session_token = _issue_admin_session_token()
 
-    # Store in active tokens
+    # Keep local set updated for compatibility
     active_admin_tokens.add(session_token)
 
     response.set_cookie(
         key=ADMIN_SESSION_COOKIE_NAME,
         value=session_token,
+        max_age=ADMIN_SESSION_TTL_SECONDS,
         httponly=True,
         samesite="lax",
         secure=False,
@@ -972,6 +1023,7 @@ async def admin_login(request: LoginRequest, response: Response):
 async def admin_logout(response: Response, token: str = Depends(verify_admin_token)):
     """Admin logout - invalidate session token"""
     active_admin_tokens.discard(token)
+    revoked_admin_tokens.add(token)
     response.delete_cookie(ADMIN_SESSION_COOKIE_NAME, path="/")
     return {"success": True, "message": "退出登录成功"}
 
@@ -997,8 +1049,9 @@ async def change_password(
     # 🔥 Hot reload: sync database config to memory
     await db.reload_config_to_memory()
 
-    # 🔑 Invalidate all admin session tokens (force re-login for security)
+    # 🔑 Invalidate all admin session tokens (signing key also changes with new password)
     active_admin_tokens.clear()
+    revoked_admin_tokens.clear()
 
     return {"success": True, "message": "密码修改成功,请重新登录"}
 
