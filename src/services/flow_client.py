@@ -1998,6 +1998,9 @@ class _FlowClientBase(FlowFrontendMixin):
                     result = self._normalize_frontend_image_generation_response(
                         frontend_payload
                     )
+                    result = await self._inline_signed_frontend_images(
+                        result, google_cookies=frontend_cookie_storage
+                    )
                 else:
                     result = await self._make_image_generation_request(
                         url=url,
