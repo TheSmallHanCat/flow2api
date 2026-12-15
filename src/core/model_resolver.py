@@ -153,6 +153,8 @@ IMAGE_SIZE_MAP = {
     "8K": "8k",
     "1080p": "1080p",
     "1080P": "1080p",
+    "360p": "360p",
+    "360P": "360p",
     "": "",
 }
 
@@ -873,12 +875,14 @@ def _resolve_canonical_video_model(
     seconds = _extract_duration_seconds(request)
     candidate: Optional[str] = None
 
+    # Omni 1.2 defaults to 720p; imageSize / resolution "360p" selects the 360p variant.
+    omni_suffix = "-360p" if image_size == "360p" else ""
     if model == "omni-1.2-flash":
         dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
-        candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}"
+        candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}{omni_suffix}"
     elif model == "omni-1.2-flash-extend":
         dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
-        candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}"
+        candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}{omni_suffix}"
     elif model == "omni-1.1-flash":
         dur = seconds if seconds in (4, 6, 8, 10) else 8
         candidate = f"omni-1.1-flash-{dur}s-{aspect_ratio}"
@@ -1077,8 +1081,8 @@ def get_base_model_aliases() -> Dict[str, str]:
         aliases[alias] = f"Image generation (alias) - {'; '.join(desc_parts)}"
 
     canonical_videos = {
-        "omni-1.2-flash": "Omni 1.2 Flash - supports aspectRatio (16:9/9:16), durationSeconds (3-15), and up to 3 images",
-        "omni-1.2-flash-extend": "Omni 1.2 Flash Extend - supports aspectRatio (16:9/9:16) and durationSeconds (3-10)",
+        "omni-1.2-flash": "Omni 1.2 Flash - supports aspectRatio (16:9/9:16), durationSeconds (3-15), imageSize (720p/360p), and up to 3 images",
+        "omni-1.2-flash-extend": "Omni 1.2 Flash Extend - supports aspectRatio (16:9/9:16), durationSeconds (3-10), and imageSize (720p/360p)",
         "veo-3.1-fast": "Veo 3.1 Fast - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
         "veo-3.1-quality": "Veo 3.1 Quality - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8) and I2V",
         "veo-3.1-lite": "Veo 3.1 Lite - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",

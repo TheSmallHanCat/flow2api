@@ -102,8 +102,8 @@ python main.py
 | `veo-3.1-{lite,fast,quality}-i2v-{4,6}s-{landscape,portrait}` | Veo 3.1 | 首帧 / 首尾帧视频 |
 | `veo-3.1-{lite,fast}-r2v-8s-{landscape,portrait}` | Veo 3.1 | 多参考图视频（最多 3 张） |
 | `veo-3.1-{lite,fast,quality}-extend-8s-{landscape,portrait}` | Veo 3.1 | 视频续写 |
-| `omni-1.2-flash` / `omni-1.2-flash-{3..15}s-{landscape,portrait}` | Omni 1.2 Flash (`macaron_cookie`) | 文生 / 参考图视频（0–3 张图自动切换；3–10s 免费可用，11–15s 需 Plus+，详见 [Flow 官方支持范围](https://support.google.com/flow/answer/16352836?hl=en)） |
-| `omni-1.2-flash-extend-{3..10}s-{landscape,portrait}` | Omni 1.2 Flash (`macaron_cookie_extend`) | 原生音画续写（返回累计成片，自动绑定源账号与 `project_id`） |
+| `omni-1.2-flash` / `omni-1.2-flash-{3..15}s-{landscape,portrait}[-360p]` | Omni 1.2 Flash (`macaron_cookie`) | 文生 / 参考图视频（0–3 张图自动切换；3–10s 免费可用，11–15s 需 Plus+，详见 [Flow 官方支持范围](https://support.google.com/flow/answer/16352836?hl=en)）；默认 720p，`-360p` 或 `imageSize: "360p"` 输出 360p |
+| `omni-1.2-flash-extend-{3..10}s-{landscape,portrait}[-360p]` | Omni 1.2 Flash (`macaron_cookie_extend`) | 原生音画续写（返回累计成片，自动绑定源账号与 `project_id`）；默认 720p，可选 360p |
 
 > 旧版下划线视频模型名（如 `veo_3_1_t2v_*`、`veo_3_1_i2v_*`、`veo_3_1_r2v_*`、`*_1080p`、`*_4k`）及已下线过渡模型仍保留隐式兼容（不在 `/v1/models` 公开列表展示）。
 

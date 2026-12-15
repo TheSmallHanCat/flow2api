@@ -1397,26 +1397,28 @@ def _apply_current_flow_model_catalog():
     # Omni 1.2 Flash (upstream family key: macaron_cookie). Verified by a live
     # generation captured on 2026-11-08: YhhmEf with videoModelKey
     # macaron_cookie_t2v_8s. Both orientations support 3s-15s; 11s-15s require
-    # a Google AI Plus, Pro, or Ultra subscription.
-    for seconds in range(3, 16):
-        for orientation, ratio in (("landscape", landscape), ("portrait", portrait)):
-            register(
-                f"omni-1.2-flash-{seconds}s-{orientation}",
-                {
-                    "type": "video",
-                    "video_type": "omni",
-                    "model_key": f"macaron_cookie_t2v_{seconds}s",
-                    "reference_model_key": f"macaron_cookie_r2v_{seconds}s",
-                    "reference_duration": seconds,
-                    "aspect_ratio": ratio,
-                    "supports_images": True,
-                    "min_images": 0,
-                    "max_images": 3,
-                    "use_v2_model_config": True,
-                    "allow_tier_upgrade": False,
-                },
-                f"Omni 1.2 Flash · {seconds}s · {orientation}",
-            )
+    # a Google AI Plus, Pro, or Ultra subscription. Flow defaults to 720p; GetModels
+    # (2026-12-15) lists a *_360p key for every variant, exposed as "-360p" models.
+    for model_suffix, key_suffix, label in (("", "", ""), ("-360p", "_360p", " · 360p")):
+        for seconds in range(3, 16):
+            for orientation, ratio in (("landscape", landscape), ("portrait", portrait)):
+                register(
+                    f"omni-1.2-flash-{seconds}s-{orientation}{model_suffix}",
+                    {
+                        "type": "video",
+                        "video_type": "omni",
+                        "model_key": f"macaron_cookie_t2v_{seconds}s{key_suffix}",
+                        "reference_model_key": f"macaron_cookie_r2v_{seconds}s{key_suffix}",
+                        "reference_duration": seconds,
+                        "aspect_ratio": ratio,
+                        "supports_images": True,
+                        "min_images": 0,
+                        "max_images": 3,
+                        "use_v2_model_config": True,
+                        "allow_tier_upgrade": False,
+                    },
+                    f"Omni 1.2 Flash · {seconds}s · {orientation}{label}",
+                )
     # Current image-to-video and reference-video variants.
     for seconds, lite_key, fast_key, quality_key in (
         (
@@ -1494,11 +1496,15 @@ def _apply_current_flow_model_catalog():
         # Omni 1.2 Flash native extend (fZytfe, macaron_cookie_extend_{3..10}s) returns the cumulative clip
         # with audio, vocal timbre and beat continued in one take.
         for seconds in range(3, 11):
-            register(
-                f"omni-1.2-flash-extend-{seconds}s-{orientation}",
-                extend(f"macaron_cookie_extend_{seconds}s", ratio),
-                f"Omni 1.2 Flash Extend · {seconds}s · {orientation}",
-            )
+            for model_suffix, key_suffix, label in (
+                ("", "", ""),
+                ("-360p", "_360p", " · 360p"),
+            ):
+                register(
+                    f"omni-1.2-flash-extend-{seconds}s-{orientation}{model_suffix}",
+                    extend(f"macaron_cookie_extend_{seconds}s{key_suffix}", ratio),
+                    f"Omni 1.2 Flash Extend · {seconds}s · {orientation}{label}",
+                )
 
     register(
         "omni-1.2-flash",

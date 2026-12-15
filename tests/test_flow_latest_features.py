@@ -702,3 +702,38 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
             r5 = self.client.post("/v1/flow/images/upsample", json={"mediaId": "m-1", "resolution": "8K"})
             self.assertEqual(r5.status_code, 200)
             self.assertEqual(r5.json()["resolution"], "UPSAMPLE_IMAGE_RESOLUTION_E")
+
+
+class Omni360pTests(unittest.TestCase):
+    def _request(self, **image_config):
+        return types.SimpleNamespace(
+            generationConfig=GenerationConfigParam(imageConfig=ImageConfig(**image_config))
+        )
+
+    def test_360p_variants_use_360p_upstream_keys(self):
+        for seconds in (3, 10, 15):
+            for orientation in ("landscape", "portrait"):
+                cfg = MODEL_CONFIG[f"omni-1.2-flash-{seconds}s-{orientation}-360p"]
+                self.assertEqual(cfg["model_key"], f"macaron_cookie_t2v_{seconds}s_360p")
+                self.assertEqual(
+                    cfg["reference_model_key"], f"macaron_cookie_r2v_{seconds}s_360p"
+                )
+        for seconds in (3, 10):
+            cfg = MODEL_CONFIG[f"omni-1.2-flash-extend-{seconds}s-portrait-360p"]
+            self.assertEqual(cfg["model_key"], f"macaron_cookie_extend_{seconds}s_360p")
+        self.assertFalse(MODEL_CONFIG["omni-1.2-flash-8s-landscape-360p"]["listed"])
+
+    def test_canonical_omni_selects_360p_only_when_requested(self):
+        cases = [
+            ("omni-1.2-flash", {"aspectRatio": "9:16", "imageSize": "360p"},
+             "omni-1.2-flash-8s-portrait-360p"),
+            ("omni-1.2-flash", {"aspectRatio": "16:9"}, "omni-1.2-flash-8s-landscape"),
+            ("omni-1.2-flash-extend", {"imageSize": "360P"},
+             "omni-1.2-flash-extend-8s-landscape-360p"),
+        ]
+        for model, image_config, expected in cases:
+            resolved = resolve_model_name(
+                model, request=self._request(**image_config), model_config=MODEL_CONFIG
+            )
+            self.assertEqual(resolved, expected)
+
