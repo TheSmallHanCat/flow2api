@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from ..core.logger import debug_logger
 from .browser_cookie_utils import validate_flow_cookie_storage
+from .upload_media_cache import resolve_upload_cache
 
 # 视频提交被 PUBLIC_ERROR_UNUSUAL_ACTIVITY 拒绝时，同账号最多再重试的次数；
 # 之后交给上层切换账号（同账号同 IP 立刻重试大概率仍被风控）。
@@ -33,6 +34,25 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return getter(original)
     except Exception:
         return str(original or "").strip()
+
+
+_FRONTEND_PAYGATE_TIER_BY_ENUM = {
+    0: "PAYGATE_TIER_NOT_PAID",
+    1: "PAYGATE_TIER_ONE",
+    2: "PAYGATE_TIER_TWO",
+    3: "PAYGATE_TIER_NOT_PAID",
+    4: "PAYGATE_TIER_NOT_PAID",
+    5: "PAYGATE_TIER_NOT_PAID",
+    6: "PAYGATE_TIER_TWO",
+    7: "PAYGATE_TIER_ONE",
+    8: "PAYGATE_TIER_TIER1P5",
+}
+
+_THINKING_IMAGE_WIRE_MODEL_MAP = {
+    "BELUGA_THINKING_LOW": ("BELUGA_THINKING_MED", "low"),
+    "BELUGA_THINKING_MED": ("BELUGA_THINKING_MED", "medium"),
+    "BELUGA_THINKING_HIGH": ("BELUGA_THINKING_MED", "high"),
+}
 
 
 class CurrentFlowClientMixin:
@@ -232,11 +252,36 @@ class CurrentFlowClientMixin:
             ),
             0,
         )
+        tier_enum = (
+            values[1]
+            if len(values) > 1
+            and isinstance(values[1], int)
+            and not isinstance(values[1], bool)
+            else None
+        )
+        service_tier_enum = (
+            values[3]
+            if len(values) > 3
+            and isinstance(values[3], int)
+            and not isinstance(values[3], bool)
+            else None
+        )
+        if tier_enum is not None:
+            user_paygate_tier = _FRONTEND_PAYGATE_TIER_BY_ENUM.get(tier_enum)
+            if not user_paygate_tier or (tier_enum == 0 and credits > 0):
+                if service_tier_enum is not None and service_tier_enum >= 3:
+                    user_paygate_tier = "PAYGATE_TIER_TWO"
+                elif credits > 0:
+                    user_paygate_tier = "PAYGATE_TIER_ONE"
+                else:
+                    user_paygate_tier = "PAYGATE_TIER_NOT_PAID"
+        else:
+            user_paygate_tier = (
+                "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
+            )
         return {
             "credits": credits,
-            "userPaygateTier": (
-                "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
-            ),
+            "userPaygateTier": user_paygate_tier,
             "frontendRpc": "nzlxg",
         }
 
@@ -327,6 +372,41 @@ class CurrentFlowClientMixin:
         normalized_project_id = str(project_id or "").strip()
         if not normalized_project_id:
             raise ValueError("Flow frontend image upload requires project_id")
+
+        cache = resolve_upload_cache(self)
+        cache_key = cache.key(token_id, normalized_project_id, image_bytes, aspect_ratio)
+        async with cache.singleflight(cache_key):
+            cached_media_id = cache.get(cache_key)
+            if cached_media_id:
+                debug_logger.log_info(
+                    f"[UPLOAD CACHE] Hit mediaId={cached_media_id} "
+                    f"(token_id={token_id}, project_id={normalized_project_id[:8]})"
+                )
+                return cached_media_id
+
+            media_id = await self._upload_image_uncached(
+                at=at,
+                image_bytes=image_bytes,
+                aspect_ratio=aspect_ratio,
+                project_id=normalized_project_id,
+                token_id=token_id,
+                google_cookies=google_cookies,
+            )
+            cache.put(cache_key, media_id)
+            return media_id
+
+    async def _upload_image_uncached(
+        self,
+        at: str,
+        image_bytes: bytes,
+        aspect_ratio: str = "IMAGE_ASPECT_RATIO_LANDSCAPE",
+        project_id: Optional[str] = None,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> str:
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError("Flow frontend image upload requires project_id")
         mime_type = self._detect_image_mime_type(image_bytes)
         extension = "png" if "png" in mime_type else "jpg"
         filename = f"flow2api_{uuid.uuid4().hex[:12]}.{extension}"
@@ -404,6 +484,10 @@ class CurrentFlowClientMixin:
             model_name = "BELUGA"
         if model_name not in self.CURRENT_IMAGE_MODELS:
             raise ValueError(f"Unsupported Flow image model: {model_name}")
+        if model_name in _THINKING_IMAGE_WIRE_MODEL_MAP:
+            model_name, default_thinking = _THINKING_IMAGE_WIRE_MODEL_MAP[model_name]
+            if thinking_level is None:
+                thinking_level = default_thinking
         await self._frontend_cookie(google_cookies, token_id)
         max_retries = max(1, int(self._get_runtime_config().flow_max_retries or 1))
         trace: Dict[str, Any] = {"max_retries": max_retries, "generation_attempts": []}

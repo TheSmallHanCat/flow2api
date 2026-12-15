@@ -1689,6 +1689,21 @@ class _FlowClientBase(FlowFrontendMixin):
         if aspect_ratio.startswith("VIDEO_"):
             aspect_ratio = aspect_ratio.replace("VIDEO_", "IMAGE_")
 
+        normalized_project_id = str(project_id or "").strip()
+        cache = None
+        cache_key = None
+        if normalized_project_id:
+            from .upload_media_cache import resolve_upload_cache
+
+            cache = resolve_upload_cache(self)
+            cache_key = cache.key(None, normalized_project_id, image_bytes, aspect_ratio)
+            cached_media_id = cache.get(cache_key)
+            if cached_media_id:
+                debug_logger.log_info(
+                    f"[UPLOAD CACHE] Hit mediaId={cached_media_id} (project_id={normalized_project_id[:8]})"
+                )
+                return cached_media_id
+
         # 自动检测图片 MIME 类型
         mime_type = self._detect_image_mime_type(image_bytes)
 
@@ -1762,6 +1777,8 @@ class _FlowClientBase(FlowFrontendMixin):
                     new_result.get("media")
                 ) or new_result.get("mediaGenerationId", {}).get("mediaGenerationId")
                 if media_id:
+                    if cache is not None and cache_key is not None:
+                        cache.put(cache_key, media_id)
                     return media_id
                 raise Exception(
                     f"Invalid upload response: missing media id, keys={list(new_result.keys())}"
@@ -1807,6 +1824,8 @@ class _FlowClientBase(FlowFrontendMixin):
                     "mediaGenerationId"
                 ) or legacy_result.get("media", {}).get("name")
                 if media_id:
+                    if cache is not None and cache_key is not None:
+                        cache.put(cache_key, media_id)
                     return media_id
                 raise Exception(
                     f"Legacy upload response missing media id: keys={list(legacy_result.keys())}"
@@ -4711,6 +4730,17 @@ class _FlowClientBase(FlowFrontendMixin):
             return None
         if "public_error_user_quota_reached" in error_lower:
             # 账号额度不足，同号重试只会白白消耗打码；交给上层换号
+            return None
+        if any(
+            marker in error_lower
+            for marker in (
+                "unknown_model_key",
+                "invalid_argument",
+                "permission_denied",
+                "error_zero_balance",
+            )
+        ):
+            # 确定性参数/模型key/余额错误，同号重试不会改变结果
             return None
         if "403" in error_lower:
             return "403错误"

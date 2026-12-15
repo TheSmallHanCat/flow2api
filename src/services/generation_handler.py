@@ -1221,6 +1221,12 @@ def _apply_current_flow_model_catalog():
         "Nano Banana 2.1 Thinking (High)",
         is_listed=False,
     )
+    _register_image_family(
+        "nano-banana-3",
+        "BELUGA_THINKING_MED",
+        "Nano Banana 3",
+        is_listed=False,
+    )
 
     register(
         "nano-banana-3",
@@ -2032,7 +2038,15 @@ class GenerationHandler:
                     return
 
                 ensure_project_started_at = time.time()
-                project_id = await self.token_manager.ensure_project_exists(token.id)
+                try:
+                    project_id = await self.token_manager.ensure_project_exists(
+                        token.id,
+                        reference_images=images,
+                    )
+                except TypeError as exc:
+                    if "reference_images" not in str(exc):
+                        raise
+                    project_id = await self.token_manager.ensure_project_exists(token.id)
                 if video_media_id and model_config.get("video_type") == "extend":
                     extend_origin = _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
                     if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):
@@ -2264,9 +2278,14 @@ class GenerationHandler:
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
                 is_quota_error = self._is_quota_exhausted_error(e)
+                is_access_denied = self._is_model_access_denied_error(e)
                 if (
                     token
-                    and (is_quota_error or self._is_unusual_activity_error(e))
+                    and (
+                        is_quota_error
+                        or is_access_denied
+                        or self._is_unusual_activity_error(e)
+                    )
                     # 提交结果不确定时换号可能导致重复生成
                     and not getattr(e, "submission_uncertain", False)
                     and not getattr(e, "outcome_unknown", False)
@@ -2279,6 +2298,9 @@ class GenerationHandler:
                         )
                         failover_reason = "配额耗尽"
                         failover_notice = "当前账号配额已用尽，正在切换其他账号重试...\n"
+                    elif is_access_denied:
+                        failover_reason = "无该模型权限"
+                        failover_notice = "当前账号无该模型权限，正在切换其他账号重试...\n"
                     else:
                         risk_failures += 1
                         self.load_balancer.mark_risk_cooldown(token.id, scope)
@@ -2387,6 +2409,11 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
+    @staticmethod
+    def _is_model_access_denied_error(error: Exception) -> bool:
+        """当前账号无该模型权限：同号重试无效，换更高权限账号通常可成功。"""
+        return "model_access_denied" in str(error or "").lower()
+
     def _should_count_token_error(self, error: Exception) -> bool:
         """判断失败是否应计入 token 连续错误。
 
@@ -2404,6 +2431,8 @@ class GenerationHandler:
             "recaptcha 错误",
             "public_error_unusual_activity",
             "public_error_user_quota_reached",
+            "model_access_denied",
+            "unknown_model_key",
             "too much traffic",
             "error_no_slot_available",
             "打码服务资源不足",
@@ -2531,8 +2560,17 @@ class GenerationHandler:
                 )
 
             upsample_resolution = model_config.get("upsample")
+            _native_2k_models = frozenset(
+                {
+                    "BELUGA",
+                    "BELUGA_THINKING_LOW",
+                    "BELUGA_THINKING_MED",
+                    "BELUGA_THINKING_HIGH",
+                }
+            )
             use_native_2k = (
                 upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K"
+                and model_config.get("model_name") in _native_2k_models
                 and get_paygate_tier_rank(normalized_tier)
                 >= get_paygate_tier_rank(PAYGATE_TIER_ONE)
                 and not segment_edits
@@ -2568,8 +2606,25 @@ class GenerationHandler:
                     native_2k_used = True
                     upsample_resolution = None
                 except Exception as native_err:
-                    if getattr(native_err, "outcome_unknown", False) or getattr(
-                        native_err, "submission_uncertain", False
+                    native_err_lower = str(native_err or "").lower()
+                    if (
+                        getattr(native_err, "outcome_unknown", False)
+                        or getattr(native_err, "submission_uncertain", False)
+                        or any(
+                            marker in native_err_lower
+                            for marker in (
+                                "unknown_model_key",
+                                "model_access_denied",
+                                "user_quota_reached",
+                                "unusual_activity",
+                                "error_zero_balance",
+                                "invalid_argument",
+                                "permission_denied",
+                                "unauthorized",
+                                "http error 401",
+                                "http error 403",
+                            )
+                        )
                     ):
                         raise
                     debug_logger.log_warning(
@@ -2650,6 +2705,24 @@ class GenerationHandler:
                 "type": "image",
                 "origin_image_url": image_url,
             }
+
+            _classic_4k_ratios = {
+                "IMAGE_ASPECT_RATIO_LANDSCAPE",
+                "IMAGE_ASPECT_RATIO_PORTRAIT",
+                "IMAGE_ASPECT_RATIO_SQUARE",
+                "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE",
+                "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR",
+            }
+            if (
+                upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_4K"
+                and model_config.get("aspect_ratio") not in _classic_4k_ratios
+                and get_paygate_tier_rank(normalized_tier)
+                >= get_paygate_tier_rank(PAYGATE_TIER_TWO)
+            ):
+                debug_logger.log_info(
+                    f"[UPSAMPLE] 非经典画幅 {model_config.get('aspect_ratio')} 不支持 SPrCad 4K，自动改用 LcEY2c UPSAMPLER_E 放大"
+                )
+                upsample_resolution = "UPSAMPLE_IMAGE_RESOLUTION_E"
 
             # 检查是否需要 upsample (原生 2K 成功时跳过 SPrCad)
             if upsample_resolution and media_id:

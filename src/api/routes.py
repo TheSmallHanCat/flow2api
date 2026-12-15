@@ -7,6 +7,7 @@ import base64
 import json
 import mimetypes
 import re
+import time
 from urllib.parse import urlparse
 
 from curl_cffi.requests import AsyncSession
@@ -38,12 +39,22 @@ from ..core.models import (
 )
 from ..services.generation_handler import MODEL_CONFIG, GenerationHandler
 from ..services.browser_captcha_extension import ExtensionCaptchaService
+from ..services.idempotency_store import (
+    IdempotencyConflictError,
+    InvalidIdempotencyKeyError,
+    build_generation_fingerprint,
+    build_upsample_fingerprint,
+    extract_request_id_from_headers,
+    resolve_idempotency_store,
+)
 
 router = APIRouter()
 
 MARKDOWN_IMAGE_RE = re.compile(r"!\[.*?\]\((.*?)\)")
 HTML_VIDEO_RE = re.compile(r"<video[^>]+src=['\"](.*?)['\"]", re.IGNORECASE)
+IMAGE_UUID_RE = re.compile(r"/image/([0-9a-fA-F-]{36})(?:[/?]|$)")
 DATA_URL_RE = re.compile(r"^data:(?P<mime>[^;]+);base64,(?P<data>.+)$", re.DOTALL)
+_BACKGROUND_STREAM_TASKS: set[asyncio.Task[Any]] = set()
 MEDIA_PROMPT_TOOL_BLOCK_RE = re.compile(
     r"<tools>.*?</tools>", re.IGNORECASE | re.DOTALL
 )
@@ -970,6 +981,170 @@ async def _iterate_openai_stream(
     yield "data: [DONE]\n\n"
 
 
+def _build_replay_sse_chunk(request_id: str, model: str, content: str) -> str:
+    chunk = {
+        "id": f"chatcmpl-{request_id}",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+
+
+async def _replay_idempotent_openai_stream(
+    request_id: str,
+    model: str,
+    response_payload: Dict[str, Any],
+):
+    content = _extract_openai_message_content(response_payload)
+    if content:
+        yield _build_replay_sse_chunk(request_id, model, content)
+    yield "data: [DONE]\n\n"
+
+
+async def _wait_and_replay_openai_stream(
+    store: Any,
+    request_id: str,
+    model: str,
+    event: asyncio.Event,
+):
+    while not event.is_set():
+        try:
+            await asyncio.wait_for(event.wait(), timeout=15.0)
+        except asyncio.TimeoutError:
+            yield ": keep-alive\n\n"
+
+    rec = store.lookup(request_id)
+    if rec and rec.get("status") == "completed" and isinstance(rec.get("response"), dict):
+        async for chunk in _replay_idempotent_openai_stream(
+            request_id, model, rec["response"]
+        ):
+            yield chunk
+        return
+
+    err_payload = {
+        "error": {
+            "message": "Concurrent stream did not complete",
+            "status_code": 502,
+        }
+    }
+    yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+async def _drive_idempotent_openai_stream(
+    normalized: NormalizedGenerationRequest,
+    request_base_url: Optional[str],
+    request_id: str,
+    fingerprint: str,
+    store: Any,
+    queue: asyncio.Queue[Optional[str]],
+) -> None:
+    content_parts: List[str] = []
+    error_payload: Optional[Dict[str, Any]] = None
+    try:
+        async for chunk in _iterate_openai_stream(normalized, request_base_url):
+            if chunk.startswith("data: "):
+                raw_data = chunk[6:].strip()
+                if raw_data and raw_data != "[DONE]":
+                    try:
+                        parsed = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        if "error" in parsed:
+                            error_payload = parsed
+                        else:
+                            for choice in parsed.get("choices") or []:
+                                if not isinstance(choice, dict):
+                                    continue
+                                delta = choice.get("delta") or {}
+                                msg = choice.get("message") or {}
+                                piece = delta.get("content")
+                                if piece is None:
+                                    piece = msg.get("content")
+                                if isinstance(piece, str) and piece:
+                                    content_parts.append(piece)
+            try:
+                queue.put_nowait(chunk)
+            except Exception:
+                pass
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        error_payload = {
+            "error": {
+                "message": err_msg,
+                "status_code": 500,
+            }
+        }
+        try:
+            queue.put_nowait(f"data: {json.dumps(error_payload, ensure_ascii=False)}\n\n")
+            queue.put_nowait("data: [DONE]\n\n")
+        except Exception:
+            pass
+    finally:
+        final_content = "".join(content_parts).strip()
+        if error_payload is None and final_content:
+            store.finish_stream(
+                request_id=request_id,
+                endpoint="/v1/chat/completions",
+                fingerprint=fingerprint,
+                status_code=200,
+                response={
+                    "id": f"chatcmpl-{request_id}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": normalized.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": final_content,
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        else:
+            err_status = _get_error_status_code(error_payload or {})
+            if err_status == 200:
+                err_status = 502
+            store.finish_stream(
+                request_id=request_id,
+                endpoint="/v1/chat/completions",
+                fingerprint=fingerprint,
+                status_code=err_status,
+                response=error_payload
+                or {
+                    "error": {
+                        "message": "Stream ended without media output",
+                        "status_code": 502,
+                    }
+                },
+            )
+        try:
+            queue.put_nowait(None)
+        except Exception:
+            pass
+
+
+async def _consume_stream_queue(queue: asyncio.Queue[Optional[str]]):
+    while True:
+        item = await queue.get()
+        if item is None:
+            break
+        yield item
+
+
 async def _iterate_gemini_stream(
     normalized: NormalizedGenerationRequest,
     response_model: str,
@@ -1087,30 +1262,125 @@ async def create_chat_completion(
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
+        try:
+            client_request_id = extract_request_id_from_headers(raw_request.headers)
+        except InvalidIdempotencyKeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if request.stream:
+            stream_headers = {
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            }
+            if client_request_id:
+                store = resolve_idempotency_store(_ensure_generation_handler())
+                fingerprint = build_generation_fingerprint(
+                    endpoint="/v1/chat/completions",
+                    model=normalized.model,
+                    prompt=normalized.prompt,
+                    images=normalized.images,
+                    video_media_id=normalized.video_media_id,
+                    thinking_level=normalized.thinking_level,
+                    segment_edits=normalized.segment_edits,
+                    aspect_ratio_override=normalized.aspect_ratio_override,
+                )
+                try:
+                    mode, cached_resp, stream_evt = await store.prepare_stream(
+                        request_id=client_request_id,
+                        endpoint="/v1/chat/completions",
+                        fingerprint=fingerprint,
+                    )
+                except IdempotencyConflictError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+                stream_headers["X-Flow-Request-ID"] = client_request_id
+                if mode == "replay" and isinstance(cached_resp, dict):
+                    stream_headers["X-Idempotent-Replayed"] = "true"
+                    return StreamingResponse(
+                        _replay_idempotent_openai_stream(
+                            client_request_id, normalized.model, cached_resp
+                        ),
+                        media_type="text/event-stream",
+                        headers=stream_headers,
+                    )
+                if mode == "wait" and stream_evt is not None:
+                    stream_headers["X-Idempotent-Replayed"] = "true"
+                    return StreamingResponse(
+                        _wait_and_replay_openai_stream(
+                            store, client_request_id, normalized.model, stream_evt
+                        ),
+                        media_type="text/event-stream",
+                        headers=stream_headers,
+                    )
+
+                queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+                task = asyncio.create_task(
+                    _drive_idempotent_openai_stream(
+                        normalized,
+                        request_base_url,
+                        client_request_id,
+                        fingerprint,
+                        store,
+                        queue,
+                    )
+                )
+                _BACKGROUND_STREAM_TASKS.add(task)
+                task.add_done_callback(_BACKGROUND_STREAM_TASKS.discard)
+                return StreamingResponse(
+                    _consume_stream_queue(queue),
+                    media_type="text/event-stream",
+                    headers=stream_headers,
+                )
+
             return StreamingResponse(
                 _iterate_openai_stream(normalized, request_base_url),
                 media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
+                headers=stream_headers,
             )
 
-        payload = _parse_handler_result(
-            await _collect_non_stream_result(
-                normalized.model,
-                normalized.prompt,
-                normalized.images,
-                base_url_override=request_base_url,
+        async def _compute_openai_completion():
+            res_payload = _parse_handler_result(
+                await _collect_non_stream_result(
+                    normalized.model,
+                    normalized.prompt,
+                    normalized.images,
+                    base_url_override=request_base_url,
+                    video_media_id=normalized.video_media_id,
+                    thinking_level=normalized.thinking_level,
+                    segment_edits=normalized.segment_edits,
+                    aspect_ratio_override=normalized.aspect_ratio_override,
+                )
+            )
+            return _get_error_status_code(res_payload), res_payload
+
+        if client_request_id:
+            store = resolve_idempotency_store(_ensure_generation_handler())
+            fingerprint = build_generation_fingerprint(
+                endpoint="/v1/chat/completions",
+                model=normalized.model,
+                prompt=normalized.prompt,
+                images=normalized.images,
                 video_media_id=normalized.video_media_id,
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,
             )
-        )
+            try:
+                status_code, payload, replayed = await store.execute(
+                    request_id=client_request_id,
+                    endpoint="/v1/chat/completions",
+                    fingerprint=fingerprint,
+                    compute=_compute_openai_completion,
+                )
+            except IdempotencyConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            resp_headers = {"X-Flow-Request-ID": client_request_id}
+            if replayed:
+                resp_headers["X-Idempotent-Replayed"] = "true"
+            return JSONResponse(content=payload, status_code=status_code, headers=resp_headers)
+
+        _, payload = await _compute_openai_completion()
         return _build_openai_json_response(payload)
 
     except HTTPException:
@@ -1134,27 +1404,60 @@ async def generate_content(
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
+        try:
+            client_request_id = extract_request_id_from_headers(raw_request.headers)
+        except InvalidIdempotencyKeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        payload = _enrich_payload_with_direct_url(
-            _parse_handler_result(
-                await _collect_non_stream_result(
-                    normalized.model,
-                    normalized.prompt,
-                    normalized.images,
-                    base_url_override=request_base_url,
-                    video_media_id=normalized.video_media_id,
-                    thinking_level=normalized.thinking_level,
-                    segment_edits=normalized.segment_edits,
-                    aspect_ratio_override=normalized.aspect_ratio_override,
+        async def _compute_gemini_content():
+            raw_payload = _enrich_payload_with_direct_url(
+                _parse_handler_result(
+                    await _collect_non_stream_result(
+                        normalized.model,
+                        normalized.prompt,
+                        normalized.images,
+                        base_url_override=request_base_url,
+                        video_media_id=normalized.video_media_id,
+                        thinking_level=normalized.thinking_level,
+                        segment_edits=normalized.segment_edits,
+                        aspect_ratio_override=normalized.aspect_ratio_override,
+                    )
                 )
             )
-        )
-        if "error" in payload:
-            return _build_gemini_error_response_from_handler(payload)
+            if "error" in raw_payload:
+                err_status = _get_error_status_code(raw_payload)
+                err_msg = raw_payload.get("error", {}).get("message", "Generation failed")
+                return err_status, _build_gemini_error_payload(err_status, err_msg)
+            return 200, await _build_gemini_success_payload(raw_payload, normalized.model)
 
-        return JSONResponse(
-            content=await _build_gemini_success_payload(payload, normalized.model)
-        )
+        if client_request_id:
+            store = resolve_idempotency_store(_ensure_generation_handler())
+            fingerprint = build_generation_fingerprint(
+                endpoint="gemini:generateContent",
+                model=normalized.model,
+                prompt=normalized.prompt,
+                images=normalized.images,
+                video_media_id=normalized.video_media_id,
+                thinking_level=normalized.thinking_level,
+                segment_edits=normalized.segment_edits,
+                aspect_ratio_override=normalized.aspect_ratio_override,
+            )
+            try:
+                status_code, body, replayed = await store.execute(
+                    request_id=client_request_id,
+                    endpoint="gemini:generateContent",
+                    fingerprint=fingerprint,
+                    compute=_compute_gemini_content,
+                )
+            except IdempotencyConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            resp_headers = {"X-Flow-Request-ID": client_request_id}
+            if replayed:
+                resp_headers["X-Idempotent-Replayed"] = "true"
+            return JSONResponse(status_code=status_code, content=body, headers=resp_headers)
+
+        status_code, body = await _compute_gemini_content()
+        return JSONResponse(status_code=status_code, content=body)
 
     except HTTPException as exc:
         return JSONResponse(
@@ -1222,10 +1525,22 @@ class FlowSvgGenerateRequest(BaseModel):
 
 
 class FlowUpsampleRequest(BaseModel):
+    request_id: Optional[str] = None
     mediaId: Optional[str] = None
     image: Optional[str] = None
     resolution: str = "2k"
     aspectRatio: Optional[str] = None
+
+
+def _parse_upsample_resolution(resolution: Optional[str]) -> tuple[str, str, str]:
+    res_lower = str(resolution or "2k").strip().lower()
+    if res_lower in ("8k", "e", "upsample_image_resolution_e"):
+        return "UPSAMPLE_IMAGE_RESOLUTION_E", "gemini-3.1-flash-image-landscape-8k", "8K"
+    if res_lower in ("4k", "upsample_image_resolution_4k"):
+        return "UPSAMPLE_IMAGE_RESOLUTION_4K", "gemini-3.1-flash-image-landscape-4k", "4K"
+    if res_lower in ("2k", "upsample_image_resolution_2k"):
+        return "UPSAMPLE_IMAGE_RESOLUTION_2K", "gemini-3.1-flash-image-landscape-2k", "2K"
+    raise HTTPException(status_code=400, detail="Provide resolution 2K, 4K, or 8K")
 
 
 async def _load_flow_tool_image_bytes(image_str: str) -> bytes:
@@ -1395,9 +1710,31 @@ async def flow_get_svg(
     )
 
 
+@router.get("/v1/generations/{request_id}")
+async def retrieve_generation(
+    request_id: str,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Retrieve a previously recorded idempotent generation or upsample response."""
+    store = resolve_idempotency_store(_ensure_generation_handler())
+    try:
+        record = store.lookup(request_id)
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Generation request not found")
+    status_code = 202 if record.get("status") == "processing" else 200
+    return JSONResponse(
+        status_code=status_code,
+        content=record,
+        headers={"X-Flow-Request-ID": request_id},
+    )
+
+
 @router.post("/v1/flow/images/upsample")
 async def flow_upsample_image(
     request: FlowUpsampleRequest,
+    raw_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Upsample a Flow image to 2K (SPrCad), 4K (SPrCad), or 8K (LcEY2c)."""
@@ -1412,27 +1749,184 @@ async def flow_upsample_image(
         target_res = "UPSAMPLE_IMAGE_RESOLUTION_2K"
         tier_model = "gemini-3.1-flash-image-landscape-2k"
 
-    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
-        model_for_tier=tier_model,
-        media_id=request.mediaId,
-        image=request.image,
-        aspect_ratio=request.aspectRatio,
-        require_media=True,
-    )
-    upscaled = await handler.flow_client.upsample_image(
-        token.at,
-        project_id,
-        resolved_media_id,
-        target_resolution=target_res,
-        user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
-        token_id=token.id,
-        google_cookies=getattr(token, "google_cookies", None),
-    )
-    return {
-        "mediaId": resolved_media_id,
-        "resolution": target_res,
-        "result": upscaled,
-    }
+    try:
+        client_request_id = extract_request_id_from_headers(raw_request.headers)
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    preloaded_image_bytes: Optional[bytes] = None
+    if not (request.mediaId or "").strip() and request.image:
+        preloaded_image_bytes = await _load_flow_tool_image_bytes(request.image)
+
+    async def _compute_upsample():
+        handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+            model_for_tier=tier_model,
+            media_id=request.mediaId,
+            image=request.image,
+            aspect_ratio=request.aspectRatio,
+            require_media=True,
+        )
+        upscaled = await handler.flow_client.upsample_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            target_resolution=target_res,
+            user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        return 200, {
+            "mediaId": resolved_media_id,
+            "resolution": target_res,
+            "result": upscaled,
+        }
+
+    if client_request_id:
+        store = resolve_idempotency_store(_ensure_generation_handler())
+        fingerprint = build_upsample_fingerprint(
+            endpoint="/v1/flow/images/upsample",
+            media_id=request.mediaId,
+            image_bytes=preloaded_image_bytes,
+            resolution=target_res,
+            aspect_ratio=request.aspectRatio,
+        )
+        try:
+            status_code, body, replayed = await store.execute(
+                request_id=client_request_id,
+                endpoint="/v1/flow/images/upsample",
+                fingerprint=fingerprint,
+                compute=_compute_upsample,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        resp_headers = {"X-Flow-Request-ID": client_request_id}
+        if replayed:
+            resp_headers["X-Idempotent-Replayed"] = "true"
+        return JSONResponse(status_code=status_code, content=body, headers=resp_headers)
+
+    _, body = await _compute_upsample()
+    return body
+
+
+@router.post("/v1/images/upsample")
+async def upsample_existing_or_provided_image(
+    request: FlowUpsampleRequest,
+    raw_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """OpenAI-style image upsample supporting prior `request_id`, `mediaId`, or `image` (2K/4K/8K)."""
+    target_res, tier_model, res_label = _parse_upsample_resolution(request.resolution)
+    try:
+        client_request_id = extract_request_id_from_headers(raw_request.headers)
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    handler = _ensure_generation_handler()
+    store = resolve_idempotency_store(handler)
+    eff_media_id = (request.mediaId or "").strip() or None
+    eff_image = (request.image or "").strip() or None
+
+    if request.request_id and not eff_media_id and not eff_image:
+        try:
+            src_record = store.lookup(request.request_id)
+        except InvalidIdempotencyKeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not src_record or src_record.get("status") != "completed":
+            raise HTTPException(status_code=404, detail="Completed source generation not found")
+        src_payload = src_record.get("response") if isinstance(src_record.get("response"), dict) else src_record
+        src_url = _extract_url_from_openai_payload(src_payload or {})
+        if not src_url:
+            raise HTTPException(status_code=400, detail="Source must contain a completed image URL or data URI")
+        media_match = IMAGE_UUID_RE.search(src_url)
+        if media_match:
+            eff_media_id = media_match.group(1)
+        else:
+            eff_image = src_url
+
+    if not eff_media_id and not eff_image:
+        raise HTTPException(status_code=400, detail="Provide request_id, mediaId, or image")
+
+    preloaded_image_bytes: Optional[bytes] = None
+    if not eff_media_id and eff_image:
+        preloaded_image_bytes = await _load_flow_tool_image_bytes(eff_image)
+
+    request_base_url = (_get_request_base_url(raw_request) or "").rstrip("/")
+
+    async def _compute_openai_upsample():
+        h, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+            model_for_tier=tier_model,
+            media_id=eff_media_id,
+            image=eff_image,
+            aspect_ratio=request.aspectRatio,
+            require_media=True,
+        )
+        upscaled = await h.flow_client.upsample_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            target_resolution=target_res,
+            user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        if not upscaled:
+            raise HTTPException(status_code=502, detail="Upsample returned no image")
+
+        raw_upscaled = str(upscaled)
+        if raw_upscaled.startswith("https://") or raw_upscaled.startswith("http://") or raw_upscaled.startswith("data:"):
+            final_url = raw_upscaled
+        else:
+            file_cache = getattr(h, "file_cache", None)
+            if file_cache is not None and hasattr(file_cache, "cache_base64_image"):
+                cached_name = await file_cache.cache_base64_image(raw_upscaled, res_label)
+                base_url = h._get_base_url({"base_url": request_base_url}) if hasattr(h, "_get_base_url") else request_base_url
+                final_url = f"{base_url.rstrip('/')}/tmp/{cached_name}"
+            else:
+                final_url = f"data:image/jpeg;base64,{raw_upscaled}"
+
+        out_req_id = client_request_id or request.request_id or ""
+        return 200, {
+            "request_id": out_req_id,
+            "source_request_id": request.request_id,
+            "mediaId": resolved_media_id,
+            "resolution": res_label,
+            "url": final_url,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": f"![Generated Image]({final_url})",
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+
+    if client_request_id:
+        fingerprint = build_upsample_fingerprint(
+            endpoint="/v1/images/upsample",
+            media_id=eff_media_id,
+            image_bytes=preloaded_image_bytes,
+            resolution=target_res,
+            aspect_ratio=request.aspectRatio,
+        )
+        try:
+            status_code, body, replayed = await store.execute(
+                request_id=client_request_id,
+                endpoint="/v1/images/upsample",
+                fingerprint=fingerprint,
+                compute=_compute_openai_upsample,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        resp_headers = {"X-Flow-Request-ID": client_request_id}
+        if replayed:
+            resp_headers["X-Idempotent-Replayed"] = "true"
+        return JSONResponse(status_code=status_code, content=body, headers=resp_headers)
+
+    _, body = await _compute_openai_upsample()
+    return body
 
 
 @router.websocket("/captcha_ws")
