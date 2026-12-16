@@ -199,6 +199,7 @@ class NormalizedGenerationRequest:
     thinking_level: Optional[str] = None
     segment_edits: Optional[List[Any]] = None
     aspect_ratio_override: Optional[str] = None
+    source_videos: Optional[List[bytes]] = None
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -495,6 +496,8 @@ async def _extract_prompt_and_images_from_gemini_contents(
                 prompt_parts.append(text)
         elif part.inlineData is not None:
             mime_type = part.inlineData.mimeType.lower()
+            if mime_type.startswith("video/"):
+                continue  # collected by _extract_source_videos_from_gemini_contents
             if not mime_type.startswith("image/"):
                 raise HTTPException(
                     status_code=400,
@@ -515,6 +518,44 @@ async def _extract_prompt_and_images_from_gemini_contents(
 
     prompt = "\n".join(part for part in prompt_parts if part).strip()
     return prompt, images
+
+
+def _extract_source_videos_from_gemini_contents(
+    contents: List[GeminiContent],
+) -> List[bytes]:
+    """Inline video parts of the last user turn: the source clip of an Omni video edit."""
+    if not contents:
+        return []
+    target_content = next(
+        (
+            content
+            for content in reversed(contents)
+            if (content.role or "user") == "user"
+        ),
+        contents[-1],
+    )
+    return [
+        base64.b64decode(part.inlineData.data)
+        for part in target_content.parts
+        if part.inlineData is not None
+        and part.inlineData.mimeType.lower().startswith("video/")
+    ]
+
+
+def _validate_source_videos(model: str, source_videos: List[bytes]) -> None:
+    if not source_videos:
+        return
+    model_config = MODEL_CONFIG.get(model) or {}
+    if model_config.get("video_type") != "omni":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model {model} does not accept a source video; use an Omni model",
+        )
+    if len(source_videos) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Omni video edit accepts one source video, got {len(source_videos)}",
+        )
 
 
 def _extract_gemini_video_media_id(
@@ -651,7 +692,9 @@ async def _normalize_gemini_request(
         request.contents
     )
     video_media_id = _extract_gemini_video_media_id(request, request.contents)
+    source_videos = _extract_source_videos_from_gemini_contents(request.contents)
     resolved_model = _resolve_request_model(model, request, images=images)
+    _validate_source_videos(resolved_model, source_videos)
     extras = extract_generation_extras(request)
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
     model_config = MODEL_CONFIG.get(resolved_model)
@@ -680,6 +723,7 @@ async def _normalize_gemini_request(
         thinking_level=extras.get("thinking_level"),
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),
+        source_videos=source_videos or None,
     )
 
 
@@ -700,6 +744,7 @@ async def _collect_non_stream_result(
     thinking_level: Optional[str] = None,
     segment_edits: Optional[List[Any]] = None,
     aspect_ratio_override: Optional[str] = None,
+    source_videos: Optional[List[bytes]] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
@@ -718,6 +763,7 @@ async def _collect_non_stream_result(
         stream=False,
         base_url_override=base_url_override,
         video_media_id=video_media_id,
+        source_videos=source_videos,
         **extra_kwargs,
     ):
         result = chunk
@@ -958,6 +1004,7 @@ async def _iterate_openai_stream(
         stream=True,
         base_url_override=base_url_override,
         video_media_id=normalized.video_media_id,
+        source_videos=normalized.source_videos,
         **extra_kwargs,
     ):
         if chunk.startswith("data: "):
@@ -991,6 +1038,7 @@ async def _iterate_gemini_stream(
         stream=True,
         base_url_override=base_url_override,
         video_media_id=normalized.video_media_id,
+        source_videos=normalized.source_videos,
         **extra_kwargs,
     ):
         if chunk.startswith("data: "):
@@ -1106,6 +1154,7 @@ async def create_chat_completion(
                 normalized.images,
                 base_url_override=request_base_url,
                 video_media_id=normalized.video_media_id,
+                source_videos=normalized.source_videos,
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,
@@ -1143,6 +1192,7 @@ async def generate_content(
                     normalized.images,
                     base_url_override=request_base_url,
                     video_media_id=normalized.video_media_id,
+                    source_videos=normalized.source_videos,
                     thinking_level=normalized.thinking_level,
                     segment_edits=normalized.segment_edits,
                     aspect_ratio_override=normalized.aspect_ratio_override,
