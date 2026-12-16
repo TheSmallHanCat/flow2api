@@ -378,6 +378,16 @@ class FlowFrontendMixin:
             return 1
         return cls.IMAGE_NATIVE_RESOLUTION_MAP.get(key)
 
+    @staticmethod
+    def _normalize_image_count(image_count: Optional[Any]) -> int:
+        if image_count is None:
+            return 1
+        try:
+            parsed = int(image_count)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(4, parsed))
+
     def _build_frontend_image_generation_argument(
         self,
         *,
@@ -391,6 +401,7 @@ class FlowFrontendMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
+        image_count: int = 1,
     ) -> List[Any]:
         formatted_refs: List[List[Any]] = []
         for image_input in image_inputs or []:
@@ -409,42 +420,47 @@ class FlowFrontendMixin:
                 input_type = 1
             formatted_refs.append([media_id, None, None, None, input_type])
 
+        count = self._normalize_image_count(image_count)
         client_context = self._frontend_project_context(project_id, recaptcha_token)
-        seed = random.randint(1, 2147483647)
-        request: List[Any] = [
-            None,
-            None,
-            formatted_refs or None,
-            seed,
-            self._map_frontend_image_aspect_ratio(aspect_ratio),
-            model_name,
-            None,
-            client_context,
-            [[[prompt]]],
-            None,
-            None,
-            None,
-            session_id,
-            str(uuid.uuid4()).upper(),
-        ]
-
+        mapped_aspect_ratio = self._map_frontend_image_aspect_ratio(aspect_ratio)
         thinking_enum = self._normalize_thinking_level(thinking_level)
         if thinking_enum is None and formatted_refs:
             thinking_enum = 4
         encoded_segments = self._encode_frontend_segment_edits(segment_edits)
         resolution_enum = self._normalize_native_resolution(image_resolution)
 
-        if resolution_enum is not None:
-            request.extend([thinking_enum, encoded_segments, None, resolution_enum])
-        elif encoded_segments is not None:
-            request.extend([thinking_enum, encoded_segments])
-        elif thinking_enum is not None:
-            request.append(thinking_enum)
+        requests: List[List[Any]] = []
+        for _ in range(count):
+            seed = random.randint(1, 2147483647)
+            request: List[Any] = [
+                None,
+                None,
+                formatted_refs or None,
+                seed,
+                mapped_aspect_ratio,
+                model_name,
+                None,
+                client_context,
+                [[[prompt]]],
+                None,
+                None,
+                None,
+                session_id,
+                str(uuid.uuid4()).upper(),
+            ]
+
+            if resolution_enum is not None:
+                request.extend([thinking_enum, encoded_segments, None, resolution_enum])
+            elif encoded_segments is not None:
+                request.extend([thinking_enum, encoded_segments])
+            elif thinking_enum is not None:
+                request.append(thinking_enum)
+            requests.append(request)
 
         return [
             None,
-            [request],
-            1,
+            requests,
+            count,
             client_context,
             [session_id],
         ]
