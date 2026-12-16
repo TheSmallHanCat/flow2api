@@ -1811,6 +1811,8 @@ class GenerationHandler:
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
         aspect_ratio_override: Optional[str] = None,
+        project_id_override: Optional[str] = None,
+        project_name_override: Optional[str] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -2032,7 +2034,14 @@ class GenerationHandler:
                     return
 
                 ensure_project_started_at = time.time()
-                project_id = await self.token_manager.ensure_project_exists(token.id)
+                if project_id_override or project_name_override:
+                    project_id, _, _ = await self.token_manager.resolve_or_create_project(
+                        token.id,
+                        project_id=project_id_override,
+                        project_name=project_name_override,
+                    )
+                else:
+                    project_id = await self.token_manager.ensure_project_exists(token.id)
                 if video_media_id and model_config.get("video_type") == "extend":
                     extend_origin = _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
                     if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):

@@ -1423,6 +1423,140 @@ class TokenManager:
             except Exception as e:
                 raise ValueError(f"Failed to prepare project pool: {str(e)}")
 
+    async def resolve_or_create_project(
+        self,
+        token_id: int,
+        *,
+        project_id: Optional[str] = None,
+        project_name: Optional[str] = None,
+        reuse_if_exists: bool = True,
+    ) -> tuple[str, str, bool]:
+        """Resolve an explicit project_id or find/create a named Flow project for a token.
+
+        Returns:
+            (project_id, project_name, created)
+        """
+        clean_id = str(project_id or "").strip()
+        clean_name = str(project_name or "").strip()
+        if not clean_id and not clean_name:
+            resolved_id = await self.ensure_project_exists(token_id)
+            token = await self.db.get_token(token_id)
+            return resolved_id, (getattr(token, "current_project_name", None) or ""), False
+
+        project_lock = await self._get_token_lock(
+            self._project_locks,
+            self._project_lock_guard,
+            token_id,
+        )
+        async with project_lock:
+            token = await self.db.get_token(token_id)
+            if not token:
+                raise ValueError("Token not found")
+
+            projects = [
+                project
+                for project in await self.db.get_projects_by_token(token_id)
+                if project.is_active
+            ]
+
+            if clean_id:
+                existing = next(
+                    (p for p in projects if p.project_id == clean_id), None
+                )
+                resolved_name = (
+                    existing.project_name if existing else (clean_name or clean_id)
+                )
+                if existing is None:
+                    new_proj = Project(
+                        project_id=clean_id,
+                        token_id=token_id,
+                        project_name=resolved_name,
+                    )
+                    try:
+                        await self.db.add_project(new_proj)
+                    except Exception:
+                        pass
+                await self.db.update_token(
+                    token_id,
+                    current_project_id=clean_id,
+                    current_project_name=resolved_name,
+                )
+                return clean_id, resolved_name, False
+
+            if reuse_if_exists:
+                target_lower = clean_name.lower()
+                matched = next(
+                    (
+                        p
+                        for p in projects
+                        if str(p.project_name or "").strip().lower() == target_lower
+                    ),
+                    None,
+                )
+                if matched:
+                    await self.db.update_token(
+                        token_id,
+                        current_project_id=matched.project_id,
+                        current_project_name=matched.project_name,
+                    )
+                    return matched.project_id, matched.project_name, False
+
+            new_project_id = await self.flow_client.create_project(
+                token.st,
+                clean_name,
+                google_cookies=token.google_cookies,
+            )
+            project = Project(
+                project_id=new_project_id,
+                token_id=token_id,
+                project_name=clean_name,
+            )
+            project.id = await self.db.add_project(project)
+            await self.persist_rotated_cookies(token)
+            await self.db.update_token(
+                token_id,
+                current_project_id=new_project_id,
+                current_project_name=clean_name,
+            )
+            debug_logger.log_info(
+                f"[PROJECT] Created named project for token {token_id}: {clean_name} ({new_project_id})"
+            )
+            return new_project_id, clean_name, True
+
+    async def list_token_projects(
+        self, token_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """List active Flow projects across all tokens or a specific token."""
+        tokens = (
+            [await self.db.get_token(token_id)]
+            if token_id is not None
+            else await self.db.get_all_tokens()
+        )
+        results: List[Dict[str, Any]] = []
+        for token in tokens:
+            if not token:
+                continue
+            projects = self._sort_projects(
+                [
+                    p
+                    for p in await self.db.get_projects_by_token(token.id)
+                    if p.is_active
+                ]
+            )
+            for p in projects:
+                results.append(
+                    {
+                        "project_id": p.project_id,
+                        "project_name": p.project_name,
+                        "token_id": token.id,
+                        "token_email": getattr(token, "email", None) or "",
+                        "is_current": (
+                            getattr(token, "current_project_id", None) == p.project_id
+                        ),
+                    }
+                )
+        return results
+
     async def record_usage(self, token_id: int, is_video: bool = False):
         """Record token usage"""
         await self.db.update_token(token_id, use_count=1, last_used_at=datetime.now())

@@ -740,6 +740,8 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
     thinking_level = None
     segment_edits = None
     response_mime_type = None
+    project_id = None
+    project_name = None
 
     for cfg in (gen_config, gen_config_raw):
         if cfg is None:
@@ -762,6 +764,14 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
             ) or _read_value(cfg, "segmentEdits", "segment_edits")
             if isinstance(raw_edits, list) and raw_edits:
                 segment_edits = raw_edits
+        if not project_id:
+            raw_pid = _read_value(cfg, "projectId", "project_id")
+            if raw_pid:
+                project_id = str(raw_pid).strip()
+        if not project_name:
+            raw_pname = _read_value(cfg, "projectName", "project_name")
+            if raw_pname:
+                project_name = str(raw_pname).strip()
 
     if not thinking_level:
         raw_thinking = extra_top.get("thinkingLevel") or extra_top.get("thinking_level")
@@ -776,6 +786,15 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
         if raw_mime:
             response_mime_type = str(raw_mime).strip().lower()
 
+    if not project_id:
+        raw_pid = extra_top.get("projectId") or extra_top.get("project_id")
+        if raw_pid:
+            project_id = str(raw_pid).strip()
+    if not project_name:
+        raw_pname = extra_top.get("projectName") or extra_top.get("project_name")
+        if raw_pname:
+            project_name = str(raw_pname).strip()
+
     if thinking_level == "med":
         thinking_level = "medium"
 
@@ -785,6 +804,8 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
         "thinking_level": thinking_level,
         "segment_edits": segment_edits,
         "response_mime_type": response_mime_type,
+        "project_id": project_id,
+        "project_name": project_name,
     }
 
 
