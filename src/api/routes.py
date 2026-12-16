@@ -144,6 +144,11 @@ def _ensure_model_catalog_cache() -> Dict[str, Any]:
                 "object": "model",
                 "owned_by": "flow2api",
                 "description": item["description"],
+                **(
+                    {"capabilities": {"max_image_variants": 4}}
+                    if (MODEL_CONFIG.get(item["id"]) or {}).get("type") == "image"
+                    else {}
+                ),
             }
             for item in openai_catalog
         ],
@@ -199,6 +204,7 @@ class NormalizedGenerationRequest:
     thinking_level: Optional[str] = None
     segment_edits: Optional[List[Any]] = None
     aspect_ratio_override: Optional[str] = None
+    image_count: Optional[int] = None
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -242,7 +248,7 @@ def _get_gemini_model_catalog() -> Dict[str, str]:
 
 def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, Any]:
     """Build a Gemini-compatible model resource payload."""
-    return {
+    resource: Dict[str, Any] = {
         "name": f"models/{model_id}",
         "displayName": model_id,
         "description": description,
@@ -254,6 +260,9 @@ def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, A
             "streamGenerateContent",
         ],
     }
+    if (MODEL_CONFIG.get(model_id) or {}).get("type") == "image":
+        resource["maxCandidateCount"] = 4
+    return resource
 
 
 def _decode_data_url(data_url: str) -> tuple[str, bytes]:
@@ -629,6 +638,7 @@ async def _normalize_openai_request(
             thinking_level=extras.get("thinking_level"),
             segment_edits=extras.get("segment_edits"),
             aspect_ratio_override=extras.get("aspect_ratio"),
+            image_count=extras.get("image_count"),
         )
 
     if request.contents:
@@ -638,6 +648,8 @@ async def _normalize_openai_request(
         )
         normalized = await _normalize_gemini_request(request.model, gemini_request)
         normalized.messages = request.messages
+        if normalized.image_count is None and extras.get("image_count") is not None:
+            normalized.image_count = extras.get("image_count")
         return normalized
 
     raise HTTPException(status_code=400, detail="Messages or contents cannot be empty")
@@ -680,6 +692,7 @@ async def _normalize_gemini_request(
         thinking_level=extras.get("thinking_level"),
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),
+        image_count=extras.get("image_count"),
     )
 
 
@@ -700,6 +713,7 @@ async def _collect_non_stream_result(
     thinking_level: Optional[str] = None,
     segment_edits: Optional[List[Any]] = None,
     aspect_ratio_override: Optional[str] = None,
+    image_count: Optional[int] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
@@ -710,6 +724,8 @@ async def _collect_non_stream_result(
         extra_kwargs["segment_edits"] = segment_edits
     if aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = aspect_ratio_override
+    if image_count is not None:
+        extra_kwargs["image_count"] = image_count
 
     async for chunk in handler.handle_generation(
         model=model,
@@ -950,6 +966,8 @@ async def _iterate_openai_stream(
         extra_kwargs["segment_edits"] = normalized.segment_edits
     if normalized.aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.image_count is not None:
+        extra_kwargs["image_count"] = normalized.image_count
 
     async for chunk in handler.handle_generation(
         model=normalized.model,
@@ -983,6 +1001,8 @@ async def _iterate_gemini_stream(
         extra_kwargs["segment_edits"] = normalized.segment_edits
     if normalized.aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.image_count is not None:
+        extra_kwargs["image_count"] = normalized.image_count
 
     async for chunk in handler.handle_generation(
         model=normalized.model,
@@ -1109,6 +1129,7 @@ async def create_chat_completion(
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,
+                image_count=normalized.image_count,
             )
         )
         return _build_openai_json_response(payload)
@@ -1146,6 +1167,7 @@ async def generate_content(
                     thinking_level=normalized.thinking_level,
                     segment_edits=normalized.segment_edits,
                     aspect_ratio_override=normalized.aspect_ratio_override,
+                    image_count=normalized.image_count,
                 )
             )
         )
