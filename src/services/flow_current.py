@@ -586,6 +586,73 @@ class CurrentFlowClientMixin:
         )
         return uploaded
 
+    @staticmethod
+    def _frontend_image_media_ids(payload: Any) -> List[str]:
+        items = (
+            payload[0]
+            if isinstance(payload, list) and payload and isinstance(payload[0], list)
+            else []
+        )
+        return [
+            str(item[0]).strip()
+            for item in items
+            if isinstance(item, list) and item and str(item[0] or "").strip()
+        ]
+
+    async def _signed_frontend_image_media(
+        self,
+        media_id: str,
+        *,
+        google_cookies: Optional[str],
+        token_id: Optional[int],
+        project_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        resolved = await self.get_media(
+            self.FRONTEND_ACCESS_TOKEN,
+            media_id,
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+        )
+        image_url = self._find_flow_content_url(resolved, "image")
+        if not image_url:
+            return None
+        return {"name": media_id, "image": {"generatedImage": {"fifeUrl": image_url}}}
+
+    async def _resolve_frontend_image_generation_result(
+        self,
+        payload: Any,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Normalize an ogiZ0b reply, fetching signed links it no longer carries.
+
+        Since mid-December 2026 the reply points at lh3.googleusercontent.com/asb/,
+        which answers 403 to every client outside the Flow page. The media record
+        (as29s) still returns the signed flow-content.google link.
+        """
+        try:
+            return self._normalize_frontend_image_generation_response(payload)
+        except RuntimeError:
+            media_ids = self._frontend_image_media_ids(payload)
+            if not media_ids:
+                raise
+        resolved = [
+            await self._signed_frontend_image_media(
+                media_id,
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+            )
+            for media_id in media_ids
+        ]
+        media = [item for item in resolved if item]
+        if not media:
+            raise RuntimeError("Flow frontend image RPC returned no downloadable media")
+        return {"media": media, "frontendRpc": "ogiZ0b"}
+
     async def generate_image(
         self,
         at: str,
@@ -666,7 +733,12 @@ class CurrentFlowClientMixin:
                     ),
                 )
                 submission_accepted = True
-                result = self._normalize_frontend_image_generation_response(payload)
+                result = await self._resolve_frontend_image_generation_result(
+                    payload,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                )
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
