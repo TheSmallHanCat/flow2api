@@ -61,6 +61,8 @@ def get_required_paygate_tier_for_model(model_name: Optional[str]) -> str:
         normalized.endswith("-4k")
         or normalized.endswith("_4k")
         or "_ultra" in normalized
+        or normalized == "gemini-3.0-pro-image"
+        or "3.0-pro-image" in normalized
     ):
         return PAYGATE_TIER_TWO
 

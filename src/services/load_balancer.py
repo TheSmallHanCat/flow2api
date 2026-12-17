@@ -7,7 +7,9 @@ from typing import Optional, Dict, Iterable
 from ..core.models import Token
 from ..core.config import config
 from ..core.account_tiers import (
+    PAYGATE_TIER_NOT_PAID,
     get_paygate_tier_label,
+    get_paygate_tier_rank,
     get_required_paygate_tier_for_model,
     normalize_user_paygate_tier,
     supports_model_for_tier,
@@ -437,6 +439,14 @@ class LoadBalancer:
 
         # 配额冷却中的 token 排到最后（稳定排序，保持上面的顺序）
         available_tokens.sort(key=lambda item: 1 if item["quota_cooldown"] else 0)
+        # 普通模型（不需要付费档位）优先消耗低等级（Free）账号，把 Pro/Plus 积分留给高阶模型和兜底
+        if required_tier == PAYGATE_TIER_NOT_PAID:
+            available_tokens.sort(
+                key=lambda item: (
+                    1 if item["quota_cooldown"] else 0,
+                    get_paygate_tier_rank(getattr(item["token"], "user_paygate_tier", None)),
+                )
+            )
         if preferred_token_id is not None:
             available_tokens.sort(
                 key=lambda item: 0 if item["token"].id == preferred_token_id else 1
