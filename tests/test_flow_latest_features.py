@@ -175,8 +175,9 @@ class AspectRatioAndResolverTests(unittest.TestCase):
             resolved_think, "gemini-3.1-flash-image-thinking-high-ultrawide-2k"
         )
         self.assertEqual(
-            MODEL_CONFIG[resolved_think]["model_name"], "BELUGA_THINKING_HIGH"
+            MODEL_CONFIG[resolved_think]["model_name"], "BELUGA_THINKING_MED"
         )
+        self.assertEqual(MODEL_CONFIG[resolved_think]["thinking_level"], "high")
 
 
 class FrontendProtocolPayloadTests(unittest.TestCase):
@@ -414,7 +415,7 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         chunks = [
             chunk
             async for chunk in handler.handle_generation(
-                "gemini-3.1-flash-image-landscape-2k",
+                "gemini-3.1-flash-image-thinking-medium-landscape-2k",
                 "a mountain",
                 stream=False,
             )
@@ -424,7 +425,31 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
             handler.flow_client.generate_image.call_args.kwargs.get("image_resolution"),
             "2k",
         )
+        self.assertEqual(
+            handler.flow_client.generate_image.call_args.kwargs.get("thinking_level"),
+            "medium",
+        )
         handler.flow_client.upsample_image.assert_not_awaited()
+
+    async def test_non_nb3_2k_skips_native_2k_and_uses_sprcad(self):
+        handler = self._make_handler(PAYGATE_TIER_ONE)
+        chunks = [
+            chunk
+            async for chunk in handler.handle_generation(
+                "gemini-3.1-flash-image-landscape-2k",
+                "a mountain",
+                stream=False,
+            )
+        ]
+        self.assertEqual(len(chunks), 1)
+        self.assertIsNone(
+            handler.flow_client.generate_image.call_args.kwargs.get("image_resolution")
+        )
+        handler.flow_client.upsample_image.assert_awaited_once()
+        self.assertEqual(
+            handler.flow_client.upsample_image.call_args.kwargs.get("target_resolution"),
+            "UPSAMPLE_IMAGE_RESOLUTION_2K",
+        )
 
     async def test_plus_tier_falls_back_to_sprcad_2k_when_native_2k_fails(self):
         handler = self._make_handler(PAYGATE_TIER_ONE)
@@ -452,7 +477,7 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         chunks = [
             chunk
             async for chunk in handler.handle_generation(
-                "gemini-3.1-flash-image-landscape-2k",
+                "gemini-3.1-flash-image-thinking-medium-landscape-2k",
                 "a mountain",
                 stream=False,
             )

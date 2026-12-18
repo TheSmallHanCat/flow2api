@@ -144,9 +144,7 @@ class ImageModelCatalogTests(unittest.TestCase):
             },
             {
                 "BELUGA",
-                "BELUGA_THINKING_LOW",
                 "BELUGA_THINKING_MED",
-                "BELUGA_THINKING_HIGH",
                 "HARBOR_SEAL",
                 "GEM_PIX_2",
             },

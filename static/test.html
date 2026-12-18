@@ -189,7 +189,7 @@ function normalizeModelId(modelId) {
 // Model family determines reference inputs independently of output resolution.
 function getModelFamily(modelId) {
   const norm = normalizeModelId(modelId);
-  if (norm.includes("image")) return "image";
+  if (norm.includes("image") || norm.startsWith("nano-banana-")) return "image";
   if (norm.includes("i2v") || norm.includes("interpolation")) return "i2v";
   if (norm.includes("r2v")) return "r2v";
   if (norm.includes("omni") || norm.includes("abra")) return "omni";
@@ -206,6 +206,7 @@ function classifyModel(modelId) {
 
 // Model categories for sidebar
 const MODEL_CATEGORIES = {
+  "Nano Banana 3 图片": { filter: m => normalizeModelId(m).startsWith("nano-banana-") },
   "Gemini 3.1 Flash 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-image") },
   "Nano Banana 2 Lite 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-lite-image") },
   "Gemini 3.0 Pro 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.0-pro-image") },
