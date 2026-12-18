@@ -1560,6 +1560,7 @@ class Database:
             "google_cookies", "st", "at", "at_expires", "credits",
             "user_paygate_tier", "last_st_refresh_at", "last_st_refresh_result",
             "email", "login_account", "name",
+            "is_active", "ban_reason", "banned_at",
         }
         if not kwargs or not set(kwargs).issubset(allowed):
             raise ValueError("Invalid cookie refresh fields")
@@ -1851,6 +1852,20 @@ class Database:
             await db.execute(
                 """
                 UPDATE token_stats SET consecutive_error_count = 0 WHERE token_id = ?
+            """,
+                (token_id,),
+            )
+            await db.commit()
+
+    async def reset_token_errors(self, token_id: int):
+        """Reset error_count and consecutive_error_count when token credentials are freshly replaced."""
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                UPDATE token_stats
+                SET error_count = 0,
+                    consecutive_error_count = 0
+                WHERE token_id = ?
             """,
                 (token_id,),
             )
