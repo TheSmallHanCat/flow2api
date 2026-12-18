@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import time
+from http.cookiejar import CookieJar
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlparse
 
@@ -30,6 +31,9 @@ _SESSION_TOKEN_COOKIE_NAMES = (
     "next-auth.session-token",
 )
 FLOW_SESSION_COOKIE_NAMES = frozenset({"OSID", "__Secure-OSID"})
+DBSC_BOUND_SESSION_COOKIE_NAMES = frozenset(
+    {"__Secure-1PSIDRTS", "__Secure-3PSIDRTS"}
+)
 GOOGLE_ACCOUNT_COOKIE_NAMES = frozenset(
     {
         "SID",
@@ -41,21 +45,23 @@ GOOGLE_ACCOUNT_COOKIE_NAMES = frozenset(
         "__Secure-3PSID",
     }
 )
-GOOGLE_DOMAIN_COOKIE_NAMES = GOOGLE_ACCOUNT_COOKIE_NAMES | frozenset(
-    {
-        "__Secure-1PSIDTS",
-        "__Secure-3PSIDTS",
-        "__Secure-1PSIDRTS",
-        "__Secure-3PSIDRTS",
-        "__Secure-1PAPISID",
-        "__Secure-3PAPISID",
-        "__Secure-1PSIDCC",
-        "__Secure-3PSIDCC",
-        "SIDCC",
-        "NID",
-        "AEC",
-        "1P_JAR",
-    }
+GOOGLE_DOMAIN_COOKIE_NAMES = (
+    GOOGLE_ACCOUNT_COOKIE_NAMES
+    | DBSC_BOUND_SESSION_COOKIE_NAMES
+    | frozenset(
+        {
+            "__Secure-1PSIDTS",
+            "__Secure-3PSIDTS",
+            "__Secure-1PAPISID",
+            "__Secure-3PAPISID",
+            "__Secure-1PSIDCC",
+            "__Secure-3PSIDCC",
+            "SIDCC",
+            "NID",
+            "AEC",
+            "1P_JAR",
+        }
+    )
 )
 _SAFE_COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
@@ -530,6 +536,78 @@ def extract_session_token_from_cookie_payload(
         except Exception:
             return value
     return ""
+
+
+def detect_dbsc_bound_session_cookies(raw_cookie: Any) -> List[str]:
+    """Return sorted unique Google DBSC cookie names present in a cookie input.
+
+    Inspects JSON cookie lists, ``{"cookies": [...]}`` envelopes, Cookie header
+    text, plain name->value mappings, or ``CookieJar`` / cookie-like iterables
+    without ever logging raw cookie values.
+    """
+    if raw_cookie is None:
+        return []
+
+    found: set[str] = set()
+
+    if isinstance(raw_cookie, CookieJar):
+        for cookie in raw_cookie:
+            name = str(getattr(cookie, "name", "") or "").strip()
+            value = str(getattr(cookie, "value", "") or "").strip()
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.add(name)
+        return sorted(found)
+
+    if isinstance(raw_cookie, (list, tuple, set)) and any(
+        not isinstance(item, dict) and hasattr(item, "name") for item in raw_cookie
+    ):
+        for item in raw_cookie:
+            if is_partitioned_cookie(item):
+                continue
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                value = str(item.get("value") or "").strip()
+            else:
+                name = str(getattr(item, "name", "") or "").strip()
+                value = str(getattr(item, "value", "") or "").strip()
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.add(name)
+        return sorted(found)
+
+    for cookie in parse_browser_cookie_payload(raw_cookie):
+        name = str(cookie.get("name") or "").strip()
+        value = str(cookie.get("value") or "").strip()
+        if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+            found.add(name)
+
+    if found:
+        return sorted(found)
+
+    mapping: Any = None
+    if isinstance(raw_cookie, dict):
+        mapping = raw_cookie
+    elif isinstance(raw_cookie, str):
+        stripped = raw_cookie.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    mapping = parsed
+            except Exception:
+                mapping = None
+
+    if (
+        isinstance(mapping, dict)
+        and not isinstance(mapping.get("cookies"), list)
+        and not {"name", "value"}.issubset(mapping)
+    ):
+        for raw_name, raw_value in mapping.items():
+            name = str(raw_name or "").strip()
+            value = str(raw_value or "").strip()
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.add(name)
+
+    return sorted(found)
 
 
 def build_cookie_signature(
