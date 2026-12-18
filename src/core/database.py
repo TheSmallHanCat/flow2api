@@ -1195,7 +1195,11 @@ class Database:
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
             await db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at ON video_media_origins(updated_at)"
+                "DROP INDEX IF EXISTS idx_video_media_origins_updated_at"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at_media_id "
+                "ON video_media_origins(updated_at, media_id)"
             )
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute(
@@ -1740,14 +1744,14 @@ class Database:
                     await db.execute(
                         """
                         DELETE FROM video_media_origins
-                        WHERE media_id NOT IN (
+                        WHERE media_id IN (
                             SELECT media_id
                             FROM video_media_origins
-                            ORDER BY updated_at DESC, media_id DESC
+                            ORDER BY updated_at ASC, media_id ASC
                             LIMIT ?
                         )
                         """,
-                        (max_entries,),
+                        (total_rows - max_entries,),
                     )
             await db.commit()
 
