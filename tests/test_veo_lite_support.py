@@ -25,11 +25,13 @@ class VeoLiteModelResolverTests(unittest.TestCase):
         listed = {item["id"] for item in _get_openai_model_catalog()}
 
         self.assertIn("veo-3.1-lite", listed)
-        self.assertIn("veo-3.1-fast", listed)
-        self.assertIn("veo-3.1-quality", listed)
-        self.assertIn("veo-3.1-lite-extend", listed)
-        self.assertIn("veo-3.1-fast-extend", listed)
-        self.assertIn("veo-3.1-quality-extend", listed)
+        self.assertIn("omni-1.2-flash", listed)
+        self.assertIn("omni-1.2-flash-extend", listed)
+        self.assertNotIn("veo-3.1-fast", listed)
+        self.assertNotIn("veo-3.1-quality", listed)
+        self.assertNotIn("veo-3.1-lite-extend", listed)
+        self.assertNotIn("veo-3.1-fast-extend", listed)
+        self.assertNotIn("veo-3.1-quality-extend", listed)
         self.assertNotIn("veo-3.1-lite-4s-landscape", listed)
         self.assertNotIn("veo-3.1-fast-4s-landscape", listed)
         self.assertNotIn("veo-3.1-quality-4s-landscape", listed)

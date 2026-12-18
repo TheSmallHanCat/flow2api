@@ -122,7 +122,12 @@ async def close_http_sessions() -> None:
 def _ensure_model_catalog_cache() -> Dict[str, Any]:
     signature = (
         len(MODEL_CONFIG),
-        sum(1 for cfg in MODEL_CONFIG.values() if cfg.get("listed", True)),
+        sum(
+            1
+            for cfg in MODEL_CONFIG.values()
+            if cfg.get("listed", True) and not cfg.get("deprecated", False)
+        ),
+        sum(1 for cfg in MODEL_CONFIG.values() if cfg.get("deprecated", False)),
     )
     if _MODEL_CATALOG_CACHE.get("signature") == signature:
         return _MODEL_CATALOG_CACHE
@@ -130,7 +135,7 @@ def _ensure_model_catalog_cache() -> Dict[str, Any]:
     openai_catalog: List[Dict[str, str]] = []
     gemini_catalog: Dict[str, str] = {}
     for model_id, model_config in MODEL_CONFIG.items():
-        if not model_config.get("listed", True):
+        if not model_config.get("listed", True) or model_config.get("deprecated", False):
             continue
         description = _build_model_description(model_config)
         openai_catalog.append({"id": model_id, "description": description})
@@ -1063,6 +1068,15 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
     description = catalog.get(model)
     if not description:
         legacy_cfg = MODEL_CONFIG.get(model)
+        if legacy_cfg and legacy_cfg.get("deprecated"):
+            replacement = legacy_cfg.get("replacement") or "omni-1.2-flash"
+            return JSONResponse(
+                status_code=410,
+                content=_build_gemini_error_payload(
+                    410,
+                    f"Model '{model}' has been deprecated by Google Flow (DEPRECATED_MODEL_KEY). Use '{replacement}' instead.",
+                ),
+            )
         if legacy_cfg:
             description = _build_model_description(legacy_cfg)
         else:

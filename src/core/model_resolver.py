@@ -1083,12 +1083,7 @@ def get_base_model_aliases() -> Dict[str, str]:
     canonical_videos = {
         "omni-1.2-flash": "Omni 1.2 Flash - supports aspectRatio (16:9/9:16), durationSeconds (3-15), imageSize (720p/360p), and up to 3 images",
         "omni-1.2-flash-extend": "Omni 1.2 Flash Extend - supports aspectRatio (16:9/9:16), durationSeconds (3-10), and imageSize (720p/360p)",
-        "veo-3.1-fast": "Veo 3.1 Fast - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
-        "veo-3.1-quality": "Veo 3.1 Quality - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8) and I2V",
         "veo-3.1-lite": "Veo 3.1 Lite - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
-        "veo-3.1-fast-extend": "Veo 3.1 Fast Extend - supports aspectRatio (16:9/9:16)",
-        "veo-3.1-quality-extend": "Veo 3.1 Quality Extend - supports aspectRatio (16:9/9:16)",
-        "veo-3.1-lite-extend": "Veo 3.1 Lite Extend - supports aspectRatio (16:9/9:16)",
     }
     aliases.update(canonical_videos)
     return aliases
