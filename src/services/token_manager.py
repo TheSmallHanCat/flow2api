@@ -8,6 +8,11 @@ from typing import Any, Dict, Optional, List
 from ..core.database import Database
 from ..core.config import config
 from ..core.models import Token, Project
+from ..core.account_tiers import (
+    PAYGATE_TIER_TIER1P5,
+    PAYGATE_TIER_TWO,
+    get_paygate_tier_rank,
+)
 from ..core.logger import debug_logger
 from ..core.monitoring import record_token_refresh
 from .flow_client import FlowClient
@@ -660,6 +665,21 @@ class TokenManager:
 
         # 检查token是否因429被禁用，如果是且未过期，则清空429状态
         token = await self.db.get_token(token_id)
+        if token and (
+            (
+                "email" in update_fields
+                and str(token.email or "").strip().lower()
+                and update_fields["email"] != str(token.email or "").strip().lower()
+            )
+            or (
+                "login_account" in update_fields
+                and str(token.login_account or "").strip().lower()
+                and update_fields["login_account"].strip().lower()
+                != str(token.login_account or "").strip().lower()
+            )
+        ):
+            update_fields["user_paygate_tier"] = None
+
         if auto_enable_on_update and credential_updated and token and not token.is_active:
             debug_logger.log_info(
                 f"[UPDATE_TOKEN] Token {token_id} 已更新凭证，自动恢复为启用状态"
@@ -751,6 +771,48 @@ class TokenManager:
             return True
         return self._should_refresh_at(token)
 
+    @staticmethod
+    def _preserve_confirmed_paygate_tier(
+        existing_tier: Optional[str],
+        incoming_tier: Optional[str],
+    ) -> Optional[str]:
+        """Keep a confirmed Ultra/TIER1P5 tier when nzlxg returns a lower synthetic tier."""
+        confirmed_high_tiers = {PAYGATE_TIER_TWO, PAYGATE_TIER_TIER1P5}
+        existing_norm = str(existing_tier or "").strip() or None
+        incoming_norm = str(incoming_tier or "").strip() or None
+        if existing_norm in confirmed_high_tiers:
+            if incoming_norm is None or (
+                get_paygate_tier_rank(incoming_norm)
+                < get_paygate_tier_rank(existing_norm)
+            ):
+                return existing_norm
+        return incoming_norm
+
+    async def _update_token_credits_and_tier(
+        self,
+        token: Token,
+        *,
+        credits: int,
+        incoming_tier: Optional[str],
+    ) -> bool:
+        """Persist credits/tier with cookie CAS protection when cookies are present."""
+        preserved_tier = self._preserve_confirmed_paygate_tier(
+            token.user_paygate_tier, incoming_tier
+        )
+        if token.google_cookies and hasattr(self.db, "update_token_if_cookie_matches"):
+            return await self.db.update_token_if_cookie_matches(
+                token.id,
+                token.google_cookies,
+                credits=credits,
+                user_paygate_tier=preserved_tier,
+            )
+        await self.db.update_token(
+            token.id,
+            credits=credits,
+            user_paygate_tier=preserved_tier,
+        )
+        return True
+
     async def ensure_valid_token(self, token: Optional[Token]) -> Optional[Token]:
         """确保 token 的 AT 可用，并在必要时返回刷新后的最新对象。"""
         if not token:
@@ -764,10 +826,10 @@ class TokenManager:
         if not needs_refresh:
             try:
                 credits_result = await self._get_credits_for_token(token, token.at)
-                await self.db.update_token(
-                    token.id,
+                await self._update_token_credits_and_tier(
+                    token,
                     credits=credits_result.get("credits", 0),
-                    user_paygate_tier=credits_result.get("userPaygateTier"),
+                    incoming_tier=credits_result.get("userPaygateTier"),
                 )
                 await self.persist_rotated_cookies(token)
                 self._mark_at_valid(token.id)
@@ -981,7 +1043,12 @@ class TokenManager:
                 if "credits" in validated:
                     updates["credits"] = validated["credits"]
                 if "userPaygateTier" in validated:
-                    updates["user_paygate_tier"] = validated["userPaygateTier"]
+                    updates["user_paygate_tier"] = (
+                        self._preserve_confirmed_paygate_tier(
+                            token.user_paygate_tier,
+                            validated["userPaygateTier"],
+                        )
+                    )
                 saved = await self.db.update_token_if_cookie_matches(
                     token_id, token.google_cookies, **updates
                 )
@@ -991,7 +1058,10 @@ class TokenManager:
                 await self.db.update_token(
                     token_id,
                     credits=credits_result.get("credits", 0),
-                    user_paygate_tier=credits_result.get("userPaygateTier"),
+                    user_paygate_tier=self._preserve_confirmed_paygate_tier(
+                        token.user_paygate_tier,
+                        credits_result.get("userPaygateTier"),
+                    ),
                 )
 
             if credits_result is not None:
@@ -1169,7 +1239,10 @@ class TokenManager:
         if "credits" in session:
             updates["credits"] = session["credits"]
         if "userPaygateTier" in session:
-            updates["user_paygate_tier"] = session["userPaygateTier"]
+            updates["user_paygate_tier"] = self._preserve_confirmed_paygate_tier(
+                None if identity_changed else token.user_paygate_tier,
+                session["userPaygateTier"],
+            )
         if identity_changed:
             updates["email"] = observed_raw
             updates["login_account"] = observed_raw
@@ -1562,11 +1635,11 @@ class TokenManager:
             credits = result.get("credits", 0)
             user_paygate_tier = result.get("userPaygateTier")
 
-            # 更新数据库
-            await self.db.update_token(
-                token_id,
+            # 更新数据库（带 cookie CAS 保护，防止并发换号期间旧请求回写）
+            await self._update_token_credits_and_tier(
+                token,
                 credits=credits,
-                user_paygate_tier=user_paygate_tier,
+                incoming_tier=user_paygate_tier,
             )
             await self.persist_rotated_cookies(token)
 
