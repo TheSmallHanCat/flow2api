@@ -19,7 +19,7 @@ from src.services.load_balancer import (
 from src.services.token_manager import TokenManager
 
 
-MODEL = "veo-3.1-fast-i2v-6s-landscape"
+MODEL = "veo-3.1-lite-i2v-6s-landscape"
 QUOTA_ERROR = "Flow frontend RPC rejected: rpc=eb1hJf, error=PUBLIC_ERROR_USER_QUOTA_REACHED"
 UNUSUAL_ERROR = "Flow frontend RPC rejected: rpc=eb1hJf, error=PUBLIC_ERROR_UNUSUAL_ACTIVITY"
 
