@@ -1616,7 +1616,11 @@ def _mark_deprecated_flow_models() -> None:
         if cfg.get("type") != "video":
             continue
         model_key = str(cfg.get("model_key") or "")
-        if _is_active_flow_video_model_key(model_key):
+        reference_model_key = str(cfg.get("reference_model_key") or "")
+        if _is_active_flow_video_model_key(model_key) and (
+            not reference_model_key
+            or _is_active_flow_video_model_key(reference_model_key)
+        ):
             continue
         cfg["listed"] = False
         cfg["deprecated"] = True
@@ -2191,12 +2195,18 @@ class GenerationHandler:
 
                 # 6. 记录使用
                 if not generation_result.get("success"):
-                    error_msg = generation_result.get("error_message") or "生成未成功完成"
+                    raw_error_msg = generation_result.get("error_message") or ""
+                    error_msg = raw_error_msg or "生成未成功完成"
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
                     if token:
-                        await self.token_manager.record_error(token.id)
+                        if self._should_count_token_error(raw_error_msg):
+                            await self.token_manager.record_error(token.id)
+                        else:
+                            debug_logger.log_info(
+                                f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={raw_error_msg[:200]}"
+                            )
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
                     perf_trace["status"] = "failed"
@@ -2442,7 +2452,7 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
-    def _should_count_token_error(self, error: Exception) -> bool:
+    def _should_count_token_error(self, error: Any) -> bool:
         """判断失败是否应计入 token 连续错误。
 
         reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；
