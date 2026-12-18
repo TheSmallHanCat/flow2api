@@ -1,3 +1,4 @@
+from http.cookiejar import Cookie, CookieJar
 import json
 import tempfile
 import types
@@ -5,6 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from curl_cffi import CurlInfo
+from curl_cffi.requests import Cookies
 from curl_cffi.requests.cookies import CurlMorsel
 
 from src.core.database import Database
@@ -23,6 +25,8 @@ SECRET_1PSIDRTS = "secret-1psidrts-do-not-log-111"
 SECRET_3PSIDRTS = "secret-3psidrts-do-not-log-333"
 SECRET_1PSIDTS_OLD = "secret-1psidts-old-do-not-log"
 SECRET_1PSIDTS_NEW = "secret-1psidts-new-do-not-log"
+SECRET_3PSIDTS_OLD = "secret-3psidts-old-do-not-log"
+SECRET_3PSIDTS_NEW = "secret-3psidts-new-do-not-log"
 SECRET_SIDCC_OLD = "secret-sidcc-old-do-not-log"
 SECRET_SIDCC_NEW = "secret-sidcc-new-do-not-log"
 SECRET_1PSIDCC_OLD = "secret-1psidcc-old-do-not-log"
@@ -32,6 +36,8 @@ ALL_SECRETS = (
     SECRET_3PSIDRTS,
     SECRET_1PSIDTS_OLD,
     SECRET_1PSIDTS_NEW,
+    SECRET_3PSIDTS_OLD,
+    SECRET_3PSIDTS_NEW,
     SECRET_SIDCC_OLD,
     SECRET_SIDCC_NEW,
     SECRET_1PSIDCC_OLD,
@@ -39,7 +45,14 @@ ALL_SECRETS = (
 )
 
 
-def _make_cookie_list(*, include_dbsc: bool = False, psidts: str = SECRET_1PSIDTS_OLD, sidcc: str = SECRET_SIDCC_OLD, psidcc: str = SECRET_1PSIDCC_OLD):
+def _make_cookie_list(
+    *,
+    include_dbsc: bool = False,
+    psidts: str = SECRET_1PSIDTS_OLD,
+    psidts3: str = "",
+    sidcc: str = SECRET_SIDCC_OLD,
+    psidcc: str = SECRET_1PSIDCC_OLD,
+):
     items = [
         {
             "name": "OSID",
@@ -71,6 +84,17 @@ def _make_cookie_list(*, include_dbsc: bool = False, psidts: str = SECRET_1PSIDT
             {
                 "name": "__Secure-1PSIDTS",
                 "value": psidts,
+                "domain": ".google.com",
+                "path": "/",
+                "secure": True,
+                "httpOnly": True,
+            }
+        )
+    if psidts3:
+        items.append(
+            {
+                "name": "__Secure-3PSIDTS",
+                "value": psidts3,
                 "domain": ".google.com",
                 "path": "/",
                 "secure": True,
@@ -214,6 +238,173 @@ class DetectDbscCookieUtilsTests(unittest.TestCase):
             ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"],
         )
 
+    def test_case_sensitivity_excludes_lowercase_dbsc_names(self):
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(
+                f"OSID=a; __secure-1psidrts={SECRET_1PSIDRTS}; __secure-3psidrts={SECRET_3PSIDRTS}"
+            ),
+            [],
+        )
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(
+                json.dumps(
+                    [
+                        {
+                            "name": "__secure-1psidrts",
+                            "value": SECRET_1PSIDRTS,
+                            "domain": ".google.com",
+                        },
+                        {
+                            "name": "__Secure-1PSIDRTS",
+                            "value": SECRET_1PSIDRTS,
+                            "domain": ".google.com",
+                        },
+                    ]
+                )
+            ),
+            ["__Secure-1PSIDRTS"],
+        )
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(
+                {"__secure-1psidrts": SECRET_1PSIDRTS}
+            ),
+            [],
+        )
+
+    def test_partitioned_dbsc_cookies_are_excluded_across_all_input_types(self):
+        partitioned_json = json.dumps(
+            [
+                {
+                    "name": "__Secure-1PSIDRTS",
+                    "value": SECRET_1PSIDRTS,
+                    "domain": ".google.com",
+                    "partitionKey": {"topLevelSite": "https://other.example"},
+                },
+                {
+                    "name": "__Secure-3PSIDRTS",
+                    "value": SECRET_3PSIDRTS,
+                    "domain": ".google.com",
+                    "partitioned": True,
+                },
+            ]
+        )
+        self.assertEqual(detect_dbsc_bound_session_cookies(partitioned_json), [])
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(
+                {"cookies": json.loads(partitioned_json)}
+            ),
+            [],
+        )
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(
+                {
+                    "name": "__Secure-1PSIDRTS",
+                    "value": SECRET_1PSIDRTS,
+                    "partitionKey": "https://other.example",
+                }
+            ),
+            [],
+        )
+
+        # Partitioned Cookie inside a CookieJar (both nonstandard attr and attribute)
+        jar = CookieJar()
+        part_cookie_rest = Cookie(
+            version=0,
+            name="__Secure-1PSIDRTS",
+            value=SECRET_1PSIDRTS,
+            port=None,
+            port_specified=False,
+            domain=".google.com",
+            domain_specified=True,
+            domain_initial_dot=True,
+            path="/",
+            path_specified=True,
+            secure=True,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={"Partitioned": None},
+        )
+        part_cookie_attr = Cookie(
+            version=0,
+            name="__Secure-3PSIDRTS",
+            value=SECRET_3PSIDRTS,
+            port=None,
+            port_specified=False,
+            domain=".google.com",
+            domain_specified=True,
+            domain_initial_dot=True,
+            path="/",
+            path_specified=True,
+            secure=True,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={},
+        )
+        part_cookie_attr.partitionKey = {"topLevelSite": "https://other.example"}
+        jar.set_cookie(part_cookie_rest)
+        jar.set_cookie(part_cookie_attr)
+        self.assertEqual(detect_dbsc_bound_session_cookies(jar), [])
+
+        # Generic iterable with partitioned cookie objects and dicts
+        iterable = (
+            item
+            for item in (
+                types.SimpleNamespace(
+                    name="__Secure-1PSIDRTS",
+                    value=SECRET_1PSIDRTS,
+                    partitioned=True,
+                ),
+                {
+                    "name": "__Secure-3PSIDRTS",
+                    "value": SECRET_3PSIDRTS,
+                    "partitionKeyOpaque": True,
+                },
+            )
+        )
+        self.assertEqual(detect_dbsc_bound_session_cookies(iterable), [])
+
+    def test_detects_dbsc_cookies_in_curl_cffi_cookies_and_generic_iterables(self):
+        jar = _cookie_jar(json.dumps(_make_cookie_list(include_dbsc=True)))
+
+        # Real curl_cffi.requests.Cookies container (.jar attribute)
+        curl_cookies = Cookies(jar)
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(curl_cookies),
+            ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"],
+        )
+
+        # Custom .jar wrapper
+        jar_wrapper = types.SimpleNamespace(jar=jar)
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(jar_wrapper),
+            ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"],
+        )
+
+        # Generic custom iterable yielding Cookie objects, dicts, and (name, value) pairs
+        class CustomCookieIterable:
+            def __iter__(self):
+                yield ("__Secure-3PSIDRTS", SECRET_3PSIDRTS)
+                yield types.SimpleNamespace(
+                    name="__Secure-1PSIDRTS", value=SECRET_1PSIDRTS
+                )
+                yield ("__Secure-1PSIDRTS", "")  # empty ignored
+
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(CustomCookieIterable()),
+            ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"],
+        )
+
+        # Generator yielding (name, value) pairs
+        gen = (pair for pair in [("OSID", "flow"), ("__Secure-1PSIDRTS", SECRET_1PSIDRTS)])
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(gen),
+            ["__Secure-1PSIDRTS"],
+        )
+
 
 class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
     async def _run_login(
@@ -248,8 +439,14 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         warnings = [call.args[0] for call in log_warning.call_args_list]
         return result, warnings
 
-    def _assert_no_secrets_logged(self, messages):
-        combined = "\n".join(messages)
+    def _assert_no_secrets_logged(self, messages, result=None):
+        parts = list(messages)
+        if isinstance(result, dict):
+            if "dbsc_cookies" in result:
+                parts.append(json.dumps(result["dbsc_cookies"]))
+            if "dbsc_warning" in result:
+                parts.append(str(result["dbsc_warning"]))
+        combined = "\n".join(parts)
         for secret in ALL_SECRETS:
             self.assertNotIn(secret, combined)
 
@@ -278,7 +475,7 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
                 for msg in warnings
             )
         )
-        self._assert_no_secrets_logged(warnings)
+        self._assert_no_secrets_logged(warnings, result=result)
 
     async def test_warns_when_rotate_updates_sidcc_without_rotating_psidts_via_post_infos(
         self,
@@ -319,7 +516,141 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         # Logged once via post_resp COOKIELIST, not duplicated after session.get
         self.assertEqual(len(unrotated_warnings), 1)
         self.assertIn("__Secure-1PSIDCC", unrotated_warnings[0])
-        self._assert_no_secrets_logged(warnings)
+        self._assert_no_secrets_logged(warnings, result=result)
+
+    async def test_warns_when_only_3psidts_is_present_and_unrotated(self):
+        before = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts="",
+                psidts3=SECRET_3PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts="",
+                psidts3=SECRET_3PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_NEW,
+            )
+        )
+        post_resp = types.SimpleNamespace(
+            status_code=200,
+            infos={CurlInfo.COOKIELIST: _jar_to_curl_lines(after)},
+        )
+        result, warnings = await self._run_login(
+            input_cookies=before,
+            post_response=post_resp,
+            get_cookies=after,
+        )
+        self.assertTrue(result["success"])
+        self.assertIn("dbsc_warning", result)
+        self.assertIn("__Secure-3PSIDTS", result["dbsc_warning"])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("__Secure-3PSIDTS", warnings[0])
+        self._assert_no_secrets_logged(warnings, result=result)
+
+    async def test_warns_when_psidts_is_cleared_while_sidcc_rotates(self):
+        before = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                psidts3=SECRET_3PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts="",
+                psidts3="",
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_NEW,
+            )
+        )
+        post_resp = types.SimpleNamespace(
+            status_code=200,
+            infos={CurlInfo.COOKIELIST: _jar_to_curl_lines(after)},
+        )
+        result, warnings = await self._run_login(
+            input_cookies=before,
+            post_response=post_resp,
+            get_cookies=after,
+        )
+        self.assertTrue(result["success"])
+        self.assertIn("dbsc_warning", result)
+        self.assertIn("__Secure-1PSIDTS", result["dbsc_warning"])
+        self.assertIn("__Secure-3PSIDTS", result["dbsc_warning"])
+        self.assertEqual(len(warnings), 1)
+        self._assert_no_secrets_logged(warnings, result=result)
+
+    async def test_fallback_no_false_positive_and_no_duplicate_when_rts_present(self):
+        # POST 200 without COOKIELIST + GET with unchanged SIDCC -> NO warning
+        before_clean = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        result, warnings = await self._run_login(
+            input_cookies=before_clean,
+            post_response=types.SimpleNamespace(status_code=200),
+            get_cookies=before_clean,
+        )
+        self.assertTrue(result["success"])
+        self.assertNotIn("dbsc_warning", result)
+        self.assertEqual(warnings, [])
+
+        # RTS already present + POST 200 without COOKIELIST + GET SIDCC rotated -> single warning only
+        before_rts = json.dumps(
+            _make_cookie_list(
+                include_dbsc=True,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after_rts_sidcc_changed = json.dumps(
+            _make_cookie_list(
+                include_dbsc=True,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_NEW,
+            )
+        )
+        result_fb, warnings_fb = await self._run_login(
+            input_cookies=before_rts,
+            post_response=types.SimpleNamespace(status_code=200),
+            get_cookies=after_rts_sidcc_changed,
+        )
+        self.assertTrue(result_fb["success"])
+        self.assertEqual(
+            result_fb["dbsc_cookies"], ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"]
+        )
+        self.assertIn("dbsc_warning", result_fb)
+        self.assertEqual(len(warnings_fb), 1)
+        self.assertIn("__Secure-1PSIDRTS", warnings_fb[0])
+        self._assert_no_secrets_logged(warnings_fb, result=result_fb)
+
+        # RTS already present + POST 200 WITH COOKIELIST and SIDCC rotated -> single warning only
+        result_post, warnings_post = await self._run_login(
+            input_cookies=before_rts,
+            post_response=types.SimpleNamespace(
+                status_code=200,
+                infos={CurlInfo.COOKIELIST: _jar_to_curl_lines(after_rts_sidcc_changed)},
+            ),
+            get_cookies=after_rts_sidcc_changed,
+        )
+        self.assertTrue(result_post["success"])
+        self.assertEqual(len(warnings_post), 1)
+        self.assertIn("__Secure-1PSIDRTS", warnings_post[0])
+        self._assert_no_secrets_logged(warnings_post, result=result_post)
 
     async def test_warns_when_rotate_updates_sidcc_without_rotating_psidts_via_get_infos(
         self,
@@ -355,7 +686,7 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
                 for msg in warnings
             )
         )
-        self._assert_no_secrets_logged(warnings)
+        self._assert_no_secrets_logged(warnings, result=result)
 
     async def test_no_warning_when_rotate_rotates_psidts_normally(self):
         before = json.dumps(
@@ -387,6 +718,37 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("dbsc_cookies", result)
         self.assertNotIn("dbsc_warning", result)
         self.assertEqual(warnings, [])
+
+        # __Secure-3PSIDTS rotating cleanly should also produce no warning
+        before_3p = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts="",
+                psidts3=SECRET_3PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after_3p = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts="",
+                psidts3=SECRET_3PSIDTS_NEW,
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_NEW,
+            )
+        )
+        result_3p, warnings_3p = await self._run_login(
+            input_cookies=before_3p,
+            post_response=types.SimpleNamespace(
+                status_code=200,
+                infos={CurlInfo.COOKIELIST: _jar_to_curl_lines(after_3p)},
+            ),
+            get_cookies=after_3p,
+        )
+        self.assertTrue(result_3p["success"])
+        self.assertNotIn("dbsc_warning", result_3p)
+        self.assertEqual(warnings_3p, [])
 
     async def test_no_warning_when_rotate_returns_error_or_no_sidcc_change(self):
         before = json.dumps(
@@ -595,6 +957,130 @@ class TokenManagerDbscWarningTests(unittest.IsolatedAsyncioTestCase):
             any(
                 "[COOKIE_REFRESH]" in msg
                 and "__Secure-1PSIDRTS" in msg
+                and "DBSC" in msg
+                for msg in warnings
+            )
+        )
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, "\n".join(warnings))
+
+    async def test_add_and_update_token_warn_on_cookie_header_string_input(self):
+        header_cookies = (
+            f"Cookie: OSID=flow-osid-val; SID=google-sid-val; "
+            f"__Secure-1PSID=google-1psid-val; __Secure-1PSIDRTS={SECRET_1PSIDRTS}"
+        )
+        with (
+            patch("src.services.token_manager.config") as mock_config,
+            patch("src.services.token_manager.debug_logger.log_warning") as log_warning,
+        ):
+            mock_config.personal_project_pool_size = 1
+            token = await self.manager.add_token(
+                st="",
+                google_cookies=header_cookies,
+                login_account=EMAIL,
+            )
+
+        self.assertIsNotNone(token.id)
+        add_warnings = [call.args[0] for call in log_warning.call_args_list]
+        self.assertTrue(
+            any(
+                "[ADD_TOKEN]" in msg
+                and "__Secure-1PSIDRTS" in msg
+                and "DBSC" in msg
+                for msg in add_warnings
+            )
+        )
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, "\n".join(add_warnings))
+
+        updated_header = (
+            f"Cookie: OSID=flow-osid-val; SID=google-sid-val; "
+            f"__Secure-3PSIDRTS={SECRET_3PSIDRTS}"
+        )
+        with patch("src.services.token_manager.debug_logger.log_warning") as log_warning:
+            await self.manager.update_token(token.id, google_cookies=updated_header)
+
+        update_warnings = [call.args[0] for call in log_warning.call_args_list]
+        self.assertTrue(
+            any(
+                "[UPDATE_TOKEN]" in msg
+                and "__Secure-3PSIDRTS" in msg
+                and "DBSC" in msg
+                for msg in update_warnings
+            )
+        )
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, "\n".join(update_warnings))
+
+    async def test_persist_rotated_cookies_warns_when_dbsc_cookies_appear(self):
+        clean_cookies = json.dumps(_make_cookie_list(include_dbsc=False))
+        dbsc_cookies = json.dumps(_make_cookie_list(include_dbsc=True))
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-init",
+                at="flow-frontend-cookie",
+                email=EMAIL,
+                google_cookies=clean_cookies,
+                login_account=EMAIL,
+            )
+        )
+        token = await self.db.get_token(token_id)
+        self.flow.get_updated_flow_cookies.side_effect = lambda _orig: dbsc_cookies
+
+        with patch("src.services.token_manager.debug_logger.log_warning") as log_warning:
+            persisted = await self.manager.persist_rotated_cookies(token)
+
+        self.assertEqual(persisted, dbsc_cookies)
+        saved = await self.db.get_token(token_id)
+        self.assertEqual(saved.google_cookies, dbsc_cookies)
+        warnings = [call.args[0] for call in log_warning.call_args_list]
+        self.assertTrue(
+            any(
+                "[COOKIE_PERSIST]" in msg
+                and "__Secure-1PSIDRTS" in msg
+                and "__Secure-3PSIDRTS" in msg
+                and "DBSC" in msg
+                for msg in warnings
+            )
+        )
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, "\n".join(warnings))
+
+    async def test_do_refresh_at_warns_when_rotated_cookies_contain_dbsc(self):
+        clean_cookies = json.dumps(_make_cookie_list(include_dbsc=False))
+        dbsc_cookies = json.dumps(_make_cookie_list(include_dbsc=True))
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-init",
+                at="flow-frontend-cookie",
+                email=EMAIL,
+                google_cookies=clean_cookies,
+                login_account=EMAIL,
+            )
+        )
+        token = await self.db.get_token(token_id)
+        self.flow.st_to_at = AsyncMock(
+            return_value={
+                "access_token": "flow-frontend-cookie",
+                "expires": "2026-12-01T00:00:00Z",
+                "google_cookies": dbsc_cookies,
+                "credits": 10,
+                "userPaygateTier": "PAYGATE_TIER_ONE",
+            }
+        )
+
+        with patch("src.services.token_manager.debug_logger.log_warning") as log_warning:
+            ok = await self.manager._do_refresh_at(token_id, token.st, token)
+
+        self.assertTrue(ok)
+        saved = await self.db.get_token(token_id)
+        self.assertEqual(saved.google_cookies, dbsc_cookies)
+        warnings = [call.args[0] for call in log_warning.call_args_list]
+        self.assertTrue(
+            any(
+                "[AT_REFRESH]" in msg
+                and "__Secure-1PSIDRTS" in msg
+                and "__Secure-3PSIDRTS" in msg
                 and "DBSC" in msg
                 for msg in warnings
             )

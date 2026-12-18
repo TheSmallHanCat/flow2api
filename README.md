@@ -44,7 +44,7 @@
 - **第三方打码**（推荐搭配标准镜像）：[YesCaptcha](https://yescaptcha.com/i/13Xd8K)（支持 `RecaptchaV3TaskProxyless` / `M1` / `M1S7` / `M1S9`，默认推荐 `M1S9`）、[CapSolver](https://dashboard.capsolver.com/passport/register?inviteCode=z95yVf1HvixI)、[Captcha.run](https://captcha.run/sso?inviter=36179602-dbd1-4227-8ec8-98f8c0170c59)、[2Captcha](https://2captcha.com/auth/register/?from=24953866)
 - **浏览器打码**：设置 `browser` / `personal` 模式即可本地过验证；Cookie 同步扩展：[Flow2API-Token-Updater](https://github.com/TheSmallHanCat/Flow2API-Token-Updater)
 
-> **Cookie 导出注意（DBSC 约 2 小时失效问题）**：新版桌面 Chrome（如 Windows Chrome）启用了 Google **DBSC（Device Bound Sessions，设备绑定会话）**，导出的 Cookie 会带有 `__Secure-1PSIDRTS` / `__Secure-3PSIDRTS`。此类会话即使开启定时刷新，`accounts.google.com/RotateCookies` 也无法轮换 `__Secure-1PSIDTS`，约 **2 小时**后会失效（服务端日志会输出 DBSC 告警）。建议改用未启用 DBSC 的浏览器会话登录并导出 Cookie（如 Linux Chromium 或 `docker-compose.headed.yml` 容器内有头浏览器）。
+> **Cookie 导出注意（DBSC 约 2 小时失效问题）**：若登录会话启用了 Google **DBSC（Device Bound Sessions，设备绑定会话）**（常见于新版桌面 Chrome），导出的 Cookie 会包含 `__Secure-1PSIDRTS` / `__Secure-3PSIDRTS`；此类会话即使开启定时刷新，`accounts.google.com/RotateCookies` 也无法轮换 `__Secure-1PSIDTS` / `__Secure-3PSIDTS`，约 **2 小时**后会失效。导出时请确认 Cookie 中不含 `__Secure-1PSIDRTS` / `__Secure-3PSIDRTS` 并留意服务端日志中的 DBSC 告警；若触发 DBSC，建议改用未触发 DBSC 绑定的浏览器会话重新登录并导出（例如 Linux Chromium 或 `docker-compose.headed.yml` 容器内有头浏览器通常不会触发桌面 Chrome 的 DBSC 绑定）。
 
 ### 方式一：Docker 部署（推荐）
 

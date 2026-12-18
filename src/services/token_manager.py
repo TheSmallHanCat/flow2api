@@ -10,6 +10,7 @@ from ..core.config import config
 from ..core.models import Token, Project
 from ..core.logger import debug_logger
 from ..core.monitoring import record_token_refresh
+from .browser_cookie_utils import detect_dbsc_bound_session_cookies
 from .flow_client import FlowClient
 from .proxy_manager import ProxyManager
 
@@ -92,8 +93,6 @@ class TokenManager:
         token_id: Optional[int] = None,
         email: Optional[str] = None,
     ) -> List[str]:
-        from .browser_cookie_utils import detect_dbsc_bound_session_cookies
-
         dbsc_cookies = detect_dbsc_bound_session_cookies(cookies)
         if not dbsc_cookies:
             return []
@@ -105,7 +104,7 @@ class TokenManager:
         target = f" ({', '.join(target_parts)})" if target_parts else ""
         debug_logger.log_warning(
             f"[{context}]{target}: 检测到 Google DBSC 设备绑定会话 Cookie ({', '.join(dbsc_cookies)})，"
-            "会话可能在约 2 小时后失效（RotateCookies 无法轮换 __Secure-1PSIDTS）；"
+            "会话可能在约 2 小时后失效（RotateCookies 无法轮换 __Secure-1PSIDTS / __Secure-3PSIDTS）；"
             "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
         )
         return dbsc_cookies
@@ -1026,6 +1025,12 @@ class TokenManager:
                 )
                 if not saved:
                     raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
+                self._warn_if_dbsc_cookies(
+                    latest_cookies,
+                    context="AT_REFRESH",
+                    token_id=token_id,
+                    email=token.email or token.login_account,
+                )
             elif credits_result is not None:
                 await self.db.update_token(
                     token_id,
@@ -1138,6 +1143,13 @@ class TokenManager:
                 token.google_cookies = latest_cookies
                 if "st" in updates:
                     token.st = updates["st"]
+                self._warn_if_dbsc_cookies(
+                    latest_cookies,
+                    context="COOKIE_PERSIST",
+                    token_id=int(token.id),
+                    email=getattr(token, "email", None)
+                    or getattr(token, "login_account", None),
+                )
                 return latest_cookies
         except Exception as exc:
             debug_logger.log_warning(
