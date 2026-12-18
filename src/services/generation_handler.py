@@ -48,6 +48,7 @@ NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
             "视频生成超时",
             "视频状态查询超时",
             "没有可用的token进行",
+            "deprecated_model_key",
             *TRANSPORT_FAULT_MARKERS,
         )
     )

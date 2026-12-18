@@ -399,6 +399,44 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("401", json.loads(chunks[0])["error"]["message"])
         token_manager.record_error.assert_awaited_once_with(1)
 
+    async def test_deprecated_model_key_exempts_token_error_on_exception_and_result_paths(
+        self,
+    ):
+        deprecated_error = (
+            "Flow frontend RPC rejected: rpc=YhhmEf, code=[3, None, "
+            "[['type.googleapis.com/google.rpc.ErrorInfo', ['DEPRECATED_MODEL_KEY']]]]"
+        )
+
+        handler, _, _ = self._make_handler()
+        self.assertFalse(handler._should_count_token_error(deprecated_error))
+        self.assertFalse(
+            handler._should_count_token_error(RuntimeError(deprecated_error))
+        )
+
+        handler, token_manager, _ = self._make_handler(
+            image_exception=RuntimeError(deprecated_error)
+        )
+        chunks = [
+            c
+            async for c in handler.handle_generation(
+                "nano-banana-3", "a ceramic mug", stream=False
+            )
+        ]
+        self.assertEqual(len(chunks), 1)
+        token_manager.record_error.assert_not_awaited()
+
+        handler, token_manager, _ = self._make_handler(
+            image_error_msg=deprecated_error
+        )
+        chunks = [
+            c
+            async for c in handler.handle_generation(
+                "nano-banana-3", "a ceramic mug", stream=False
+            )
+        ]
+        self.assertEqual(len(chunks), 1)
+        token_manager.record_error.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()
