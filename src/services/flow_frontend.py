@@ -747,11 +747,19 @@ class FlowFrontendMixin:
         """Normalize CsdYNb object segmentation response into structured segments."""
         raw_items = payload
         if isinstance(raw_items, list) and len(raw_items) == 1 and isinstance(raw_items[0], list):
-            # Unwrap outer list if payload is [[seg1, seg2, ...]]
-            if raw_items[0] and isinstance(raw_items[0][0], list) and (
-                not raw_items[0][0] or not isinstance(raw_items[0][0][0], (int, float))
+            # Unwrap outer list if payload is [[seg1, seg2, ...]] rather than [seg1]
+            first = raw_items[0]
+            if (
+                first
+                and all(isinstance(item, list) for item in first)
+                and (
+                    len(first) > 1
+                    or not first[0]
+                    or isinstance(first[0][0], list)
+                    or (len(first[0]) > 1 and isinstance(first[0][1], str))
+                )
             ):
-                raw_items = raw_items[0]
+                raw_items = first
 
         segments: List[Dict[str, Any]] = []
         if isinstance(raw_items, list):
@@ -763,9 +771,20 @@ class FlowFrontendMixin:
                 priority = entry[2] if len(entry) > 2 else None
                 segments.append(
                     {
-                        "box": [int(coord) for coord in box[:4]] if len(box) >= 4 else box,
+                        "box": [
+                            int(coord)
+                            if isinstance(coord, (int, float)) and not isinstance(coord, bool)
+                            else 0
+                            for coord in box[:4]
+                        ]
+                        if len(box) >= 4
+                        else box,
                         "label": label,
-                        "priority": int(priority) if isinstance(priority, (int, float)) else priority,
+                        "priority": (
+                            int(priority)
+                            if isinstance(priority, (int, float)) and not isinstance(priority, bool)
+                            else priority
+                        ),
                     }
                 )
         return {"segments": segments, "frontendRpc": "CsdYNb"}
