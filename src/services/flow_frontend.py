@@ -542,20 +542,70 @@ class FlowFrontendMixin:
         return ""
 
     @classmethod
-    def _normalize_frontend_image_generation_response(
+    def _extract_frontend_image_entries(
         cls, payload: Any
-    ) -> Dict[str, Any]:
+    ) -> List[tuple[str, str]]:
+        """Extract unique (media_id, inline_image_url) entries in payload order."""
         media_items = (
             payload[0]
             if isinstance(payload, list) and payload and isinstance(payload[0], list)
             else []
         )
-        media: List[Dict[str, Any]] = []
+        entries: List[tuple[str, str]] = []
+        index_by_id: Dict[str, int] = {}
         for item in media_items:
             if not isinstance(item, list) or not item:
                 continue
             media_id = str(item[0] or "").strip()
+            if not media_id:
+                continue
             image_url = cls._find_flow_content_url(item, "image")
+            key = media_id.lower()
+            if key in index_by_id:
+                existing_idx = index_by_id[key]
+                existing_id, existing_url = entries[existing_idx]
+                if not existing_url and image_url:
+                    entries[existing_idx] = (existing_id, image_url)
+                continue
+            index_by_id[key] = len(entries)
+            entries.append((media_id, image_url))
+        return entries
+
+    @classmethod
+    def _extract_frontend_image_media_ids(cls, payload: Any) -> List[str]:
+        """Extract unique UUID media IDs from an ogiZ0b payload in order."""
+        return [
+            media_id
+            for media_id, _ in cls._extract_frontend_image_entries(payload)
+            if cls._is_uuid(media_id)
+        ]
+
+    @classmethod
+    def _extract_resolved_image_url(cls, resolved: Any) -> str:
+        """Extract an image download URL from a get_media (as29s) result."""
+        if not isinstance(resolved, dict):
+            return ""
+        image = resolved.get("image")
+        if isinstance(image, dict):
+            generated_image = image.get("generatedImage")
+            if isinstance(generated_image, dict):
+                url = str(generated_image.get("fifeUrl") or "").strip()
+                if url:
+                    return url
+            url = str(image.get("fifeUrl") or "").strip()
+            if url:
+                return url
+        direct_url = str(resolved.get("fifeUrl") or "").strip()
+        if direct_url:
+            return direct_url
+        return cls._find_flow_content_url(resolved, "image")
+
+    @classmethod
+    def _normalize_frontend_image_generation_response(
+        cls, payload: Any
+    ) -> Dict[str, Any]:
+        media: List[Dict[str, Any]] = []
+        for media_id, image_url in cls._extract_frontend_image_entries(payload):
             if media_id and image_url:
                 media.append(
                     {
@@ -566,6 +616,98 @@ class FlowFrontendMixin:
         if not media:
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
         return {"media": media, "frontendRpc": "ogiZ0b"}
+
+    async def _resolve_frontend_image_generation_response(
+        self,
+        payload: Any,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Normalize ogiZ0b output and resolve unresolved UUID items via as29s get_media.
+
+        When Google returns capability URLs (e.g. lh3.googleusercontent.com/asb/...)
+        instead of inline signed flow-content.google/image/... URLs, fetch the signed
+        download URL for each unresolved UUID while preserving item order and skipping
+        get_media calls for items that already resolved inline.
+        """
+        inline_result: Optional[Dict[str, Any]] = None
+        normalize_error: Optional[RuntimeError] = None
+        try:
+            inline_result = self._normalize_frontend_image_generation_response(payload)
+        except RuntimeError as exc:
+            normalize_error = exc
+
+        entries = self._extract_frontend_image_entries(payload)
+        unresolved_ids = [
+            media_id
+            for media_id, image_url in entries
+            if not image_url and self._is_uuid(media_id)
+        ]
+
+        if not unresolved_ids:
+            if normalize_error is not None:
+                raise normalize_error
+            return inline_result  # type: ignore[return-value]
+
+        if (
+            normalize_error is not None
+            and "no downloadable media" not in str(normalize_error).lower()
+        ):
+            raise normalize_error
+
+        get_media = getattr(self, "get_media", None)
+        if not callable(get_media):
+            if normalize_error is not None:
+                raise normalize_error
+            return inline_result  # type: ignore[return-value]
+
+        resolved_urls: Dict[str, str] = {}
+        used_as29s = False
+        last_get_media_error: Optional[Exception] = None
+        for media_id in unresolved_ids:
+            try:
+                resolved = await get_media(
+                    getattr(self, "FRONTEND_ACCESS_TOKEN", ""),
+                    media_id,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                )
+            except Exception as exc:
+                last_get_media_error = exc
+                debug_logger.log_warning(
+                    f"[FLOW_FRONTEND] as29s get_media fallback failed for {media_id}: {exc}"
+                )
+                continue
+            image_url = self._extract_resolved_image_url(resolved)
+            if image_url:
+                resolved_urls[media_id.lower()] = image_url
+                used_as29s = True
+
+        media: List[Dict[str, Any]] = []
+        for media_id, inline_url in entries:
+            final_url = inline_url or resolved_urls.get(media_id.lower(), "")
+            if final_url:
+                media.append(
+                    {
+                        "name": media_id,
+                        "image": {"generatedImage": {"fifeUrl": final_url}},
+                    }
+                )
+
+        if not media:
+            if last_get_media_error is not None:
+                raise last_get_media_error
+            if normalize_error is not None:
+                raise normalize_error
+            raise RuntimeError("Flow frontend image RPC returned no downloadable media")
+
+        return {
+            "media": media,
+            "frontendRpc": "ogiZ0b+as29s" if used_as29s else "ogiZ0b",
+        }
 
     @staticmethod
     def _normalize_frontend_segments_response(payload: Any) -> Dict[str, Any]:

@@ -461,7 +461,12 @@ class CurrentFlowClientMixin:
                     ),
                 )
                 submission_accepted = True
-                result = self._normalize_frontend_image_generation_response(payload)
+                result = await self._resolve_frontend_image_generation_response(
+                    payload,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                )
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)

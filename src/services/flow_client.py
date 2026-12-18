@@ -1995,8 +1995,11 @@ class _FlowClientBase(FlowFrontendMixin):
                         project_id=project_id,
                         cookie_storage=frontend_cookie_storage,
                     )
-                    result = self._normalize_frontend_image_generation_response(
-                        frontend_payload
+                    result = await self._resolve_frontend_image_generation_response(
+                        frontend_payload,
+                        google_cookies=frontend_cookie_storage,
+                        token_id=token_id,
+                        project_id=project_id,
                     )
                 else:
                     result = await self._make_image_generation_request(
