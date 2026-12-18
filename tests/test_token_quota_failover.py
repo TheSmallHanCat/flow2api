@@ -315,7 +315,7 @@ class TokenCreditRefreshTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(credits, 0)
         self.manager.db.update_token.assert_awaited_once_with(
-            self.token.id, credits=0, user_paygate_tier="PAYGATE_TIER_ONE"
+            self.token.id, credits=0, user_paygate_tier="PAYGATE_TIER_TWO"
         )
 
     async def test_default_refresh_keeps_existing_failure_contract(self):
