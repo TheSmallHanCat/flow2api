@@ -463,7 +463,7 @@ class CurrentFlowClientMixin:
                 submission_accepted = True
                 result = await self._resolve_frontend_image_generation_response(
                     payload,
-                    google_cookies=google_cookies,
+                    google_cookies=cookie_storage,
                     token_id=token_id,
                     project_id=project_id,
                 )

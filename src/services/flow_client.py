@@ -1554,7 +1554,15 @@ class _FlowClientBase(FlowFrontendMixin):
 
     # ========== 媒体获取 (使用AT) ==========
 
-    async def get_media(self, at: str, media_name: str) -> dict:
+    async def get_media(
+        self,
+        at: str,
+        media_name: str,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+        operation_id: Optional[str] = None,
+    ) -> dict:
         """获取媒体内容 (视频返回base64编码数据)
 
         Google 的 batchCheckAsyncVideoGenerationStatus 接口在视频生成成功后
