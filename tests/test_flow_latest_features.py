@@ -178,6 +178,82 @@ class AspectRatioAndResolverTests(unittest.TestCase):
             MODEL_CONFIG[resolved_think]["model_name"], "BELUGA_THINKING_MED"
         )
         self.assertEqual(MODEL_CONFIG[resolved_think]["thinking_level"], "high")
+        self.assertTrue(MODEL_CONFIG[resolved_think].get("native_2k"))
+
+    def test_nano_banana_3_alias_resolution_default_and_thinking_overrides(self):
+        # Default resolves to thinking-medium with native_2k enabled
+        default_resolved = resolve_model_name(
+            "nano-banana-3", model_config=MODEL_CONFIG
+        )
+        self.assertEqual(
+            default_resolved, "gemini-3.1-flash-image-thinking-medium-landscape"
+        )
+        self.assertEqual(
+            MODEL_CONFIG[default_resolved]["model_name"], "BELUGA_THINKING_MED"
+        )
+        self.assertEqual(MODEL_CONFIG[default_resolved]["thinking_level"], "medium")
+        self.assertTrue(MODEL_CONFIG[default_resolved].get("native_2k"))
+
+        # Aspect ratio + 2K without thinkingLevel keeps thinking-medium
+        req_2k = GeminiGenerateContentRequest(
+            contents=[GeminiContent(role="user", parts=[GeminiPart(text="sunset")])],
+            generationConfig=GenerationConfigParam(
+                imageConfig=ImageConfig(aspectRatio="21:9", imageSize="2K")
+            ),
+        )
+        resolved_2k = resolve_model_name(
+            "nano-banana-3", request=req_2k, model_config=MODEL_CONFIG
+        )
+        self.assertEqual(
+            resolved_2k, "gemini-3.1-flash-image-thinking-medium-ultrawide-2k"
+        )
+        self.assertEqual(MODEL_CONFIG[resolved_2k]["model_name"], "BELUGA_THINKING_MED")
+        self.assertEqual(MODEL_CONFIG[resolved_2k]["thinking_level"], "medium")
+        self.assertTrue(MODEL_CONFIG[resolved_2k].get("native_2k"))
+
+        # Explicit thinkingLevel overrides route to matching thinking family or BELUGA
+        cases = [
+            (
+                "LOW",
+                None,
+                "gemini-3.1-flash-image-thinking-low-landscape",
+                "BELUGA_THINKING_MED",
+                "low",
+                True,
+            ),
+            (
+                "HIGH",
+                "2K",
+                "gemini-3.1-flash-image-thinking-high-landscape-2k",
+                "BELUGA_THINKING_MED",
+                "high",
+                True,
+            ),
+            (
+                "MINIMAL",
+                None,
+                "gemini-3.1-flash-image-landscape",
+                "BELUGA",
+                None,
+                False,
+            ),
+        ]
+        for level, size, expected_key, expected_model, expected_think, expected_native_2k in cases:
+            with self.subTest(level=level, size=size):
+                req = GeminiGenerateContentRequest(
+                    contents=[GeminiContent(role="user", parts=[GeminiPart(text="cat")])],
+                    generationConfig=GenerationConfigParam(
+                        imageConfig=ImageConfig(imageSize=size) if size else None,
+                        thinkingConfig=ThinkingConfig(thinkingLevel=level),
+                    ),
+                )
+                resolved = resolve_model_name(
+                    "nano-banana-3", request=req, model_config=MODEL_CONFIG
+                )
+                self.assertEqual(resolved, expected_key)
+                self.assertEqual(MODEL_CONFIG[resolved]["model_name"], expected_model)
+                self.assertEqual(MODEL_CONFIG[resolved].get("thinking_level"), expected_think)
+                self.assertEqual(bool(MODEL_CONFIG[resolved].get("native_2k")), expected_native_2k)
 
 
 class FrontendProtocolPayloadTests(unittest.TestCase):
@@ -265,6 +341,23 @@ class FrontendProtocolPayloadTests(unittest.TestCase):
         self.assertEqual(edits[3][4], [])
         self.assertEqual(edits[4][5], ["#ff0000"])
         self.assertEqual(edits[5][6], [[500, 600, 700, 800], 15.5])
+
+    def test_reference_image_with_explicit_thinking_level_preserves_medium(self):
+        frontend = DummyFrontendClient()
+        arg = frontend._build_frontend_image_generation_argument(
+            project_id="proj-1",
+            prompt="restyle portrait",
+            model_name="BELUGA_THINKING_MED",
+            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            recaptcha_token="rc",
+            session_id="SESS",
+            image_inputs=[{"name": "ref-1"}],
+            thinking_level="medium",
+        )
+        req = arg[1][0]
+        self.assertEqual(req[5], "BELUGA_THINKING_MED")
+        self.assertEqual(req[2], [["ref-1", None, None, None, 1]])
+        self.assertEqual(req[14], 3)  # medium preserved; not forced to 4 (high)
 
 
 class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
@@ -432,24 +525,127 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         handler.flow_client.upsample_image.assert_not_awaited()
 
     async def test_non_nb3_2k_skips_native_2k_and_uses_sprcad(self):
-        handler = self._make_handler(PAYGATE_TIER_ONE)
-        chunks = [
+        non_nb3_cases = [
+            ("gemini-3.1-flash-image-landscape-2k", "BELUGA"),
+            ("gemini-3.1-flash-lite-image-landscape-2k", "HARBOR_SEAL"),
+            ("gemini-3.0-pro-image-landscape-2k", "GEM_PIX_2"),
+        ]
+        for model_key, expected_upstream in non_nb3_cases:
+            with self.subTest(model=model_key, upstream=expected_upstream):
+                self.assertEqual(MODEL_CONFIG[model_key]["model_name"], expected_upstream)
+                self.assertFalse(bool(MODEL_CONFIG[model_key].get("native_2k")))
+                handler = self._make_handler(PAYGATE_TIER_ONE)
+                chunks = [
+                    chunk
+                    async for chunk in handler.handle_generation(
+                        model_key,
+                        "a mountain",
+                        stream=False,
+                    )
+                ]
+                self.assertEqual(len(chunks), 1)
+                self.assertEqual(
+                    handler.flow_client.generate_image.call_args.kwargs.get("model_name"),
+                    expected_upstream,
+                )
+                self.assertIsNone(
+                    handler.flow_client.generate_image.call_args.kwargs.get("image_resolution")
+                )
+                handler.flow_client.upsample_image.assert_awaited_once()
+                self.assertEqual(
+                    handler.flow_client.upsample_image.call_args.kwargs.get("target_resolution"),
+                    "UPSAMPLE_IMAGE_RESOLUTION_2K",
+                )
+
+    async def test_thinking_low_and_high_default_propagation_and_explicit_override(self):
+        # thinking-low propagates default thinking_level="low"
+        handler_low = self._make_handler(PAYGATE_TIER_ONE)
+        _ = [
             chunk
-            async for chunk in handler.handle_generation(
-                "gemini-3.1-flash-image-landscape-2k",
-                "a mountain",
+            async for chunk in handler_low.handle_generation(
+                "gemini-3.1-flash-image-thinking-low-landscape",
+                "a lighthouse",
                 stream=False,
             )
         ]
-        self.assertEqual(len(chunks), 1)
-        self.assertIsNone(
-            handler.flow_client.generate_image.call_args.kwargs.get("image_resolution")
+        low_kwargs = handler_low.flow_client.generate_image.call_args.kwargs
+        self.assertEqual(low_kwargs["model_name"], "BELUGA_THINKING_MED")
+        self.assertEqual(low_kwargs.get("thinking_level"), "low")
+
+        # thinking-high 2K propagates default thinking_level="high" and uses native 2K
+        handler_high = self._make_handler(PAYGATE_TIER_ONE)
+        _ = [
+            chunk
+            async for chunk in handler_high.handle_generation(
+                "gemini-3.1-flash-image-thinking-high-landscape-2k",
+                "a lighthouse",
+                stream=False,
+            )
+        ]
+        high_kwargs = handler_high.flow_client.generate_image.call_args.kwargs
+        self.assertEqual(high_kwargs["model_name"], "BELUGA_THINKING_MED")
+        self.assertEqual(high_kwargs.get("thinking_level"), "high")
+        self.assertEqual(high_kwargs.get("image_resolution"), "2k")
+        handler_high.flow_client.upsample_image.assert_not_awaited()
+
+        # Explicit thinkingConfig.thinkingLevel overrides the model default
+        override_req = GeminiGenerateContentRequest(
+            contents=[GeminiContent(role="user", parts=[GeminiPart(text="a lighthouse")])],
+            generationConfig=GenerationConfigParam(
+                thinkingConfig=ThinkingConfig(thinkingLevel="HIGH")
+            ),
         )
-        handler.flow_client.upsample_image.assert_awaited_once()
-        self.assertEqual(
-            handler.flow_client.upsample_image.call_args.kwargs.get("target_resolution"),
-            "UPSAMPLE_IMAGE_RESOLUTION_2K",
-        )
+        override_level = extract_generation_extras(override_req)["thinking_level"]
+        self.assertEqual(override_level, "high")
+
+        handler_override = self._make_handler(PAYGATE_TIER_ONE)
+        _ = [
+            chunk
+            async for chunk in handler_override.handle_generation(
+                "gemini-3.1-flash-image-thinking-low-landscape",
+                "a lighthouse",
+                stream=False,
+                thinking_level=override_level,
+            )
+        ]
+        override_kwargs = handler_override.flow_client.generate_image.call_args.kwargs
+        self.assertEqual(override_kwargs["model_name"], "BELUGA_THINKING_MED")
+        self.assertEqual(override_kwargs.get("thinking_level"), "high")
+
+    async def test_nb3_with_reference_images_preserves_medium_thinking_level(self):
+        frontend = DummyFrontendClient()
+        for model_key in (
+            "nano-banana-3",
+            "gemini-3.1-flash-image-thinking-medium-landscape",
+        ):
+            with self.subTest(model=model_key):
+                handler = self._make_handler(PAYGATE_TIER_ONE)
+                _ = [
+                    chunk
+                    async for chunk in handler.handle_generation(
+                        model_key,
+                        "restyle as watercolor",
+                        images=[b"\x89PNG\r\n\x1a\nfake"],
+                        stream=False,
+                    )
+                ]
+                gen_kwargs = handler.flow_client.generate_image.call_args.kwargs
+                self.assertEqual(gen_kwargs["model_name"], "BELUGA_THINKING_MED")
+                self.assertEqual(gen_kwargs.get("thinking_level"), "medium")
+                self.assertEqual(len(gen_kwargs["image_inputs"]), 1)
+
+                # Feed captured kwargs into FlowFrontendMixin to confirm thinking_enum stays 3 (not forced to 4)
+                arg = frontend._build_frontend_image_generation_argument(
+                    project_id="proj-1",
+                    prompt="restyle as watercolor",
+                    model_name=gen_kwargs["model_name"],
+                    aspect_ratio=gen_kwargs["aspect_ratio"],
+                    recaptcha_token="rc",
+                    session_id="SESS",
+                    image_inputs=gen_kwargs["image_inputs"],
+                    thinking_level=gen_kwargs.get("thinking_level"),
+                )
+                self.assertEqual(arg[1][0][14], 3)
 
     async def test_plus_tier_falls_back_to_sprcad_2k_when_native_2k_fails(self):
         handler = self._make_handler(PAYGATE_TIER_ONE)

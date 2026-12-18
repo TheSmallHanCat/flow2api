@@ -136,12 +136,13 @@ class ImageModelCatalogTests(unittest.TestCase):
         )
 
     def test_catalog_only_references_current_image_fields(self):
+        catalog_image_models = {
+            entry["model_name"]
+            for entry in MODEL_CONFIG.values()
+            if entry["type"] == "image"
+        }
         self.assertEqual(
-            {
-                entry["model_name"]
-                for entry in MODEL_CONFIG.values()
-                if entry["type"] == "image"
-            },
+            catalog_image_models,
             {
                 "BELUGA",
                 "BELUGA_THINKING_MED",
@@ -149,6 +150,13 @@ class ImageModelCatalogTests(unittest.TestCase):
                 "GEM_PIX_2",
             },
         )
+        self.assertTrue(
+            catalog_image_models.issubset(FlowClient.CURRENT_IMAGE_MODELS),
+            f"Unknown upstream image models in MODEL_CONFIG: "
+            f"{catalog_image_models - set(FlowClient.CURRENT_IMAGE_MODELS)}",
+        )
+        self.assertNotIn("BELUGA_THINKING_LOW", FlowClient.CURRENT_IMAGE_MODELS)
+        self.assertNotIn("BELUGA_THINKING_HIGH", FlowClient.CURRENT_IMAGE_MODELS)
         for name in (
             "imagen-4.0-generate-preview-landscape",
             "imagen-4.0-generate-preview-portrait",

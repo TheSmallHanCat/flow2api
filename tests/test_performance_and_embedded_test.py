@@ -283,6 +283,48 @@ class EmbeddedTestUiTests(unittest.TestCase):
         self.assertIn("normalizeTestBaseUrl", manage_html)
         self.assertIn("videoMediaId", manage_html)
 
+    def test_test_html_model_categories_i18n_and_fallback_models(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        test_html = (root / "static" / "test.html").read_text(encoding="utf-8")
+        locales = json.loads(
+            (root / "static" / "locales" / "test.json").read_text(encoding="utf-8")
+        )
+
+        categories_match = re.search(
+            r"const MODEL_CATEGORIES\s*=\s*\{(?P<body>.*?)\n\};",
+            test_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(categories_match)
+        categories_body = categories_match.group("body")
+        category_keys = re.findall(
+            r'^\s*"([^"]+)"\s*:',
+            categories_body,
+            re.MULTILINE,
+        )
+        self.assertTrue(category_keys)
+        for lang in ("zh-CN", "en"):
+            for key in category_keys:
+                self.assertIn(
+                    key,
+                    locales[lang],
+                    f"Missing {lang} translation for MODEL_CATEGORIES key: {key}",
+                )
+
+        # NB3 sidebar filter must stay scoped to nano-banana-3 (not all nano-banana-* aliases)
+        self.assertNotIn('startsWith("nano-banana-")', categories_body)
+        self.assertIn('"nano-banana-3"', categories_body)
+
+        fallback_match = re.search(
+            r"const FALLBACK_MODELS\s*=\s*\{(?P<body>.*?)\n\};",
+            test_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fallback_match)
+        self.assertIn('"nano-banana-3":', fallback_match.group("body"))
+
 
 class RegressionBugAuditTests(unittest.IsolatedAsyncioTestCase):
     async def test_captcha_solver_ua_rebuilds_matching_client_hints(self):

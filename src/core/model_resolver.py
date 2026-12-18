@@ -29,7 +29,7 @@ IMAGE_BASE_MODELS = {
     "nano-banana-3": "gemini-3.1-flash-image-thinking-medium",
     "gemini-3.1-flash-lite-image": "gemini-3.1-flash-lite-image",
     "nano-banana-2-lite": "gemini-3.1-flash-lite-image",
-    # Thinking variants (BELUGA_THINKING_LOW / MED / HIGH)
+    # Thinking variants (BELUGA_THINKING_MED + thinking_level enum)
     "gemini-3.1-flash-image-thinking-low": "gemini-3.1-flash-image-thinking-low",
     "gemini-3.1-flash-image-thinking-medium": "gemini-3.1-flash-image-thinking-medium",
     "gemini-3.1-flash-image-thinking-high": "gemini-3.1-flash-image-thinking-high",

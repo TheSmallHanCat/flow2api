@@ -206,7 +206,7 @@ function classifyModel(modelId) {
 
 // Model categories for sidebar
 const MODEL_CATEGORIES = {
-  "Nano Banana 3 图片": { filter: m => normalizeModelId(m).startsWith("nano-banana-") },
+  "Nano Banana 3 图片": { filter: m => normalizeModelId(m) === "nano-banana-3" || normalizeModelId(m).startsWith("nano-banana-3-") },
   "Gemini 3.1 Flash 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-image") },
   "Nano Banana 2 Lite 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-lite-image") },
   "Gemini 3.0 Pro 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.0-pro-image") },
@@ -219,6 +219,7 @@ const MODEL_CATEGORIES = {
 };
 
 const FALLBACK_MODELS = {
+  "nano-banana-3": "Nano Banana 3 (thinking medium) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
   "gemini-3.1-flash-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
   "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
   "gemini-3.0-pro-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",

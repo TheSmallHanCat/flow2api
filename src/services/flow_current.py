@@ -40,9 +40,7 @@ class CurrentFlowClientMixin:
     CURRENT_IMAGE_MODELS = frozenset(
         {
             "BELUGA",
-            "BELUGA_THINKING_LOW",
             "BELUGA_THINKING_MED",
-            "BELUGA_THINKING_HIGH",
             "BELUGA_VERTEX",
             "HARBOR_SEAL",
             "GEM_PIX_2",
