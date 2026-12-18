@@ -2143,9 +2143,13 @@ class GenerationHandler:
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
                     if token:
+                        quarantined = False
                         if self._should_count_token_error(error_msg):
-                            await self._maybe_quarantine_expired_token(token, error_msg)
-                        await self.token_manager.record_error(token.id)
+                            quarantined = await self._maybe_quarantine_expired_token(
+                                token, error_msg
+                            )
+                        if not quarantined:
+                            await self.token_manager.record_error(token.id)
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
                     perf_trace["status"] = "failed"
@@ -2312,8 +2316,11 @@ class GenerationHandler:
                         )
                 if token:
                     if self._should_count_token_error(e):
-                        await self._maybe_quarantine_expired_token(token, e)
-                        await self.token_manager.record_error(token.id)
+                        quarantined = await self._maybe_quarantine_expired_token(
+                            token, e
+                        )
+                        if not quarantined:
+                            await self.token_manager.record_error(token.id)
                     else:
                         debug_logger.log_info(
                             f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(e)[:200]}"
@@ -2392,25 +2399,32 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
-    async def _maybe_quarantine_expired_token(self, token: Any, error: Any) -> None:
+    async def _maybe_quarantine_expired_token(self, token: Any, error: Any) -> bool:
         """Quarantine a token immediately when a live request hits a fatal session auth error."""
         if not token or not is_fatal_session_auth_error(error):
-            return
+            return False
         quarantine_fn = getattr(self.token_manager, "quarantine_expired_token", None)
         if not inspect.iscoroutinefunction(quarantine_fn):
-            return
+            return False
         try:
-            params = inspect.signature(quarantine_fn).parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "expected_cookies" in params:
-            await quarantine_fn(
-                token.id,
-                str(error),
-                expected_cookies=getattr(token, "google_cookies", None),
+            try:
+                params = inspect.signature(quarantine_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "expected_cookies" in params:
+                return bool(
+                    await quarantine_fn(
+                        token.id,
+                        str(error),
+                        expected_cookies=getattr(token, "google_cookies", None),
+                    )
+                )
+            return bool(await quarantine_fn(token.id, str(error)))
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[SESSION_QUARANTINE] Token {getattr(token, 'id', '?')} 隔离失败（已忽略）: {exc}"
             )
-        else:
-            await quarantine_fn(token.id, str(error))
+            return False
 
     def _should_count_token_error(self, error: Exception) -> bool:
         """判断失败是否应计入 token 连续错误。

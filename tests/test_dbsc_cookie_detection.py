@@ -1088,6 +1088,60 @@ class TokenManagerDbscWarningTests(unittest.IsolatedAsyncioTestCase):
         for secret in ALL_SECRETS:
             self.assertNotIn(secret, "\n".join(warnings))
 
+    async def test_persist_rotated_cookies_deduplicates_dbsc_warnings_and_clears_on_clean_replacement(
+        self,
+    ):
+        clean_cookies = json.dumps(_make_cookie_list(include_dbsc=False))
+        dbsc_v1 = json.dumps(_make_cookie_list(include_dbsc=True, sidcc=SECRET_SIDCC_OLD))
+        # Same DBSC session cookies, only non-DBSC SIDCC rotated on next request
+        dbsc_v1_rotated = json.dumps(
+            _make_cookie_list(include_dbsc=True, sidcc=SECRET_SIDCC_NEW)
+        )
+        # Brand new DBSC session (different DBSC cookie values)
+        dbsc_v2 = dbsc_v1_rotated.replace(SECRET_1PSIDRTS, "new-dbsc-1psidrts-val")
+
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-dedup",
+                at="flow-frontend-cookie",
+                email=EMAIL,
+                google_cookies=clean_cookies,
+                login_account=EMAIL,
+            )
+        )
+        token = await self.db.get_token(token_id)
+
+        with patch("src.services.token_manager.debug_logger.log_warning") as log_warning:
+            # 1. First detection of DBSC session warns once
+            self.flow.get_updated_flow_cookies.side_effect = lambda _orig: dbsc_v1
+            self.assertEqual(await self.manager.persist_rotated_cookies(token), dbsc_v1)
+            self.assertEqual(log_warning.call_count, 1)
+
+            # 2. Subsequent rotation of non-DBSC cookies with same DBSC session does NOT spam
+            self.flow.get_updated_flow_cookies.side_effect = lambda _orig: dbsc_v1_rotated
+            self.assertEqual(
+                await self.manager.persist_rotated_cookies(token), dbsc_v1_rotated
+            )
+            self.assertEqual(log_warning.call_count, 1)
+
+            # 3. Importing a different DBSC cookie set warns once for the new digest
+            await self.manager.update_token(token_id, google_cookies=dbsc_v2)
+            self.assertEqual(log_warning.call_count, 2)
+
+            # 4. Replacing with clean non-DBSC cookies clears the tracked digest without warning
+            await self.manager.update_token(token_id, google_cookies=clean_cookies)
+            self.assertEqual(log_warning.call_count, 2)
+            self.assertNotIn(token_id, self.manager._dbsc_warned_digests)
+
+            # 5. If DBSC cookies later reappear after clean replacement, it warns once again
+            token = await self.db.get_token(token_id)
+            self.flow.get_updated_flow_cookies.side_effect = lambda _orig: dbsc_v1
+            self.assertEqual(await self.manager.persist_rotated_cookies(token), dbsc_v1)
+            self.assertEqual(log_warning.call_count, 3)
+
+        await self.manager.delete_token(token_id)
+        self.assertNotIn(token_id, self.manager._dbsc_warned_digests)
+
 
 if __name__ == "__main__":
     unittest.main()

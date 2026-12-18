@@ -83,14 +83,12 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
     def test_is_fatal_session_auth_error_classification(self):
         fatal_cases = [
             "ValueError: Flow 页面未返回已登录账号，请重新同步 Google Cookies",
-            "请重新同步 Google Cookies",
             "Flow Cookie 已失效或不完整，页面已跳转到 Google 登录",
-            "Flow 登录认证失败",
+            "Flow 登录认证失败：Google Cookie 已失效、不完整，或来自不同账号",
+            "Flow 登录认证失败：登录态被重定向",
             "Google Cookie 已失效",
+            "Flow Cookie 验证失败: HTTP 401",
             "cookie_expired",
-            "RPC failed: UNAUTHENTICATED",
-            "rpc=nzlxg, code=401",
-            "HTTP Error 401: Unauthorized",
         ]
         for case in fatal_cases:
             with self.subTest(fatal=case):
@@ -99,6 +97,14 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         non_fatal_cases = [
             "",
             None,
+            "HTTP Error 401: Unauthorized",
+            "check_video_status failed: HTTP Error 401",
+            "RPC failed: UNAUTHENTICATED",
+            "rpc=nzlxg, code=401",
+            "Flow 登录已失效，请重新同步 Google Cookies",
+            "请重新同步 Google Cookies",
+            "Flow Cookie 验证失败: HTTP 502",
+            "Flow Cookie 验证失败: HTTP 429",
             "curl: (56) CONNECT tunnel failed, response 503",
             "TimeoutError: read timed out",
             "HTTP Error 500: Internal Server Error",
@@ -158,7 +164,7 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.manager._mark_at_valid(token_id)
 
         await self.manager._record_cookie_refresh_failure(
-            stale_snapshot, "HTTP Error 401: UNAUTHENTICATED"
+            stale_snapshot, "Flow Cookie 已失效或不完整，页面已跳转到 Google 登录"
         )
 
         current = await self.db.get_token(token_id)
@@ -240,6 +246,251 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rescued.google_cookies, FRESH_COOKIES)
         self.assertEqual(rescued.last_st_refresh_result, "success")
 
+    async def test_atomic_restore_cookie_expired_quarantine_sql_cases(self):
+        # (a) Restores is_active=1 and clears ban_reason/banned_at for cookie_expired
+        expired_id = await self.db.add_token(
+            Token(
+                st="frontend-sql-a",
+                at="flow-frontend-cookie",
+                email="sql-a@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+            )
+        )
+        await self.db.update_token(
+            expired_id,
+            is_active=False,
+            ban_reason="cookie_expired",
+            banned_at=datetime.now(timezone.utc),
+        )
+        before_a = await self.db.get_token(expired_id)
+        self.assertFalse(before_a.is_active)
+        self.assertEqual(before_a.ban_reason, "cookie_expired")
+        self.assertIsNotNone(before_a.banned_at)
+
+        ok = await self.db.update_token_if_cookie_matches(
+            expired_id,
+            VALID_COOKIES,
+            restore_cookie_expired_quarantine=True,
+            google_cookies=FRESH_COOKIES,
+            last_st_refresh_result="success",
+        )
+        self.assertTrue(ok)
+        row_a = await self.db.get_token(expired_id)
+        self.assertTrue(row_a.is_active)
+        self.assertIsNone(row_a.ban_reason)
+        self.assertIsNone(row_a.banned_at)
+        self.assertEqual(row_a.google_cookies, FRESH_COOKIES)
+
+        # (b) Does NOT overwrite 429_rate_limit ban
+        rate_ban_at = datetime.now(timezone.utc)
+        rate_id = await self.db.add_token(
+            Token(
+                st="frontend-sql-b",
+                at="flow-frontend-cookie",
+                email="sql-b@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+            )
+        )
+        await self.db.update_token(
+            rate_id,
+            is_active=False,
+            ban_reason="429_rate_limit",
+            banned_at=rate_ban_at,
+        )
+        ok = await self.db.update_token_if_cookie_matches(
+            rate_id,
+            VALID_COOKIES,
+            restore_cookie_expired_quarantine=True,
+            google_cookies=FRESH_COOKIES,
+            last_st_refresh_result="success",
+        )
+        self.assertTrue(ok)
+        row_b = await self.db.get_token(rate_id)
+        self.assertFalse(row_b.is_active)
+        self.assertEqual(row_b.ban_reason, "429_rate_limit")
+        self.assertIsNotNone(row_b.banned_at)
+        self.assertEqual(row_b.google_cookies, FRESH_COOKIES)
+
+        # (c) Does NOT overwrite manual admin disable (is_active=0, ban_reason=NULL)
+        manual_id = await self.db.add_token(
+            Token(
+                st="frontend-sql-c",
+                at="flow-frontend-cookie",
+                email="sql-c@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=False,
+            )
+        )
+        ok = await self.db.update_token_if_cookie_matches(
+            manual_id,
+            VALID_COOKIES,
+            restore_cookie_expired_quarantine=True,
+            google_cookies=FRESH_COOKIES,
+            last_st_refresh_result="success",
+        )
+        self.assertTrue(ok)
+        row_c = await self.db.get_token(manual_id)
+        self.assertFalse(row_c.is_active)
+        self.assertIsNone(row_c.ban_reason)
+        self.assertIsNone(row_c.banned_at)
+        self.assertEqual(row_c.google_cookies, FRESH_COOKIES)
+
+        # (d) Rejects combining restore_cookie_expired_quarantine with explicit ban/active kwargs
+        with self.assertRaises(ValueError):
+            await self.db.update_token_if_cookie_matches(
+                manual_id,
+                FRESH_COOKIES,
+                restore_cookie_expired_quarantine=True,
+                is_active=True,
+            )
+
+    async def test_browser_fallback_atomic_restore_handles_concurrent_state_changes(self):
+        # Case 1: Concurrent 429 ban during 45s browser fallback must NOT be overwritten
+        rate_token_id = await self.db.add_token(
+            Token(
+                st="frontend-race-429",
+                at="flow-frontend-cookie",
+                at_expires=datetime.now(timezone.utc) + timedelta(minutes=30),
+                email="acct@example.com",
+                login_account="acct@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+            )
+        )
+        rate_token = await self.db.get_token(rate_token_id)
+
+        async def _browser_with_concurrent_429(*args, **kwargs):
+            await self.manager.ban_token_for_429(rate_token_id)
+            return {"google_cookies": FRESH_COOKIES, "email": "acct@example.com"}
+
+        browser = MagicMock()
+        browser.refresh_google_cookies = AsyncMock(side_effect=_browser_with_concurrent_429)
+        with (
+            patch(
+                "src.services.protocol_login.protocol_loginer.login",
+                AsyncMock(
+                    return_value={
+                        "success": False,
+                        "error": "Flow Cookie 已失效或不完整，页面已跳转到 Google 登录",
+                    }
+                ),
+            ),
+            patch("src.services.token_manager.config") as mock_config,
+            patch.object(
+                BrowserCaptchaService, "get_instance", AsyncMock(return_value=browser)
+            ),
+        ):
+            mock_config.captcha_method = "browser"
+            new_st = await self.manager._try_refresh_st(rate_token_id, rate_token)
+
+        self.assertIsNotNone(new_st)
+        after_429 = await self.db.get_token(rate_token_id)
+        self.assertFalse(after_429.is_active)
+        self.assertEqual(after_429.ban_reason, "429_rate_limit")
+        self.assertIsNotNone(after_429.banned_at)
+        self.assertEqual(after_429.google_cookies, FRESH_COOKIES)
+
+        # Case 2: Concurrent manual admin disable during fallback must NOT be overwritten
+        await self.db.delete_token(rate_token_id)
+        manual_token_id = await self.db.add_token(
+            Token(
+                st="frontend-race-manual",
+                at="flow-frontend-cookie",
+                at_expires=datetime.now(timezone.utc) + timedelta(minutes=30),
+                email="acct@example.com",
+                login_account="acct@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+            )
+        )
+        manual_token = await self.db.get_token(manual_token_id)
+
+        async def _browser_with_concurrent_manual_disable(*args, **kwargs):
+            await self.db.update_token(
+                manual_token_id, is_active=False, ban_reason=None, banned_at=None
+            )
+            return {"google_cookies": FRESH_COOKIES, "email": "acct@example.com"}
+
+        browser.refresh_google_cookies = AsyncMock(
+            side_effect=_browser_with_concurrent_manual_disable
+        )
+        with (
+            patch(
+                "src.services.protocol_login.protocol_loginer.login",
+                AsyncMock(
+                    return_value={
+                        "success": False,
+                        "error": "TimeoutError: read timed out",
+                    }
+                ),
+            ),
+            patch("src.services.token_manager.config") as mock_config,
+            patch.object(
+                BrowserCaptchaService, "get_instance", AsyncMock(return_value=browser)
+            ),
+        ):
+            mock_config.captcha_method = "browser"
+            new_st = await self.manager._try_refresh_st(manual_token_id, manual_token)
+
+        self.assertIsNotNone(new_st)
+        after_manual = await self.db.get_token(manual_token_id)
+        self.assertFalse(after_manual.is_active)
+        self.assertIsNone(after_manual.ban_reason)
+        self.assertEqual(after_manual.google_cookies, FRESH_COOKIES)
+
+        # Case 3: Concurrent live cookie_expired quarantine during fallback IS atomically restored
+        await self.db.delete_token(manual_token_id)
+        live_token_id = await self.db.add_token(
+            Token(
+                st="frontend-race-live",
+                at="flow-frontend-cookie",
+                at_expires=datetime.now(timezone.utc) + timedelta(minutes=30),
+                email="acct@example.com",
+                login_account="acct@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+            )
+        )
+        live_token = await self.db.get_token(live_token_id)
+
+        async def _browser_with_concurrent_live_quarantine(*args, **kwargs):
+            await self.manager.quarantine_expired_token(
+                live_token_id,
+                "Flow 登录认证失败：Google Cookie 已失效",
+                expected_cookies=VALID_COOKIES,
+            )
+            return {"google_cookies": FRESH_COOKIES, "email": "acct@example.com"}
+
+        browser.refresh_google_cookies = AsyncMock(
+            side_effect=_browser_with_concurrent_live_quarantine
+        )
+        with (
+            patch(
+                "src.services.protocol_login.protocol_loginer.login",
+                AsyncMock(
+                    return_value={
+                        "success": False,
+                        "error": "TimeoutError: read timed out",
+                    }
+                ),
+            ),
+            patch("src.services.token_manager.config") as mock_config,
+            patch.object(
+                BrowserCaptchaService, "get_instance", AsyncMock(return_value=browser)
+            ),
+        ):
+            mock_config.captcha_method = "browser"
+            new_st = await self.manager._try_refresh_st(live_token_id, live_token)
+
+        self.assertIsNotNone(new_st)
+        after_live = await self.db.get_token(live_token_id)
+        self.assertTrue(after_live.is_active)
+        self.assertIsNone(after_live.ban_reason)
+        self.assertIsNone(after_live.banned_at)
+        self.assertEqual(after_live.google_cookies, FRESH_COOKIES)
+
     async def test_quarantine_expired_token_respects_cas_and_fallback(self):
         self.assertFalse(await self.manager.quarantine_expired_token(99999, "401"))
 
@@ -259,7 +510,9 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         await self.db.update_token(token_id, google_cookies=FRESH_COOKIES)
         self.assertFalse(
             await self.manager.quarantine_expired_token(
-                token_id, "HTTP Error 401", expected_cookies=VALID_COOKIES
+                token_id,
+                "Flow 登录认证失败：Google Cookie 已失效",
+                expected_cookies=VALID_COOKIES,
             )
         )
         still_active = await self.db.get_token(token_id)
@@ -269,7 +522,9 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         # Matching cookies quarantine cleanly
         self.assertTrue(
             await self.manager.quarantine_expired_token(
-                token_id, "HTTP Error 401", expected_cookies=FRESH_COOKIES
+                token_id,
+                "Flow 登录认证失败：Google Cookie 已失效",
+                expected_cookies=FRESH_COOKIES,
             )
         )
         quarantined = await self.db.get_token(token_id)
@@ -279,7 +534,7 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(quarantined.banned_at)
         self.assertFalse(self.manager._has_recent_at_validation(token_id))
 
-        # Legacy token without google_cookies falls back to update_token
+        # Legacy token without google_cookies is NEVER quarantined as cookie_expired
         legacy_id = await self.db.add_token(
             Token(
                 st="legacy-st-only",
@@ -290,13 +545,15 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
                 is_active=True,
             )
         )
-        self.assertTrue(
-            await self.manager.quarantine_expired_token(legacy_id, "UNAUTHENTICATED")
+        self.assertFalse(
+            await self.manager.quarantine_expired_token(
+                legacy_id, "Flow 登录认证失败：Google Cookie 已失效"
+            )
         )
         legacy = await self.db.get_token(legacy_id)
-        self.assertFalse(legacy.is_active)
-        self.assertIsNone(legacy.at_expires)
-        self.assertEqual(legacy.ban_reason, "cookie_expired")
+        self.assertTrue(legacy.is_active)
+        self.assertIsNotNone(legacy.at_expires)
+        self.assertIsNone(legacy.ban_reason)
 
     async def test_update_token_fresh_cookies_clears_ban_and_resets_errors(self):
         token_id = await self.db.add_token(
@@ -306,11 +563,19 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
                 at_expires=None,
                 email="expired@example.com",
                 google_cookies=VALID_COOKIES,
-                is_active=False,
-                ban_reason="cookie_expired",
-                banned_at=datetime.now(timezone.utc),
+                is_active=True,
             )
         )
+        await self.db.update_token(
+            token_id,
+            is_active=False,
+            ban_reason="cookie_expired",
+            banned_at=datetime.now(timezone.utc),
+        )
+        before = await self.db.get_token(token_id)
+        self.assertEqual(before.ban_reason, "cookie_expired")
+        self.assertIsNotNone(before.banned_at)
+
         await self.db.increment_error_count(token_id)
         await self.db.increment_error_count(token_id)
         stats_before = await self.db.get_token_stats(token_id)
@@ -331,7 +596,7 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.google_cookies, FRESH_COOKIES)
 
         stats_after = await self.db.get_token_stats(token_id)
-        self.assertEqual(stats_after.error_count, 0)
+        self.assertEqual(stats_after.error_count, 2)
         self.assertEqual(stats_after.consecutive_error_count, 0)
 
     async def test_update_token_without_auto_enable_still_clears_ban_and_resets_errors(
@@ -344,10 +609,14 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
                 at_expires=None,
                 email="expired2@example.com",
                 google_cookies=VALID_COOKIES,
-                is_active=False,
-                ban_reason="cookie_expired",
-                banned_at=datetime.now(timezone.utc),
+                is_active=True,
             )
+        )
+        await self.db.update_token(
+            token_id,
+            is_active=False,
+            ban_reason="cookie_expired",
+            banned_at=datetime.now(timezone.utc),
         )
         await self.db.increment_error_count(token_id)
 
@@ -362,10 +631,81 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(updated.ban_reason)
         self.assertIsNone(updated.banned_at)
         stats_after = await self.db.get_token_stats(token_id)
-        self.assertEqual(stats_after.error_count, 0)
+        self.assertEqual(stats_after.error_count, 1)
         self.assertEqual(stats_after.consecutive_error_count, 0)
 
-    async def test_update_token_tolerates_mock_db_without_reset_token_errors(self):
+    async def test_update_token_unchanged_cookies_does_not_clear_quarantine_or_reset_errors(
+        self,
+    ):
+        banned_at = datetime.now(timezone.utc)
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-unchanged",
+                at="flow-frontend-cookie",
+                at_expires=None,
+                email="unchanged@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+            )
+        )
+        await self.db.update_token(
+            token_id,
+            is_active=False,
+            ban_reason="cookie_expired",
+            banned_at=banned_at,
+        )
+        await self.db.increment_error_count(token_id)
+        await self.db.increment_error_count(token_id)
+
+        # Simulated PUT edit re-submitting unchanged st/at/google_cookies + new remark/at_expires
+        await self.manager.update_token(
+            token_id=token_id,
+            st="frontend-unchanged",
+            at="flow-frontend-cookie",
+            at_expires=datetime.now(timezone.utc) + timedelta(minutes=55),
+            google_cookies=VALID_COOKIES,
+            remark="edited-remark",
+        )
+
+        updated = await self.db.get_token(token_id)
+        self.assertEqual(updated.remark, "edited-remark")
+        self.assertFalse(updated.is_active)
+        self.assertEqual(updated.ban_reason, "cookie_expired")
+        self.assertIsNotNone(updated.banned_at)
+        stats = await self.db.get_token_stats(token_id)
+        self.assertEqual(stats.error_count, 2)
+        self.assertEqual(stats.consecutive_error_count, 2)
+
+        # Unrelated edit with google_cookies=None on a non-cookie ban also leaves ban intact
+        manual_ban_id = await self.db.add_token(
+            Token(
+                st="frontend-custom-ban",
+                at="flow-frontend-cookie",
+                at_expires=datetime.now(timezone.utc) + timedelta(minutes=55),
+                email="custom-ban@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+            )
+        )
+        await self.db.update_token(
+            manual_ban_id,
+            is_active=False,
+            ban_reason="manual_review",
+            banned_at=banned_at,
+        )
+        await self.manager.update_token(
+            token_id=manual_ban_id,
+            st="frontend-custom-ban",
+            at="flow-frontend-cookie",
+            at_expires=datetime.now(timezone.utc) + timedelta(minutes=55),
+            remark="still-banned",
+        )
+        still_banned = await self.db.get_token(manual_ban_id)
+        self.assertFalse(still_banned.is_active)
+        self.assertEqual(still_banned.ban_reason, "manual_review")
+        self.assertIsNotNone(still_banned.banned_at)
+
+    async def test_update_token_calls_reset_error_count_on_cookie_change(self):
         mock_db = SimpleNamespace(
             get_token=AsyncMock(
                 return_value=Token(
@@ -435,12 +775,12 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         token = await self.db.get_token(token_id)
         handler = await self._make_generation_handler(token)
 
-        async def _raise_401(*args, **kwargs):
+        async def _raise_fatal(*args, **kwargs):
             if False:
                 yield ""
-            raise RuntimeError("HTTP Error 401: UNAUTHENTICATED")
+            raise RuntimeError("Flow 登录认证失败：Google Cookie 已失效、不完整，或登录态被重定向")
 
-        handler._handle_image_generation = _raise_401
+        handler._handle_image_generation = _raise_fatal
 
         chunks = [
             chunk
@@ -455,7 +795,7 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(quarantined.at_expires)
         self.assertEqual(quarantined.ban_reason, "cookie_expired")
         self.assertIsNotNone(quarantined.banned_at)
-        self.manager.record_error.assert_awaited_once_with(token_id)
+        self.manager.record_error.assert_not_awaited()
 
     async def test_generation_handler_quarantines_on_unsuccessful_fatal_auth_result(
         self,
@@ -497,8 +837,49 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(quarantined.is_active)
         self.assertIsNone(quarantined.at_expires)
         self.assertEqual(quarantined.ban_reason, "cookie_expired")
+        self.manager.record_error.assert_not_awaited()
 
-    async def test_generation_handler_skips_quarantine_for_non_token_and_transient_errors(
+    async def test_generation_handler_swallows_quarantine_db_error_safely(self):
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-db-err",
+                at="flow-frontend-cookie",
+                at_expires=datetime.now(timezone.utc) + timedelta(minutes=40),
+                email="dberr@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+                current_project_id="proj-live",
+            )
+        )
+        token = await self.db.get_token(token_id)
+        handler = await self._make_generation_handler(token)
+        self.manager.quarantine_expired_token = AsyncMock(
+            side_effect=RuntimeError("database is locked")
+        )
+
+        async def _raise_fatal(*args, **kwargs):
+            if False:
+                yield ""
+            raise RuntimeError("Flow 登录认证失败：Google Cookie 已失效")
+
+        handler._handle_image_generation = _raise_fatal
+
+        with patch("src.services.generation_handler.debug_logger.log_warning") as log_warning:
+            chunks = [
+                chunk
+                async for chunk in handler.handle_generation(
+                    "gemini-3.1-flash-image-landscape", "a ceramic mug", stream=False
+                )
+            ]
+
+        self.assertEqual(len(chunks), 1)
+        handler._log_request.assert_awaited()
+        self.manager.record_error.assert_awaited_once_with(token_id)
+        self.assertTrue(
+            any("database is locked" in call.args[0] for call in log_warning.call_args_list)
+        )
+
+    async def test_generation_handler_skips_quarantine_for_at_401_and_non_token_errors(
         self,
     ):
         token_id = await self.db.add_token(
@@ -517,6 +898,8 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
 
         for err_msg, expect_record_error in (
             ("yescaptcha HTTP Error 401: invalid API key", False),
+            ("check_video_status failed: HTTP Error 401", True),
+            ("Flow 登录已失效，请重新同步 Google Cookies", True),
             ("HTTP Error 500: Internal Server Error", True),
         ):
             with self.subTest(error=err_msg):
