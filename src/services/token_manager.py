@@ -84,6 +84,32 @@ class TokenManager:
         latest = getter(original) if callable(getter) else None
         return latest if isinstance(latest, str) else (original or "")
 
+    def _warn_if_dbsc_cookies(
+        self,
+        cookies: Optional[str],
+        *,
+        context: str,
+        token_id: Optional[int] = None,
+        email: Optional[str] = None,
+    ) -> List[str]:
+        from .browser_cookie_utils import detect_dbsc_bound_session_cookies
+
+        dbsc_cookies = detect_dbsc_bound_session_cookies(cookies)
+        if not dbsc_cookies:
+            return []
+        target_parts: List[str] = []
+        if token_id is not None:
+            target_parts.append(f"Token {token_id}")
+        if email:
+            target_parts.append(str(email).strip())
+        target = f" ({', '.join(target_parts)})" if target_parts else ""
+        debug_logger.log_warning(
+            f"[{context}]{target}: 检测到 Google DBSC 设备绑定会话 Cookie ({', '.join(dbsc_cookies)})，"
+            "会话可能在约 2 小时后失效（RotateCookies 无法轮换 __Secure-1PSIDTS）；"
+            "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
+        )
+        return dbsc_cookies
+
     def _normalize_refresh_interval(self, value: Optional[int]) -> int:
         try:
             return max(1, int(value if value is not None else 30))
@@ -573,6 +599,12 @@ class TokenManager:
         debug_logger.log_info(
             f"[ADD_TOKEN] Token added successfully (ID: {token_id}, Email: {email}, pooled_projects={len(pooled_projects)})"
         )
+        self._warn_if_dbsc_cookies(
+            token.google_cookies,
+            context="ADD_TOKEN",
+            token_id=token_id,
+            email=email,
+        )
         return token
 
     async def update_token(
@@ -693,6 +725,13 @@ class TokenManager:
             if google_cookies is not None:
                 self._clear_refresh_failure_backoff(token_id)
             await self.db.update_token(token_id, **update_fields)
+            if google_cookies is not None:
+                self._warn_if_dbsc_cookies(
+                    update_fields["google_cookies"],
+                    context="UPDATE_TOKEN",
+                    token_id=token_id,
+                    email=update_fields.get("email") or (token.email if token else None),
+                )
 
     # ========== AT自动刷新逻辑 (核心) ==========
 
@@ -1191,6 +1230,12 @@ class TokenManager:
         self._last_at_refresh_error.pop(token_id, None)
         record_token_refresh("st", "success")
         debug_logger.log_info(f"[COOKIE_REFRESH] Token {token_id}: Cookie 刷新并验证成功")
+        self._warn_if_dbsc_cookies(
+            cookies,
+            context="COOKIE_REFRESH",
+            token_id=token_id,
+            email=observed_raw,
+        )
         return new_st
 
     async def _record_cookie_refresh_failure(self, token: Token, error: str) -> None:
