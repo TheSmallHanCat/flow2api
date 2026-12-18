@@ -1643,6 +1643,80 @@ class GenerationHandler:
             flow_client=flow_client,
         )
 
+    @staticmethod
+    def _cache_video_media_origin(
+        media_id: str, token_id: Optional[int], project_id: str
+    ) -> None:
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+        _VIDEO_MEDIA_ORIGINS.pop(normalized_media_id, None)
+        while len(_VIDEO_MEDIA_ORIGINS) >= _VIDEO_MEDIA_ORIGINS_MAX:
+            oldest_key = next(iter(_VIDEO_MEDIA_ORIGINS))
+            _VIDEO_MEDIA_ORIGINS.pop(oldest_key, None)
+        _VIDEO_MEDIA_ORIGINS[normalized_media_id] = (token_id, normalized_project_id)
+
+    async def _get_video_media_origin(
+        self, media_id: Optional[str]
+    ) -> Optional[Tuple[Optional[int], str]]:
+        normalized_media_id = str(media_id or "").strip()
+        if not normalized_media_id:
+            return None
+
+        cached = _VIDEO_MEDIA_ORIGINS.get(normalized_media_id)
+        if cached is not None:
+            return cached
+
+        db = getattr(self, "db", None)
+        getter = getattr(db, "get_video_media_origin", None)
+        if not callable(getter):
+            return None
+
+        try:
+            origin = await getter(normalized_media_id)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[VIDEO_ORIGIN] Failed to load origin for {normalized_media_id}: {exc}"
+            )
+            return None
+
+        if origin is not None:
+            self._cache_video_media_origin(normalized_media_id, origin[0], origin[1])
+        return origin
+
+    async def _record_video_media_origin(
+        self,
+        media_id: Optional[str],
+        token_id: Optional[int],
+        project_id: Optional[str],
+    ) -> None:
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+
+        self._cache_video_media_origin(
+            normalized_media_id, token_id, normalized_project_id
+        )
+
+        db = getattr(self, "db", None)
+        upserter = getattr(db, "upsert_video_media_origin", None)
+        if not callable(upserter):
+            return
+
+        try:
+            await upserter(
+                normalized_media_id,
+                token_id,
+                normalized_project_id,
+                max_entries=_VIDEO_MEDIA_ORIGINS_MAX,
+            )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[VIDEO_ORIGIN] Failed to persist origin for {normalized_media_id}: {exc}"
+            )
+
     def _create_generation_result(self) -> Dict[str, Any]:
         """????????????????"""
         return dict(success=False, error_message=None, error_emitted=False)
@@ -1919,7 +1993,7 @@ class GenerationHandler:
                 )
             else:
                 extend_origin = (
-                    _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
+                    await self._get_video_media_origin(video_media_id)
                     if video_media_id and model_config.get("video_type") == "extend"
                     else None
                 )
@@ -2034,7 +2108,7 @@ class GenerationHandler:
                 ensure_project_started_at = time.time()
                 project_id = await self.token_manager.ensure_project_exists(token.id)
                 if video_media_id and model_config.get("video_type") == "extend":
-                    extend_origin = _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
+                    extend_origin = await self._get_video_media_origin(video_media_id)
                     if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):
                         project_id = extend_origin[1] or project_id
                 perf_trace["ensure_project_ms"] = int(
@@ -3976,9 +4050,8 @@ class GenerationHandler:
 
                     # 存储URL用于日志记录
                     if video_media_id:
-                        if len(_VIDEO_MEDIA_ORIGINS) >= _VIDEO_MEDIA_ORIGINS_MAX:
-                            _VIDEO_MEDIA_ORIGINS.clear()
-                        _VIDEO_MEDIA_ORIGINS[str(video_media_id)] = (
+                        await self._record_video_media_origin(
+                            video_media_id,
                             getattr(token, "id", None),
                             project_id,
                         )

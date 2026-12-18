@@ -5,6 +5,7 @@ import aiosqlite
 import json
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Optional, List, Dict, Any, Tuple
@@ -1182,8 +1183,20 @@ class Database:
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS video_media_origins (
+                    media_id TEXT PRIMARY KEY,
+                    token_id INTEGER,
+                    project_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+            """)
+
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at ON video_media_origins(updated_at)"
+            )
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_project_id ON projects(project_id)"
@@ -1691,6 +1704,74 @@ class Database:
                 query = f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?"
                 await db.execute(query, params)
                 await db.commit()
+
+    # Video media origin persistence (keeps video_media_id -> (token_id, project_id) across restarts)
+    async def upsert_video_media_origin(
+        self,
+        media_id: str,
+        token_id: Optional[int],
+        project_id: str,
+        max_entries: int = 5000,
+    ) -> None:
+        """Persist origin (token_id, project_id) for a generated video media ID."""
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+
+        now = time.time()
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO video_media_origins (media_id, token_id, project_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    token_id = excluded.token_id,
+                    project_id = excluded.project_id,
+                    updated_at = excluded.updated_at
+                """,
+                (normalized_media_id, token_id, normalized_project_id, now),
+            )
+            if max_entries and max_entries > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM video_media_origins")
+                row = await cursor.fetchone()
+                total_rows = int(row[0]) if row else 0
+                if total_rows > max_entries:
+                    await db.execute(
+                        """
+                        DELETE FROM video_media_origins
+                        WHERE media_id NOT IN (
+                            SELECT media_id
+                            FROM video_media_origins
+                            ORDER BY updated_at DESC, media_id DESC
+                            LIMIT ?
+                        )
+                        """,
+                        (max_entries,),
+                    )
+            await db.commit()
+
+    async def get_video_media_origin(
+        self, media_id: str
+    ) -> Optional[Tuple[Optional[int], str]]:
+        """Look up persisted (token_id, project_id) for a video media ID."""
+        normalized_media_id = str(media_id or "").strip()
+        if not normalized_media_id:
+            return None
+
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT token_id, project_id FROM video_media_origins WHERE media_id = ?",
+                (normalized_media_id,),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            project_id = str(row[1] or "").strip()
+            if not project_id:
+                return None
+            token_id = int(row[0]) if row[0] is not None else None
+            return (token_id, project_id)
 
     # Token stats operations (kept for compatibility, now delegates to specific methods)
     async def increment_token_stats(self, token_id: int, stat_type: str):
