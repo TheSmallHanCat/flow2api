@@ -6,7 +6,8 @@ import hashlib
 import json
 import re
 import time
-from http.cookiejar import CookieJar
+from collections.abc import Iterable, Mapping
+from http.cookiejar import Cookie, CookieJar
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlparse
 
@@ -114,10 +115,19 @@ def is_partitioned_cookie(cookie: Any) -> bool:
     """Detect browser partition scope that an ordinary Cookie jar cannot retain."""
     keys = ("partitionKey", "partition_key")
     flags = ("partitionKeyOpaque", "partition_key_opaque", "partitioned")
-    if isinstance(cookie, dict):
+    if isinstance(cookie, Mapping):
         return any(cookie.get(key) is not None for key in keys) or any(
             bool(cookie.get(flag)) for flag in flags
         )
+    if isinstance(cookie, Cookie):
+        for attr in ("Partitioned", "partitioned", "partitionKey", "partition_key"):
+            if cookie.has_nonstandard_attr(attr):
+                val = cookie.get_nonstandard_attr(attr)
+                if attr in ("Partitioned", "partitioned"):
+                    if val is None or str(val).strip().lower() not in {"false", "0", ""}:
+                        return True
+                elif val is not None:
+                    return True
     return any(getattr(cookie, key, None) is not None for key in keys) or any(
         bool(getattr(cookie, flag, False)) for flag in flags
     )
@@ -538,75 +548,110 @@ def extract_session_token_from_cookie_payload(
     return ""
 
 
-def detect_dbsc_bound_session_cookies(raw_cookie: Any) -> List[str]:
-    """Return sorted unique Google DBSC cookie names present in a cookie input.
-
-    Inspects JSON cookie lists, ``{"cookies": [...]}`` envelopes, Cookie header
-    text, plain name->value mappings, or ``CookieJar`` / cookie-like iterables
-    without ever logging raw cookie values.
-    """
+def _collect_dbsc_cookie_names(
+    raw_cookie: Any, found: set[str], seen_containers: set[int]
+) -> None:
     if raw_cookie is None:
-        return []
+        return
 
-    found: set[str] = set()
+    if not isinstance(raw_cookie, (str, bytes, bytearray, dict)):
+        nested_jar = getattr(raw_cookie, "jar", None)
+        if nested_jar is not None and nested_jar is not raw_cookie:
+            jar_id = id(nested_jar)
+            if jar_id not in seen_containers:
+                seen_containers.add(jar_id)
+                _collect_dbsc_cookie_names(nested_jar, found, seen_containers)
+            return
 
     if isinstance(raw_cookie, CookieJar):
         for cookie in raw_cookie:
+            if is_partitioned_cookie(cookie):
+                continue
             name = str(getattr(cookie, "name", "") or "").strip()
             value = str(getattr(cookie, "value", "") or "").strip()
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
                 found.add(name)
-        return sorted(found)
+        return
 
-    if isinstance(raw_cookie, (list, tuple, set)) and any(
-        not isinstance(item, dict) and hasattr(item, "name") for item in raw_cookie
-    ):
-        for item in raw_cookie:
-            if is_partitioned_cookie(item):
-                continue
-            if isinstance(item, dict):
-                name = str(item.get("name") or "").strip()
-                value = str(item.get("value") or "").strip()
-            else:
-                name = str(getattr(item, "name", "") or "").strip()
-                value = str(getattr(item, "value", "") or "").strip()
+    if isinstance(raw_cookie, Mapping):
+        if isinstance(raw_cookie.get("cookies"), list):
+            _collect_dbsc_cookie_names(raw_cookie["cookies"], found, seen_containers)
+            return
+        if {"name", "value"}.issubset(raw_cookie):
+            if is_partitioned_cookie(raw_cookie):
+                return
+            name = str(raw_cookie.get("name") or "").strip()
+            value = str(raw_cookie.get("value") or "").strip()
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
                 found.add(name)
-        return sorted(found)
+            return
+        for raw_name, raw_value in raw_cookie.items():
+            name = str(raw_name or "").strip()
+            value = str(raw_value or "").strip() if raw_value is not None else ""
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.add(name)
+        return
 
-    for cookie in parse_browser_cookie_payload(raw_cookie):
-        name = str(cookie.get("name") or "").strip()
-        value = str(cookie.get("value") or "").strip()
-        if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
-            found.add(name)
+    if isinstance(raw_cookie, (bytes, bytearray)):
+        raw_cookie = raw_cookie.decode("utf-8", errors="ignore")
 
-    if found:
-        return sorted(found)
-
-    mapping: Any = None
-    if isinstance(raw_cookie, dict):
-        mapping = raw_cookie
-    elif isinstance(raw_cookie, str):
+    if isinstance(raw_cookie, str):
         stripped = raw_cookie.strip()
-        if stripped.startswith("{"):
+        if not stripped:
+            return
+        if stripped[:1] in {"[", "{"}:
             try:
                 parsed = json.loads(stripped)
-                if isinstance(parsed, dict):
-                    mapping = parsed
             except Exception:
-                mapping = None
+                parsed = None
+            if isinstance(parsed, (list, dict)):
+                _collect_dbsc_cookie_names(parsed, found, seen_containers)
+                return
+        for cookie in parse_browser_cookie_payload(stripped):
+            name = str(cookie.get("name") or "").strip()
+            value = str(cookie.get("value") or "").strip()
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.add(name)
+        return
 
-    if (
-        isinstance(mapping, dict)
-        and not isinstance(mapping.get("cookies"), list)
-        and not {"name", "value"}.issubset(mapping)
-    ):
-        for raw_name, raw_value in mapping.items():
-            name = str(raw_name or "").strip()
-            value = str(raw_value or "").strip()
+    if isinstance(raw_cookie, Iterable):
+        for item in raw_cookie:
+            if isinstance(item, Mapping):
+                if is_partitioned_cookie(item):
+                    continue
+                name = str(item.get("name") or "").strip()
+                value = str(item.get("value") or "").strip()
+            elif (
+                isinstance(item, (tuple, list))
+                and len(item) == 2
+                and isinstance(item[0], str)
+            ):
+                name = item[0].strip()
+                value = str(item[1] or "").strip() if item[1] is not None else ""
+            elif hasattr(item, "name"):
+                if is_partitioned_cookie(item):
+                    continue
+                name = str(getattr(item, "name", "") or "").strip()
+                value = str(getattr(item, "value", "") or "").strip()
+            else:
+                continue
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
                 found.add(name)
 
+
+def detect_dbsc_bound_session_cookies(raw_cookie: Any) -> List[str]:
+    """Return sorted unique Google DBSC cookie names present in a cookie input.
+
+    Inspects JSON cookie lists, ``{"cookies": [...]}`` envelopes, Cookie header
+    text, plain name->value mappings, ``CookieJar`` / ``curl_cffi`` ``Cookies``
+    containers (``.jar``), or generic cookie iterables (yielding cookie objects,
+    mappings, or ``(name, value)`` pairs), skipping partitioned cookies and
+    never logging raw cookie values.
+    """
+    if raw_cookie is None:
+        return []
+    found: set[str] = set()
+    _collect_dbsc_cookie_names(raw_cookie, found, {id(raw_cookie)})
     return sorted(found)
 
 

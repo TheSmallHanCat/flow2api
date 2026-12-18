@@ -29,9 +29,11 @@ _ROTATE_TRIGGER_COOKIES = frozenset({"__Secure-1PSID", "__Secure-3PSID", "SID"})
 _ROTATE_SIDCC_COOKIE_NAMES = frozenset(
     {"SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC"}
 )
-_ROTATE_PSIDTS_COOKIE_NAME = "__Secure-1PSIDTS"
-_ROTATE_MONITORED_COOKIE_NAMES = _ROTATE_SIDCC_COOKIE_NAMES | frozenset(
-    {_ROTATE_PSIDTS_COOKIE_NAME}
+_ROTATE_PSIDTS_COOKIE_NAMES = frozenset(
+    {"__Secure-1PSIDTS", "__Secure-3PSIDTS"}
+)
+_ROTATE_MONITORED_COOKIE_NAMES = (
+    _ROTATE_SIDCC_COOKIE_NAMES | _ROTATE_PSIDTS_COOKIE_NAMES
 )
 
 
@@ -154,31 +156,60 @@ def _extract_google_cookie_values(
 def _find_unrotated_psidts_with_sidcc_change(
     before: Dict[str, FrozenSet[str]],
     after: Dict[str, FrozenSet[str]],
-) -> List[str]:
-    before_psidts = before.get(_ROTATE_PSIDTS_COOKIE_NAME)
-    if not before_psidts:
-        return []
-    if after.get(_ROTATE_PSIDTS_COOKIE_NAME) != before_psidts:
-        return []
-    return sorted(
+) -> tuple[List[str], List[str], List[str]]:
+    """Return ``(rotated_sidcc, unchanged_psidts, cleared_psidts)`` when all
+    previously present PSIDTS cookies remained unchanged or were cleared while
+    SIDCC cookies rotated.
+    """
+    present_before = sorted(
+        name for name in _ROTATE_PSIDTS_COOKIE_NAMES if before.get(name)
+    )
+    if not present_before:
+        return [], [], []
+    if any(
+        after.get(name) and after.get(name) != before[name]
+        for name in present_before
+    ):
+        return [], [], []
+    rotated_sidcc = sorted(
         name
         for name in _ROTATE_SIDCC_COOKIE_NAMES
         if after.get(name) and after.get(name) != before.get(name)
     )
+    if not rotated_sidcc:
+        return [], [], []
+    unchanged_psidts = [
+        name for name in present_before if after.get(name) == before[name]
+    ]
+    cleared_psidts = [name for name in present_before if not after.get(name)]
+    return rotated_sidcc, unchanged_psidts, cleared_psidts
 
 
 def _format_dbsc_cookie_warning(dbsc_cookies: List[str]) -> str:
     return (
         f"检测到 Google DBSC 设备绑定会话 Cookie ({', '.join(dbsc_cookies)})，"
-        "此类 Cookie 无法通过 RotateCookies 轮换 __Secure-1PSIDTS，会话可能在约 2 小时后失效；"
+        "此类 Cookie 无法通过 RotateCookies 轮换 __Secure-1PSIDTS / __Secure-3PSIDTS，会话可能在约 2 小时后失效；"
         "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
     )
 
 
-def _format_unrotated_psidts_warning(rotated_sidcc_names: List[str]) -> str:
+def _format_unrotated_psidts_warning(
+    rotated_sidcc_names: List[str],
+    unchanged_psidts_names: List[str],
+    cleared_psidts_names: Optional[List[str]] = None,
+) -> str:
+    cleared = cleared_psidts_names or []
+    affected = sorted(set(unchanged_psidts_names) | set(cleared))
+    psidts_label = ", ".join(affected or sorted(_ROTATE_PSIDTS_COOKIE_NAMES))
+    if unchanged_psidts_names and cleared:
+        reason = f"{psidts_label} 未发生轮换或已被清除"
+    elif cleared:
+        reason = f"{psidts_label} 已被清除而未轮换"
+    else:
+        reason = f"{psidts_label} 未发生轮换"
     return (
         f"RotateCookies 返回 HTTP 200 并更新了 {', '.join(rotated_sidcc_names)}，"
-        f"但 {_ROTATE_PSIDTS_COOKIE_NAME} 未发生轮换；"
+        f"但 {reason}；"
         "这通常是 Google DBSC 设备绑定会话的特征，会话可能在约 2 小时后失效，"
         "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
     )
@@ -201,7 +232,11 @@ class ProtocolLogin:
         return False
 
     async def _try_rotate_google_cookies(
-        self, session: AsyncSession, cookie_jar: CookieJar
+        self,
+        session: AsyncSession,
+        cookie_jar: CookieJar,
+        *,
+        emit_warning: bool = True,
     ) -> Dict[str, Any]:
         result: Dict[str, Any] = {
             "status_code": None,
@@ -247,13 +282,20 @@ class ProtocolLogin:
                         refreshed_jar.jar, _ROTATE_MONITORED_COOKIE_NAMES
                     )
                     result["checked_rotation"] = True
-                    rotated_sidcc = _find_unrotated_psidts_with_sidcc_change(
+                    (
+                        rotated_sidcc,
+                        unchanged_psidts,
+                        cleared_psidts,
+                    ) = _find_unrotated_psidts_with_sidcc_change(
                         before_values, after_values
                     )
                     if rotated_sidcc:
-                        warning = _format_unrotated_psidts_warning(rotated_sidcc)
+                        warning = _format_unrotated_psidts_warning(
+                            rotated_sidcc, unchanged_psidts, cleared_psidts
+                        )
                         result["warning"] = warning
-                        debug_logger.log_warning(f"[PROTOCOL_LOGIN] {warning}")
+                        if emit_warning:
+                            debug_logger.log_warning(f"[PROTOCOL_LOGIN] {warning}")
         except Exception as exc:
             debug_logger.log_warning(
                 f"[PROTOCOL_LOGIN] RotateCookies 轮换异常，继续校验 Flow 登录态: {exc}"
@@ -304,7 +346,9 @@ class ProtocolLogin:
         try:
             async with AsyncSession(**session_kwargs) as session:
                 rotate_status = await self._try_rotate_google_cookies(
-                    session, working_jar
+                    session,
+                    working_jar,
+                    emit_warning=not dbsc_warning,
                 )
                 if rotate_status.get("warning") and not dbsc_warning:
                     dbsc_warning = rotate_status["warning"]
@@ -341,23 +385,28 @@ class ProtocolLogin:
                         redirect_target_host = str(parsed_next.hostname or "").lower()
                         break
                     page_url = next_url
+                # Best-effort fallback when RotateCookies POST returned 200 without
+                # exposing COOKIELIST; skipped when a DBSC warning was already emitted.
                 if (
-                    rotate_status.get("status_code") == 200
+                    not dbsc_warning
+                    and rotate_status.get("status_code") == 200
                     and not rotate_status.get("checked_rotation")
                 ):
                     after_rotate_values = _extract_google_cookie_values(
                         working_jar, _ROTATE_MONITORED_COOKIE_NAMES
                     )
-                    rotated_sidcc = _find_unrotated_psidts_with_sidcc_change(
+                    (
+                        rotated_sidcc,
+                        unchanged_psidts,
+                        cleared_psidts,
+                    ) = _find_unrotated_psidts_with_sidcc_change(
                         before_rotate_values, after_rotate_values
                     )
                     if rotated_sidcc:
-                        unrotated_warning = _format_unrotated_psidts_warning(
-                            rotated_sidcc
+                        dbsc_warning = _format_unrotated_psidts_warning(
+                            rotated_sidcc, unchanged_psidts, cleared_psidts
                         )
-                        debug_logger.log_warning(f"[PROTOCOL_LOGIN] {unrotated_warning}")
-                        if not dbsc_warning:
-                            dbsc_warning = unrotated_warning
+                        debug_logger.log_warning(f"[PROTOCOL_LOGIN] {dbsc_warning}")
                 refreshed_cookies = working_jar.export_storage()
             response_host = redirect_target_host or str(
                 urlparse(str(response.url)).hostname or ""
