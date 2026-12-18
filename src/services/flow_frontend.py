@@ -3,6 +3,7 @@
 import hashlib
 import inspect
 import json
+import math
 import contextvars
 import random
 import re
@@ -552,6 +553,12 @@ class FlowFrontendMixin:
             or "unauthenticated" in lowered
             or "session expired" in lowered
             or bool(re.search(r"\b401\b", lowered))
+            or bool(
+                re.search(
+                    r"\bcode=(?:\[\s*16(?=\s*(?:[,\]\)]|$))|16\b(?!\.\d))",
+                    lowered,
+                )
+            )
         )
 
     @classmethod
@@ -773,16 +780,18 @@ class FlowFrontendMixin:
                     {
                         "box": [
                             int(coord)
-                            if isinstance(coord, (int, float)) and not isinstance(coord, bool)
+                            if isinstance(coord, (int, float))
+                            and not isinstance(coord, bool)
+                            and math.isfinite(coord)
                             else 0
                             for coord in box[:4]
-                        ]
-                        if len(box) >= 4
-                        else box,
+                        ],
                         "label": label,
                         "priority": (
                             int(priority)
-                            if isinstance(priority, (int, float)) and not isinstance(priority, bool)
+                            if isinstance(priority, (int, float))
+                            and not isinstance(priority, bool)
+                            and math.isfinite(priority)
                             else priority
                         ),
                     }

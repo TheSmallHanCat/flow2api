@@ -1306,6 +1306,16 @@ async def _prepare_flow_image_tool_context(
     return handler, token, project_id, resolved_media_id
 
 
+FLOW_RPC_INVALID_ARGUMENT_CODE_RE = re.compile(
+    r"\bcode=(?:\[\s*3(?=\s*(?:[,\]\)]|$))|3\b(?!\.\d))",
+    re.IGNORECASE,
+)
+FLOW_RPC_PERMISSION_DENIED_CODE_RE = re.compile(
+    r"\bcode=(?:\[\s*7(?=\s*(?:[,\]\)]|$))|7\b(?!\.\d))",
+    re.IGNORECASE,
+)
+
+
 def _raise_flow_image_tool_error(exc: Exception) -> None:
     """Translate structured Google Flow RPC rejections into clean HTTP responses."""
     msg = str(exc) or exc.__class__.__name__
@@ -1326,9 +1336,9 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
                 "(SPrCad upsampling requires a Flow-generated mediaId compatible with the requested resolution)."
             ),
         ) from exc
-    if "INVALID_ARGUMENT" in upper or "CODE=[3," in upper or "CODE=[3]" in upper:
+    if "INVALID_ARGUMENT" in upper or FLOW_RPC_INVALID_ARGUMENT_CODE_RE.search(msg):
         raise HTTPException(status_code=400, detail=msg) from exc
-    if "PERMISSION_DENIED" in upper or "CODE=[7," in upper or "CODE=[7]" in upper:
+    if "PERMISSION_DENIED" in upper or FLOW_RPC_PERMISSION_DENIED_CODE_RE.search(msg):
         raise HTTPException(status_code=403, detail=msg) from exc
     raise HTTPException(status_code=502, detail=msg) from exc
 

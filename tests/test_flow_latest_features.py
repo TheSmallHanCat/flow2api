@@ -358,6 +358,26 @@ class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
             [{"box": [0, 20, 300, 400], "label": "fox", "priority": 1}],
         )
 
+        # Short boxes (0 < len(box) < 4) and empty boxes normalize coords consistently
+        short_boxes = [
+            [
+                [[None, 20], "partial_null", 1],
+                [[True, 10.6, "bad"], "partial_mixed", 2],
+                [[float("nan"), 15], "partial_nan", None],
+                [[], "empty_box", None],
+            ]
+        ]
+        normalized_short = FlowClient._normalize_frontend_segments_response(short_boxes)
+        self.assertEqual(
+            normalized_short["segments"],
+            [
+                {"box": [0, 20], "label": "partial_null", "priority": 1},
+                {"box": [0, 10, 0], "label": "partial_mixed", "priority": 2},
+                {"box": [0, 15], "label": "partial_nan", "priority": None},
+                {"box": [], "label": "empty_box", "priority": None},
+            ],
+        )
+
 
 class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
     def _make_handler(self, user_tier: str):
@@ -786,22 +806,26 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
             self.assertEqual(r_up.status_code, 422)
             self.assertIn("MODEL_REQUIREMENT_MISMATCH", r_up.json()["detail"])
 
-            # INVALID_ARGUMENT / code=[3, ...] / code=[3] -> 400
+            # INVALID_ARGUMENT / code=[3, ...] / code=[3] / scalar code=3 -> 400
             for err_msg in (
                 "Flow frontend RPC rejected: rpc=CsdYNb, error=INVALID_ARGUMENT",
                 "Flow frontend RPC rejected: rpc=CsdYNb, code=[3, 'bad media']",
                 "Flow frontend RPC rejected: rpc=CsdYNb, code=[3]",
+                "Flow frontend RPC rejected: rpc=CsdYNb, code=3",
+                "Flow frontend RPC rejected: rpc=CsdYNb, code=3, extra",
             ):
                 flow_client.segment_image.side_effect = RuntimeError(err_msg)
                 resp = self.client.post("/v1/flow/images/segments", json={"mediaId": "m-1"})
                 self.assertEqual(resp.status_code, 400, msg=err_msg)
                 self.assertEqual(resp.json()["detail"], err_msg)
 
-            # PERMISSION_DENIED / code=[7, ...] / code=[7] -> 403
+            # PERMISSION_DENIED / code=[7, ...] / code=[7] / scalar code=7 -> 403
             for err_msg in (
                 "Flow frontend RPC rejected: rpc=b7qELb, error=PERMISSION_DENIED",
                 "Flow frontend RPC rejected: rpc=b7qELb, code=[7, 'forbidden']",
                 "Flow frontend RPC rejected: rpc=b7qELb, code=[7]",
+                "Flow frontend RPC rejected: rpc=b7qELb, code=7",
+                "Flow frontend RPC rejected: rpc=b7qELb, code=7, extra",
             ):
                 flow_client.decompose_image_layers.side_effect = RuntimeError(err_msg)
                 resp = self.client.post(
@@ -810,13 +834,20 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
                 self.assertEqual(resp.status_code, 403, msg=err_msg)
                 self.assertEqual(resp.json()["detail"], err_msg)
 
-            # Generic upstream RPC error -> 502
-            flow_client.segment_image.side_effect = RuntimeError(
-                "Flow frontend RPC rejected: rpc=CsdYNb, code=[13]"
-            )
-            r_502 = self.client.post("/v1/flow/images/segments", json={"mediaId": "m-1"})
-            self.assertEqual(r_502.status_code, 502)
-            self.assertIn("code=[13]", r_502.json()["detail"])
+            # Non-matching multi-digit codes (code=30/70, code=[30]/[70]) and generic code=[13] -> 502
+            for err_msg in (
+                "Flow frontend RPC rejected: rpc=CsdYNb, code=[13]",
+                "Flow frontend RPC rejected: rpc=CsdYNb, code=30",
+                "Flow frontend RPC rejected: rpc=CsdYNb, code=[30]",
+                "Flow frontend RPC rejected: rpc=CsdYNb, code=[30, 'other']",
+                "Flow frontend RPC rejected: rpc=b7qELb, code=70",
+                "Flow frontend RPC rejected: rpc=b7qELb, code=[70]",
+                "Flow frontend RPC rejected: rpc=b7qELb, code=[70, 'other']",
+            ):
+                flow_client.segment_image.side_effect = RuntimeError(err_msg)
+                r_502 = self.client.post("/v1/flow/images/segments", json={"mediaId": "m-1"})
+                self.assertEqual(r_502.status_code, 502, msg=err_msg)
+                self.assertEqual(r_502.json()["detail"], err_msg)
 
             # Existing HTTPException passes through unchanged
             flow_client.segment_image.side_effect = HTTPException(

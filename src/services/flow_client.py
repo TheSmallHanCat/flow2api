@@ -2034,6 +2034,8 @@ class _FlowClientBase(FlowFrontendMixin):
                 )
                 perf_trace["generation_attempts"].append(attempt_trace)
                 if frontend_cookie_storage:
+                    if self._is_frontend_auth_error(e):
+                        raise
                     debug_logger.log_warning(
                         "[IMAGE] Flow frontend RPC failed; falling back to the legacy "
                         f"generation endpoint: {e}"

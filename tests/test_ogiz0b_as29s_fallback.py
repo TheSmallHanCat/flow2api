@@ -681,6 +681,176 @@ class Ogiz0bAs29sFallbackTests(unittest.IsolatedAsyncioTestCase):
             project_id=PROJECT_ID,
         )
 
+    async def test_grpc_code_16_auth_detection_and_propagation(self):
+        for auth_msg in (
+            "Flow frontend RPC rejected: rpc=as29s, code=[16]",
+            "Flow frontend RPC rejected: rpc=as29s, code=[16, 'unauthenticated']",
+            "Flow frontend RPC rejected: rpc=as29s, code=16",
+            "Flow frontend RPC rejected: rpc=as29s, code=16, extra",
+        ):
+            self.assertTrue(
+                FlowFrontendMixin._is_frontend_auth_error(RuntimeError(auth_msg)),
+                msg=auth_msg,
+            )
+
+        for non_auth_msg in (
+            "Flow frontend RPC rejected: rpc=as29s, code=160",
+            "Flow frontend RPC rejected: rpc=as29s, code=[160]",
+            "Flow frontend RPC rejected: rpc=as29s, code=[160, 'other']",
+            "Flow frontend RPC rejected: rpc=as29s, code=16.5",
+            "Flow frontend RPC rejected: rpc=as29s, code=[5]",
+        ):
+            self.assertFalse(
+                FlowFrontendMixin._is_frontend_auth_error(RuntimeError(non_auth_msg)),
+                msg=non_auth_msg,
+            )
+
+        payload = [
+            [
+                [MEDIA_ID_1, None, [LH3_ASB_URL_1]],
+                [MEDIA_ID_2, None, [SIGNED_URL_2]],
+                [MEDIA_ID_3, None, [LH3_ASB_URL_2]],
+            ]
+        ]
+
+        # code=[16] and scalar code=16 propagate immediately even when an inline URL exists
+        for auth_msg in (
+            "Flow frontend RPC rejected: rpc=as29s, code=[16]",
+            "Flow frontend RPC rejected: rpc=as29s, code=16",
+        ):
+            self.client.get_media = AsyncMock(
+                side_effect=[
+                    RuntimeError(auth_msg),
+                    {"image": {"generatedImage": {"fifeUrl": SIGNED_URL_3}}},
+                ]
+            )
+            with self.assertRaisesRegex(RuntimeError, r"code=\[?16"):
+                await self.client._resolve_frontend_image_generation_response(
+                    payload,
+                    google_cookies="OSID=dummy",
+                    token_id=5,
+                    project_id=PROJECT_ID,
+                )
+            self.client.get_media.assert_awaited_once()
+
+        # Non-auth code=160 must not be treated as auth error; partial inline result succeeds
+        self.client.get_media = AsyncMock(
+            side_effect=[
+                RuntimeError("Flow frontend RPC rejected: rpc=as29s, code=160"),
+                {"image": {"generatedImage": {"fifeUrl": SIGNED_URL_3}}},
+            ]
+        )
+        result = await self.client._resolve_frontend_image_generation_response(
+            payload,
+            google_cookies="OSID=dummy",
+            token_id=5,
+            project_id=PROJECT_ID,
+        )
+        self.assertEqual(result["frontendRpc"], "ogiZ0b+as29s")
+        self.assertEqual([item["name"] for item in result["media"]], [MEDIA_ID_2, MEDIA_ID_3])
+
+    async def test_flow_client_base_generate_image_propagates_auth_error_without_legacy_fallback(
+        self,
+    ):
+        for auth_msg in (
+            "Flow 登录认证失败：Google Cookie 已失效、不完整，或来自不同账号 (rpc=as29s, code=401)",
+            "Flow frontend RPC rejected: rpc=as29s, code=[16]",
+            "Flow frontend RPC rejected: rpc=as29s, code=16",
+        ):
+            with self.subTest(auth_msg=auth_msg):
+                self.client._resolve_flow_frontend_cookie_storage = AsyncMock(
+                    return_value="OSID=dummy"
+                )
+                self.client._acquire_image_launch_gate = AsyncMock(
+                    return_value=(True, 0, 0)
+                )
+                self.client._release_image_launch_gate = AsyncMock()
+                self.client._get_recaptcha_token = AsyncMock(
+                    return_value=("CAPTCHA", None)
+                )
+                self.client._notify_browser_captcha_request_finished = AsyncMock()
+                self.client._call_flow_frontend_rpc = AsyncMock(
+                    return_value=[[[MEDIA_ID_1, None, [LH3_ASB_URL_1]]]]
+                )
+                self.client.get_media = AsyncMock(side_effect=RuntimeError(auth_msg))
+                self.client._make_image_generation_request = AsyncMock()
+
+                with patch.object(
+                    type(config),
+                    "flow_max_retries",
+                    new_callable=PropertyMock,
+                    return_value=2,
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        await _FlowClientBase.generate_image(
+                            self.client,
+                            at="access",
+                            project_id=PROJECT_ID,
+                            prompt="a ceramic cup",
+                            model_name="BELUGA",
+                            aspect_ratio="IMAGE_ASPECT_RATIO_SQUARE",
+                            token_id=77,
+                            google_cookies="OSID=dummy",
+                        )
+
+                self.assertEqual(str(ctx.exception), auth_msg)
+                self.client._call_flow_frontend_rpc.assert_awaited_once()
+                self.client.get_media.assert_awaited_once()
+                self.client._make_image_generation_request.assert_not_awaited()
+                self.client._notify_browser_captcha_request_finished.assert_awaited_once_with(
+                    None
+                )
+
+    async def test_flow_client_base_generate_image_non_auth_error_still_falls_back_to_legacy(
+        self,
+    ):
+        self.client._resolve_flow_frontend_cookie_storage = AsyncMock(
+            return_value="OSID=dummy"
+        )
+        self.client._acquire_image_launch_gate = AsyncMock(return_value=(True, 0, 0))
+        self.client._release_image_launch_gate = AsyncMock()
+        self.client._get_recaptcha_token = AsyncMock(return_value=("CAPTCHA", None))
+        self.client._notify_browser_captcha_request_finished = AsyncMock()
+        self.client._call_flow_frontend_rpc = AsyncMock(
+            return_value=[[[MEDIA_ID_1, None, [LH3_ASB_URL_1]]]]
+        )
+        self.client.get_media = AsyncMock(
+            side_effect=RuntimeError("Flow frontend RPC rejected: rpc=as29s, code=[5]")
+        )
+        legacy_response = {
+            "media": [
+                {
+                    "name": MEDIA_ID_1,
+                    "image": {"generatedImage": {"fifeUrl": SIGNED_URL_1}},
+                }
+            ]
+        }
+        self.client._make_image_generation_request = AsyncMock(
+            return_value=legacy_response
+        )
+
+        with patch.object(
+            type(config),
+            "flow_max_retries",
+            new_callable=PropertyMock,
+            return_value=2,
+        ):
+            result, _, trace = await _FlowClientBase.generate_image(
+                self.client,
+                at="access",
+                project_id=PROJECT_ID,
+                prompt="a ceramic cup",
+                model_name="BELUGA",
+                aspect_ratio="IMAGE_ASPECT_RATIO_SQUARE",
+                token_id=77,
+                google_cookies="OSID=dummy",
+            )
+
+        self.assertEqual(result, legacy_response)
+        self.assertEqual(trace["final_success_attempt"], 2)
+        self.client._call_flow_frontend_rpc.assert_awaited_once()
+        self.client._make_image_generation_request.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()
