@@ -2141,7 +2141,12 @@ class GenerationHandler:
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
                     if token:
-                        await self.token_manager.record_error(token.id)
+                        if self._should_count_token_error(error_msg):
+                            await self.token_manager.record_error(token.id)
+                        else:
+                            debug_logger.log_info(
+                                f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(error_msg)[:200]}"
+                            )
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
                     perf_trace["status"] = "failed"
@@ -2387,10 +2392,10 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
-    def _should_count_token_error(self, error: Exception) -> bool:
+    def _should_count_token_error(self, error: Any) -> bool:
         """判断失败是否应计入 token 连续错误。
 
-        reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；
+        reCAPTCHA 获取失败、验证码供应商错误、打码资源不足或代理传输波动等问题通常不是账号本身异常；
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
         error_text = str(error or "").strip().lower()
@@ -2416,6 +2421,13 @@ class GenerationHandler:
             "2captcha",
             "capmonster",
             "ezcaptcha",
+            "connect tunnel failed",
+            "curl: (56)",
+            "curl: (7)",
+            "curl: (28)",
+            "curl: (35)",
+            "curl: (52)",
+            "proxyerror",
         )
         if any(marker in error_text for marker in non_token_fault_markers):
             return False
