@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import inspect
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, List
@@ -10,8 +11,31 @@ from ..core.config import config
 from ..core.models import Token, Project
 from ..core.logger import debug_logger
 from ..core.monitoring import record_token_refresh
+from .browser_cookie_utils import (
+    build_dbsc_cookie_digest,
+    detect_dbsc_bound_session_cookies,
+    normalize_cookie_storage_text,
+)
 from .flow_client import FlowClient
 from .proxy_manager import ProxyManager
+
+
+FATAL_SESSION_AUTH_ERROR_MARKERS = (
+    "flow 登录认证失败",
+    "google cookie 已失效",
+    "flow cookie 已失效",
+    "flow cookie 验证失败: http 401",
+    "flow 页面未返回已登录账号",
+    "cookie_expired",
+)
+
+
+def is_fatal_session_auth_error(error: Any) -> bool:
+    """Return True if the error indicates an expired/revoked Google Flow session cookie."""
+    text = str(error or "").strip().lower()
+    if not text:
+        return False
+    return any(marker in text for marker in FATAL_SESSION_AUTH_ERROR_MARKERS)
 
 
 class TokenManager:
@@ -29,6 +53,7 @@ class TokenManager:
         self._last_at_refresh_error: dict[int, str] = {}
         self._refresh_failure_streaks: dict[int, int] = {}
         self._refresh_failure_backoff_until: dict[int, float] = {}
+        self._dbsc_warned_digests: Dict[int, str] = {}
         self._protocol_refresher_task: Optional[asyncio.Task] = None
 
     async def _get_token_lock(
@@ -79,10 +104,47 @@ class TokenManager:
         mode = (value or "session").strip().lower()
         return "protocol" if mode == "protocol" else "session"
 
+    def _has_async_db_method(self, method_name: str) -> bool:
+        method = getattr(self.db, method_name, None)
+        return method is not None and inspect.iscoroutinefunction(method)
+
     def _latest_google_cookies(self, original: Optional[str]) -> str:
         getter = getattr(self.flow_client, "get_updated_flow_cookies", None)
         latest = getter(original) if callable(getter) else None
         return latest if isinstance(latest, str) else (original or "")
+
+    def _warn_if_dbsc_cookies(
+        self,
+        cookies: Optional[str],
+        *,
+        context: str,
+        token_id: Optional[int] = None,
+        email: Optional[str] = None,
+    ) -> List[str]:
+        dbsc_cookies = detect_dbsc_bound_session_cookies(cookies)
+        if not dbsc_cookies:
+            if token_id is not None:
+                self._dbsc_warned_digests.pop(int(token_id), None)
+            return []
+        if token_id is not None:
+            digest = build_dbsc_cookie_digest(cookies)
+            key = int(token_id)
+            if digest and self._dbsc_warned_digests.get(key) == digest:
+                return dbsc_cookies
+            if digest:
+                self._dbsc_warned_digests[key] = digest
+        target_parts: List[str] = []
+        if token_id is not None:
+            target_parts.append(f"Token {token_id}")
+        if email:
+            target_parts.append(str(email).strip())
+        target = f" ({', '.join(target_parts)})" if target_parts else ""
+        debug_logger.log_warning(
+            f"[{context}]{target}: 检测到 Google DBSC 设备绑定会话 Cookie ({', '.join(dbsc_cookies)})，"
+            "会话可能在约 2 小时后失效（RotateCookies 无法轮换 __Secure-1PSIDTS / __Secure-3PSIDTS）；"
+            "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
+        )
+        return dbsc_cookies
 
     def _normalize_refresh_interval(self, value: Optional[int]) -> int:
         try:
@@ -359,6 +421,7 @@ class TokenManager:
                 pass
         self._refresh_locks.pop(token_id, None)
         self._project_locks.pop(token_id, None)
+        self._dbsc_warned_digests.pop(int(token_id), None)
         self._clear_refresh_failure_backoff(token_id)
 
         if config.captcha_method == "personal" and project_ids:
@@ -573,6 +636,12 @@ class TokenManager:
         debug_logger.log_info(
             f"[ADD_TOKEN] Token added successfully (ID: {token_id}, Email: {email}, pooled_projects={len(pooled_projects)})"
         )
+        self._warn_if_dbsc_cookies(
+            token.google_cookies,
+            context="ADD_TOKEN",
+            token_id=token_id,
+            email=email,
+        )
         return token
 
     async def update_token(
@@ -605,9 +674,6 @@ class TokenManager:
         当用户编辑保存token时，如果token未过期，自动清空429禁用状态
         """
         update_fields = {}
-        credential_updated = any(
-            value is not None for value in (st, at, at_expires, google_cookies)
-        )
 
         if st is not None:
             update_fields["st"] = st
@@ -658,41 +724,82 @@ class TokenManager:
                 self._normalize_refresh_interval(refresh_interval_minutes)
             )
 
-        # 检查token是否因429被禁用，如果是且未过期，则清空429状态
+        # 检查token是否因cookie_expired/429被禁用，仅在实际替换凭证时解除对应禁用态
         token = await self.db.get_token(token_id)
-        if auto_enable_on_update and credential_updated and token and not token.is_active:
-            debug_logger.log_info(
-                f"[UPDATE_TOKEN] Token {token_id} 已更新凭证，自动恢复为启用状态"
-            )
-            update_fields["is_active"] = True
-            update_fields["ban_reason"] = None
-            update_fields["banned_at"] = None
+        normalized_new_cookies = (
+            normalize_cookie_storage_text(google_cookies)
+            if google_cookies is not None
+            else None
+        )
+        existing_cookies = (
+            normalize_cookie_storage_text(token.google_cookies)
+            if token is not None
+            else ""
+        )
+        cookies_changed = bool(
+            normalized_new_cookies and normalized_new_cookies != existing_cookies
+        )
+        st_changed = st is not None and (token is None or st != (token.st or ""))
+        at_changed = at is not None and (token is None or at != (token.at or ""))
+        credential_changed = cookies_changed or st_changed or at_changed
 
-        if token and token.ban_reason == "429_rate_limit":
-            # 检查token是否过期
-            is_expired = False
-            if token.at_expires:
-                now = datetime.now(timezone.utc)
-                if token.at_expires.tzinfo is None:
-                    at_expires_aware = token.at_expires.replace(tzinfo=timezone.utc)
-                else:
-                    at_expires_aware = token.at_expires
-                is_expired = at_expires_aware <= now
-
-            # 如果未过期，清空429禁用状态
-            if not is_expired:
+        if token and token.ban_reason == "cookie_expired":
+            if cookies_changed:
+                update_fields["ban_reason"] = None
+                update_fields["banned_at"] = None
+                if auto_enable_on_update and not token.is_active:
+                    debug_logger.log_info(
+                        f"[UPDATE_TOKEN] Token {token_id} 已更新 Google Cookies，自动恢复为启用状态"
+                    )
+                    update_fields["is_active"] = True
+        else:
+            if (
+                auto_enable_on_update
+                and credential_changed
+                and token
+                and not token.is_active
+            ):
                 debug_logger.log_info(
-                    f"[UPDATE_TOKEN] Token {token_id} 编辑保存，清空429禁用状态"
+                    f"[UPDATE_TOKEN] Token {token_id} 已更新凭证，自动恢复为启用状态"
                 )
+                update_fields["is_active"] = True
                 update_fields["ban_reason"] = None
                 update_fields["banned_at"] = None
 
+            if token and token.ban_reason == "429_rate_limit":
+                # 检查token是否过期
+                is_expired = False
+                if token.at_expires:
+                    now = datetime.now(timezone.utc)
+                    if token.at_expires.tzinfo is None:
+                        at_expires_aware = token.at_expires.replace(tzinfo=timezone.utc)
+                    else:
+                        at_expires_aware = token.at_expires
+                    is_expired = at_expires_aware <= now
+
+                # 如果未过期，清空429禁用状态
+                if not is_expired:
+                    debug_logger.log_info(
+                        f"[UPDATE_TOKEN] Token {token_id} 编辑保存，清空429禁用状态"
+                    )
+                    update_fields["ban_reason"] = None
+                    update_fields["banned_at"] = None
+
         if update_fields:
-            if credential_updated:
+            if credential_changed:
                 self._clear_at_validation_cache(token_id)
-            if google_cookies is not None:
+            if cookies_changed:
                 self._clear_refresh_failure_backoff(token_id)
             await self.db.update_token(token_id, **update_fields)
+            if cookies_changed and self._has_async_db_method("reset_error_count"):
+                await self.db.reset_error_count(token_id)
+            if google_cookies is not None:
+                self._warn_if_dbsc_cookies(
+                    update_fields["google_cookies"],
+                    context="UPDATE_TOKEN",
+                    token_id=token_id,
+                    email=update_fields.get("email") or (token.email if token else None),
+                )
 
     # ========== AT自动刷新逻辑 (核心) ==========
 
@@ -987,6 +1094,12 @@ class TokenManager:
                 )
                 if not saved:
                     raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
+                self._warn_if_dbsc_cookies(
+                    latest_cookies,
+                    context="AT_REFRESH",
+                    token_id=token_id,
+                    email=token.email or token.login_account,
+                )
             elif credits_result is not None:
                 await self.db.update_token(
                     token_id,
@@ -1099,6 +1212,13 @@ class TokenManager:
                 token.google_cookies = latest_cookies
                 if "st" in updates:
                     token.st = updates["st"]
+                self._warn_if_dbsc_cookies(
+                    latest_cookies,
+                    context="COOKIE_PERSIST",
+                    token_id=int(token.id),
+                    email=getattr(token, "email", None)
+                    or getattr(token, "login_account", None),
+                )
                 return latest_cookies
         except Exception as exc:
             debug_logger.log_warning(
@@ -1123,7 +1243,10 @@ class TokenManager:
         self._mark_at_valid(token_id)
 
     async def _save_refreshed_cookies(
-        self, token_id: int, token: Token, result: Dict[str, Any]
+        self,
+        token_id: int,
+        token: Token,
+        result: Dict[str, Any],
     ) -> str:
         """Validate the current account RPC before atomically saving its Cookie jar."""
         from .browser_cookie_utils import validate_flow_cookie_storage
@@ -1182,7 +1305,10 @@ class TokenManager:
             ):
                 updates["name"] = observed_raw.split("@")[0]
         saved = await self.db.update_token_if_cookie_matches(
-            token_id, token.google_cookies, **updates
+            token_id,
+            token.google_cookies,
+            restore_cookie_expired_quarantine=True,
+            **updates,
         )
         if not saved:
             raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
@@ -1191,14 +1317,93 @@ class TokenManager:
         self._last_at_refresh_error.pop(token_id, None)
         record_token_refresh("st", "success")
         debug_logger.log_info(f"[COOKIE_REFRESH] Token {token_id}: Cookie 刷新并验证成功")
+        self._warn_if_dbsc_cookies(
+            cookies,
+            context="COOKIE_REFRESH",
+            token_id=token_id,
+            email=observed_raw,
+        )
         return new_st
 
-    async def _record_cookie_refresh_failure(self, token: Token, error: str) -> None:
-        await self.db.update_token_if_cookie_matches(
-            token.id, token.google_cookies,
-            last_st_refresh_result=error,
+    async def quarantine_expired_token(
+        self,
+        token_id: int,
+        error: str,
+        *,
+        expected_cookies: Optional[str] = None,
+    ) -> bool:
+        """Immediately quarantine a token when a live request hits a fatal session auth error."""
+        token = await self.db.get_token(token_id)
+        if not token:
+            return False
+        if not (getattr(token, "google_cookies", None) or "").strip():
+            return False
+        error_text = str(error or "cookie_expired").strip()[:500]
+        now_utc = datetime.now(timezone.utc)
+        cookie_snapshot = (
+            expected_cookies
+            if expected_cookies is not None
+            else getattr(token, "google_cookies", None)
         )
+        if not (cookie_snapshot or "").strip():
+            return False
+        if self._has_async_db_method("update_token_if_cookie_matches"):
+            updated = await self.db.update_token_if_cookie_matches(
+                token.id,
+                cookie_snapshot,
+                last_st_refresh_result=error_text,
+                is_active=False,
+                at_expires=None,
+                ban_reason="cookie_expired",
+                banned_at=now_utc,
+            )
+        else:
+            if (
+                expected_cookies is not None
+                and (getattr(token, "google_cookies", None) or "") != expected_cookies
+            ):
+                return False
+            await self.db.update_token(
+                token_id,
+                last_st_refresh_result=error_text,
+                is_active=False,
+                at_expires=None,
+                ban_reason="cookie_expired",
+                banned_at=now_utc,
+            )
+            updated = True
+        if updated:
+            self._clear_at_validation_cache(token_id)
+            debug_logger.log_warning(
+                f"[SESSION_QUARANTINE] Token {token_id} ({token.email}) quarantined "
+                f"due to fatal session auth error: {error_text[:200]}"
+            )
+        return bool(updated)
+
+    async def _record_cookie_refresh_failure(self, token: Token, error: str) -> None:
         token_id = int(token.id)
+        if is_fatal_session_auth_error(error) and (token.google_cookies or "").strip():
+            quarantined = await self.db.update_token_if_cookie_matches(
+                token.id,
+                token.google_cookies,
+                last_st_refresh_result=error,
+                is_active=False,
+                at_expires=None,
+                ban_reason="cookie_expired",
+                banned_at=datetime.now(timezone.utc),
+            )
+            if quarantined:
+                self._clear_at_validation_cache(token_id)
+                debug_logger.log_warning(
+                    f"[SESSION_QUARANTINE] Token {token_id} ({token.email}) auto-quarantined "
+                    f"on fatal cookie refresh failure: {str(error)[:200]}"
+                )
+        else:
+            await self.db.update_token_if_cookie_matches(
+                token.id,
+                token.google_cookies,
+                last_st_refresh_result=error,
+            )
         streak = self._refresh_failure_streaks.get(token_id, 0) + 1
         self._refresh_failure_streaks[token_id] = streak
         interval_seconds = (

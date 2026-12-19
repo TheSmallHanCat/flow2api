@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from http.cookiejar import Cookie, CookieJar
-from typing import Any, Dict, Optional
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Optional
 from urllib.parse import urljoin, urlparse
 
 from curl_cffi import CurlInfo, CurlOpt
@@ -14,6 +14,7 @@ from curl_cffi.requests.cookies import CurlMorsel
 from ..core.logger import debug_logger
 from .browser_cookie_utils import (
     cookie_pairs_for_url,
+    detect_dbsc_bound_session_cookies,
     normalize_cookie_storage_text,
     parse_browser_cookie_payload,
     validate_flow_cookie_storage,
@@ -25,6 +26,15 @@ IMPERSONATE = "chrome"
 ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
 ROTATE_COOKIES_BODY = '[000,"-0000000000000000000"]'
 _ROTATE_TRIGGER_COOKIES = frozenset({"__Secure-1PSID", "__Secure-3PSID", "SID"})
+_ROTATE_SIDCC_COOKIE_NAMES = frozenset(
+    {"SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC"}
+)
+_ROTATE_PSIDTS_COOKIE_NAMES = frozenset(
+    {"__Secure-1PSIDTS", "__Secure-3PSIDTS"}
+)
+_ROTATE_MONITORED_COOKIE_NAMES = (
+    _ROTATE_SIDCC_COOKIE_NAMES | _ROTATE_PSIDTS_COOKIE_NAMES
+)
 
 
 def extract_flow_account_email(html: str) -> str:
@@ -127,6 +137,84 @@ def _export_cookie_jar(jar: CookieJar, original: str) -> str:
     return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
 
 
+def _extract_google_cookie_values(
+    cookie_jar: CookieJar, names: AbstractSet[str]
+) -> Dict[str, FrozenSet[str]]:
+    grouped: Dict[str, set[str]] = {}
+    for cookie in cookie_jar:
+        if cookie.name not in names:
+            continue
+        domain = str(cookie.domain or "").lstrip(".").lower()
+        if domain != "google.com" and not domain.endswith(".google.com"):
+            continue
+        value = str(cookie.value or "").strip()
+        if value:
+            grouped.setdefault(cookie.name, set()).add(value)
+    return {name: frozenset(values) for name, values in grouped.items()}
+
+
+def _find_unrotated_psidts_with_sidcc_change(
+    before: Dict[str, FrozenSet[str]],
+    after: Dict[str, FrozenSet[str]],
+) -> tuple[List[str], List[str], List[str]]:
+    """Return ``(rotated_sidcc, unchanged_psidts, cleared_psidts)`` when all
+    previously present PSIDTS cookies remained unchanged or were cleared while
+    SIDCC cookies rotated.
+    """
+    present_before = sorted(
+        name for name in _ROTATE_PSIDTS_COOKIE_NAMES if before.get(name)
+    )
+    if not present_before:
+        return [], [], []
+    if any(
+        after.get(name) and after.get(name) != before[name]
+        for name in present_before
+    ):
+        return [], [], []
+    rotated_sidcc = sorted(
+        name
+        for name in _ROTATE_SIDCC_COOKIE_NAMES
+        if after.get(name) and after.get(name) != before.get(name)
+    )
+    if not rotated_sidcc:
+        return [], [], []
+    unchanged_psidts = [
+        name for name in present_before if after.get(name) == before[name]
+    ]
+    cleared_psidts = [name for name in present_before if not after.get(name)]
+    return rotated_sidcc, unchanged_psidts, cleared_psidts
+
+
+def _format_dbsc_cookie_warning(dbsc_cookies: List[str]) -> str:
+    return (
+        f"检测到 Google DBSC 设备绑定会话 Cookie ({', '.join(dbsc_cookies)})，"
+        "此类 Cookie 无法通过 RotateCookies 轮换 __Secure-1PSIDTS / __Secure-3PSIDTS，会话可能在约 2 小时后失效；"
+        "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
+    )
+
+
+def _format_unrotated_psidts_warning(
+    rotated_sidcc_names: List[str],
+    unchanged_psidts_names: List[str],
+    cleared_psidts_names: Optional[List[str]] = None,
+) -> str:
+    cleared = cleared_psidts_names or []
+    affected = sorted(set(unchanged_psidts_names) | set(cleared))
+    psidts_label = ", ".join(affected or sorted(_ROTATE_PSIDTS_COOKIE_NAMES))
+    if unchanged_psidts_names and cleared:
+        reason = f"{psidts_label} 未发生轮换或已被清除"
+    elif cleared:
+        reason = f"{psidts_label} 已被清除而未轮换"
+    else:
+        reason = f"{psidts_label} 未发生轮换"
+    return (
+        f"RotateCookies 返回 HTTP 200 并更新了 {', '.join(rotated_sidcc_names)}，"
+        f"但 {reason}；"
+        "这通常是 Google DBSC 设备绑定会话的特征，会话可能在约 2 小时后失效，"
+        "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
+    )
+
+
 class ProtocolLogin:
     """Refresh the scoped Google/Flow cookie jar through the current frontend."""
 
@@ -144,13 +232,25 @@ class ProtocolLogin:
         return False
 
     async def _try_rotate_google_cookies(
-        self, session: AsyncSession, cookie_jar: CookieJar
-    ) -> None:
+        self,
+        session: AsyncSession,
+        cookie_jar: CookieJar,
+        *,
+        emit_warning: bool = True,
+    ) -> Dict[str, Any]:
+        result: Dict[str, Any] = {
+            "status_code": None,
+            "checked_rotation": False,
+            "warning": "",
+        }
         if not self._has_google_account_cookies(cookie_jar):
-            return
+            return result
         post_fn = getattr(session, "post", None)
         if not callable(post_fn):
-            return
+            return result
+        before_values = _extract_google_cookie_values(
+            cookie_jar, _ROTATE_MONITORED_COOKIE_NAMES
+        )
         try:
             response = await post_fn(
                 ROTATE_COOKIES_URL,
@@ -163,14 +263,44 @@ class ProtocolLogin:
                 timeout=15,
             )
             status = getattr(response, "status_code", None)
+            result["status_code"] = status
             if status is not None and status >= 400:
                 debug_logger.log_warning(
                     f"[PROTOCOL_LOGIN] RotateCookies 返回 HTTP {status}，继续校验 Flow 登录态"
                 )
+            elif status == 200:
+                infos = getattr(response, "infos", None)
+                cookielist = (
+                    infos.get(CurlInfo.COOKIELIST) if isinstance(infos, dict) else None
+                )
+                if cookielist:
+                    refreshed_jar = Cookies()
+                    refreshed_jar.update_cookies_from_curl(
+                        [CurlMorsel.from_curl_format(line) for line in cookielist]
+                    )
+                    after_values = _extract_google_cookie_values(
+                        refreshed_jar.jar, _ROTATE_MONITORED_COOKIE_NAMES
+                    )
+                    result["checked_rotation"] = True
+                    (
+                        rotated_sidcc,
+                        unchanged_psidts,
+                        cleared_psidts,
+                    ) = _find_unrotated_psidts_with_sidcc_change(
+                        before_values, after_values
+                    )
+                    if rotated_sidcc:
+                        warning = _format_unrotated_psidts_warning(
+                            rotated_sidcc, unchanged_psidts, cleared_psidts
+                        )
+                        result["warning"] = warning
+                        if emit_warning:
+                            debug_logger.log_warning(f"[PROTOCOL_LOGIN] {warning}")
         except Exception as exc:
             debug_logger.log_warning(
                 f"[PROTOCOL_LOGIN] RotateCookies 轮换异常，继续校验 Flow 登录态: {exc}"
             )
+        return result
 
     async def login(
         self,
@@ -190,6 +320,16 @@ class ProtocolLogin:
                 "error": str(exc),
             }
 
+        dbsc_cookies = detect_dbsc_bound_session_cookies(working_jar)
+        dbsc_warning = ""
+        if dbsc_cookies:
+            dbsc_warning = _format_dbsc_cookie_warning(dbsc_cookies)
+            debug_logger.log_warning(f"[PROTOCOL_LOGIN] {dbsc_warning}")
+
+        before_rotate_values = _extract_google_cookie_values(
+            working_jar, _ROTATE_MONITORED_COOKIE_NAMES
+        )
+
         session_kwargs: Dict[str, Any] = {
             "impersonate": IMPERSONATE,
             "trust_env": False,
@@ -205,7 +345,13 @@ class ProtocolLogin:
 
         try:
             async with AsyncSession(**session_kwargs) as session:
-                await self._try_rotate_google_cookies(session, working_jar)
+                rotate_status = await self._try_rotate_google_cookies(
+                    session,
+                    working_jar,
+                    emit_warning=not dbsc_warning,
+                )
+                if rotate_status.get("warning") and not dbsc_warning:
+                    dbsc_warning = rotate_status["warning"]
                 page_url = f"{FLOW_BASE}/projects"
                 redirect_target_host = ""
                 for _ in range(10):
@@ -239,6 +385,28 @@ class ProtocolLogin:
                         redirect_target_host = str(parsed_next.hostname or "").lower()
                         break
                     page_url = next_url
+                # Best-effort fallback when RotateCookies POST returned 200 without
+                # exposing COOKIELIST; skipped when a DBSC warning was already emitted.
+                if (
+                    not dbsc_warning
+                    and rotate_status.get("status_code") == 200
+                    and not rotate_status.get("checked_rotation")
+                ):
+                    after_rotate_values = _extract_google_cookie_values(
+                        working_jar, _ROTATE_MONITORED_COOKIE_NAMES
+                    )
+                    (
+                        rotated_sidcc,
+                        unchanged_psidts,
+                        cleared_psidts,
+                    ) = _find_unrotated_psidts_with_sidcc_change(
+                        before_rotate_values, after_rotate_values
+                    )
+                    if rotated_sidcc:
+                        dbsc_warning = _format_unrotated_psidts_warning(
+                            rotated_sidcc, unchanged_psidts, cleared_psidts
+                        )
+                        debug_logger.log_warning(f"[PROTOCOL_LOGIN] {dbsc_warning}")
                 refreshed_cookies = working_jar.export_storage()
             response_host = redirect_target_host or str(
                 urlparse(str(response.url)).hostname or ""
@@ -275,12 +443,17 @@ class ProtocolLogin:
                     f"[PROTOCOL_LOGIN] 登录账号已变更: {expected_email} -> {account_email}"
                 )
             digest = hashlib.sha256(refreshed_cookies.encode("utf-8")).hexdigest()[:32]
-            return {
+            result: Dict[str, Any] = {
                 "success": True,
                 "session_token": f"frontend-{digest}",
                 "email": account_email,
                 "google_cookies": refreshed_cookies,
             }
+            if dbsc_cookies:
+                result["dbsc_cookies"] = dbsc_cookies
+            if dbsc_warning:
+                result["dbsc_warning"] = dbsc_warning
+            return result
         except Exception as exc:
             debug_logger.log_error(f"[PROTOCOL_LOGIN] Flow Cookie 验证异常: {exc}")
             error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__

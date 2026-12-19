@@ -1553,21 +1553,44 @@ class Database:
                 await db.commit()
 
     async def update_token_if_cookie_matches(
-        self, token_id: int, expected_cookies: str, **kwargs
+        self,
+        token_id: int,
+        expected_cookies: str,
+        *,
+        restore_cookie_expired_quarantine: bool = False,
+        **kwargs,
     ) -> bool:
         """Save a refresh without overwriting a newer account Cookie push."""
         allowed = {
             "google_cookies", "st", "at", "at_expires", "credits",
             "user_paygate_tier", "last_st_refresh_at", "last_st_refresh_result",
             "email", "login_account", "name",
+            "is_active", "ban_reason", "banned_at",
         }
-        if not kwargs or not set(kwargs).issubset(allowed):
+        if not set(kwargs).issubset(allowed) or (
+            not kwargs and not restore_cookie_expired_quarantine
+        ):
             raise ValueError("Invalid cookie refresh fields")
+        if restore_cookie_expired_quarantine and (
+            {"is_active", "ban_reason", "banned_at"} & set(kwargs)
+        ):
+            raise ValueError(
+                "Cannot combine restore_cookie_expired_quarantine with explicit status/ban fields"
+            )
+        assignments = [f"{key} = ?" for key in kwargs]
+        params = list(kwargs.values())
+        if restore_cookie_expired_quarantine:
+            assignments.extend(
+                [
+                    "is_active = CASE WHEN is_active = 0 AND ban_reason = 'cookie_expired' THEN 1 ELSE is_active END",
+                    "ban_reason = CASE WHEN is_active = 0 AND ban_reason = 'cookie_expired' THEN NULL ELSE ban_reason END",
+                    "banned_at = CASE WHEN is_active = 0 AND ban_reason = 'cookie_expired' THEN NULL ELSE banned_at END",
+                ]
+            )
         async with self._connect(write=True) as db:
-            assignments = ", ".join(f"{key} = ?" for key in kwargs)
             cursor = await db.execute(
-                f"UPDATE tokens SET {assignments} WHERE id = ? AND COALESCE(google_cookies, '') = ?",
-                [*kwargs.values(), token_id, expected_cookies or ""],
+                f"UPDATE tokens SET {', '.join(assignments)} WHERE id = ? AND COALESCE(google_cookies, '') = ?",
+                [*params, token_id, expected_cookies or ""],
             )
             await db.commit()
             return cursor.rowcount > 0

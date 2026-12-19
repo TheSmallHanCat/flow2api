@@ -14,6 +14,7 @@ with patch.dict(
     from src.services.browser_captcha import (
         BrowserCaptchaQueueTimeout,
         BrowserCaptchaService,
+        TokenBrowser,
         _SlotRecovery,
     )
 
@@ -758,6 +759,61 @@ class BrowserRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["idle_browser_count"], 0)
         self.assertNotIn("FLOW-SESSION", json.dumps(stats))
         self.assertNotIn("captcha", json.dumps(stats))
+
+    async def test_shared_browser_rotates_profile_on_proxy_or_token_change(self):
+        for case, setup_proxy, req_proxy, setup_token, req_token, expected_reason in (
+            (
+                "proxy_change",
+                "http://proxy-a.example.com:3128",
+                "http://proxy-b.example.com:3128",
+                1,
+                1,
+                "proxy_changed",
+            ),
+            (
+                "token_change",
+                "http://proxy-a.example.com:3128",
+                "http://proxy-a.example.com:3128",
+                1,
+                2,
+                "token_binding_changed:1->2",
+            ),
+        ):
+            with self.subTest(case=case):
+                tb = TokenBrowser(0, "/tmp/test-browser-0", db=None)
+                tb._shared_playwright = object()
+                tb._shared_browser = types.SimpleNamespace(is_connected=lambda: True)
+                tb._shared_context = object()
+                tb._shared_proxy_url = setup_proxy
+                tb._shared_bound_token_id = setup_token
+
+                recycle_calls = []
+
+                async def fake_recycle(reason="unknown", rotate_profile=True):
+                    recycle_calls.append((reason, rotate_profile))
+                    tb._shared_playwright = None
+                    tb._shared_browser = None
+                    tb._shared_context = None
+                    tb._shared_proxy_url = None
+                    tb._shared_bound_token_id = None
+
+                async def fake_create(token_proxy_url=None, manage_slot_pid=True):
+                    return (
+                        object(),
+                        types.SimpleNamespace(is_connected=lambda: True),
+                        object(),
+                    )
+
+                tb._recycle_browser_locked = fake_recycle
+                tb._create_browser = fake_create
+                tb._ensure_shared_keepalive_page = AsyncMock(return_value=None)
+                tb._ensure_shared_token_binding = AsyncMock(return_value=True)
+
+                await tb._get_or_create_shared_browser(
+                    token_proxy_url=req_proxy,
+                    token_id=req_token,
+                )
+                self.assertEqual(recycle_calls, [(expected_reason, True)])
 
 
 class CaptchaRequestContextTests(unittest.IsolatedAsyncioTestCase):

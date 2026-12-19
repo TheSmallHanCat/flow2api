@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import inspect
 import json
 import math
 import time
@@ -22,6 +23,7 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
+from .token_manager import is_fatal_session_auth_error
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -2141,7 +2143,13 @@ class GenerationHandler:
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
                     if token:
-                        await self.token_manager.record_error(token.id)
+                        quarantined = False
+                        if self._should_count_token_error(error_msg):
+                            quarantined = await self._maybe_quarantine_expired_token(
+                                token, error_msg
+                            )
+                        if not quarantined:
+                            await self.token_manager.record_error(token.id)
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
                     perf_trace["status"] = "failed"
@@ -2308,7 +2316,11 @@ class GenerationHandler:
                         )
                 if token:
                     if self._should_count_token_error(e):
-                        await self.token_manager.record_error(token.id)
+                        quarantined = await self._maybe_quarantine_expired_token(
+                            token, e
+                        )
+                        if not quarantined:
+                            await self.token_manager.record_error(token.id)
                     else:
                         debug_logger.log_info(
                             f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(e)[:200]}"
@@ -2366,6 +2378,47 @@ class GenerationHandler:
         """账号配额耗尽：换一个账号通常可以成功。"""
         return "public_error_user_quota_reached" in str(error or "").lower()
 
+    async def _refresh_token_credentials_snapshot(self, token) -> bool:
+        """Reload fresh cookies/AT from token_manager before RPC submission so a
+        mid-upload background cookie rotation cannot trigger a stale-cookie 401."""
+        token_manager = getattr(self, "token_manager", None)
+        getter = (
+            getattr(token_manager, "get_token", None)
+            if token_manager is not None
+            else None
+        )
+        if not callable(getter) or not inspect.iscoroutinefunction(getter):
+            return False
+        token_id = getattr(token, "id", None)
+        if token_id is None:
+            return False
+        try:
+            latest = await getter(token_id)
+        except Exception as e:
+            debug_logger.log_warning(
+                f"[GENERATION] 同步 Token {token_id} 最新凭据快照失败: {str(e)[:200]}"
+            )
+            return False
+        if not latest or not getattr(latest, "is_active", True):
+            return False
+        updated = False
+        latest_cookies = getattr(latest, "google_cookies", None)
+        if latest_cookies and latest_cookies != getattr(token, "google_cookies", None):
+            token.google_cookies = latest_cookies
+            updated = True
+        latest_at = getattr(latest, "at", None)
+        if latest_at and latest_at != getattr(token, "at", None):
+            token.at = latest_at
+            updated = True
+        latest_exp = getattr(latest, "at_expires", None)
+        if latest_exp is not None and latest_exp != getattr(token, "at_expires", None):
+            token.at_expires = latest_exp
+        if updated:
+            debug_logger.log_info(
+                f"[GENERATION] 提交前已刷新 Token {token_id} 的最新旋转 Cookie/AT 快照"
+            )
+        return updated
+
     async def _refresh_token_credits(self, token) -> Optional[int]:
         """配额耗尽后刷新并落库余额，作为冷却解除的基准；失败时退回已知余额。"""
         try:
@@ -2386,6 +2439,33 @@ class GenerationHandler:
     def _is_unusual_activity_error(error: Exception) -> bool:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
+
+    async def _maybe_quarantine_expired_token(self, token: Any, error: Any) -> bool:
+        """Quarantine a token immediately when a live request hits a fatal session auth error."""
+        if not token or not is_fatal_session_auth_error(error):
+            return False
+        quarantine_fn = getattr(self.token_manager, "quarantine_expired_token", None)
+        if not inspect.iscoroutinefunction(quarantine_fn):
+            return False
+        try:
+            try:
+                params = inspect.signature(quarantine_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "expected_cookies" in params:
+                return bool(
+                    await quarantine_fn(
+                        token.id,
+                        str(error),
+                        expected_cookies=getattr(token, "google_cookies", None),
+                    )
+                )
+            return bool(await quarantine_fn(token.id, str(error)))
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[SESSION_QUARANTINE] Token {getattr(token, 'id', '?')} 隔离失败（已忽略）: {exc}"
+            )
+            return False
 
     def _should_count_token_error(self, error: Exception) -> bool:
         """判断失败是否应计入 token 连续错误。
@@ -2545,6 +2625,7 @@ class GenerationHandler:
 
             native_2k_used = False
             generate_started_at = time.time()
+            await self._refresh_token_credentials_snapshot(token)
             if use_native_2k:
                 try:
                     (
@@ -3294,6 +3375,7 @@ class GenerationHandler:
             if stream:
                 yield self._create_stream_chunk("提交视频生成任务...\n")
             submit_started_at = time.time()
+            await self._refresh_token_credentials_snapshot(token)
 
             # I2V: 首尾帧生成
             if video_type == "i2v" and start_media_id:
