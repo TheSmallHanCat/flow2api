@@ -56,6 +56,8 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
             select_token=AsyncMock(return_value=token),
             release_pending=AsyncMock(),
             clear_quota_cooldown=Mock(),
+            mark_quota_cooldown=Mock(),
+            mark_risk_cooldown=Mock(),
         )
         db = SimpleNamespace(
             update_token=AsyncMock(),
@@ -436,6 +438,59 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(chunks), 1)
         token_manager.record_error.assert_not_awaited()
+
+    async def test_daily_and_per_model_quota_errors_exempt_token_error(self):
+        self.assertIn(
+            "public_error_per_model_daily_quota_reached", NON_TOKEN_FAULT_MARKERS
+        )
+        self.assertIn("public_error_daily_quota_reached", NON_TOKEN_FAULT_MARKERS)
+
+        quota_errors = (
+            "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED",
+            "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_DAILY_QUOTA_REACHED",
+        )
+        for quota_error in quota_errors:
+            with self.subTest(error=quota_error):
+                handler, _, _ = self._make_handler()
+                self.assertFalse(handler._should_count_token_error(quota_error))
+                self.assertFalse(
+                    handler._should_count_token_error(RuntimeError(quota_error))
+                )
+
+                # Exception path (triggers quota cooldown failover without refreshing credits or recording error)
+                handler, token_manager, _ = self._make_handler(
+                    image_exception=RuntimeError(quota_error)
+                )
+                handler._refresh_token_credits = AsyncMock(return_value=100)
+                first_token = handler.load_balancer.select_token.return_value
+                handler.load_balancer.select_token = AsyncMock(
+                    side_effect=[first_token, None]
+                )
+                chunks = [
+                    c
+                    async for c in handler.handle_generation(
+                        "nano-banana-3", "a ceramic mug", stream=False
+                    )
+                ]
+                self.assertEqual(len(chunks), 1)
+                token_manager.record_error.assert_not_awaited()
+                handler._refresh_token_credits.assert_not_awaited()
+                handler.load_balancer.mark_quota_cooldown.assert_called_once_with(
+                    1, "image", credits=None
+                )
+
+                # Result-failure path
+                handler, token_manager, _ = self._make_handler(
+                    image_error_msg=quota_error
+                )
+                chunks = [
+                    c
+                    async for c in handler.handle_generation(
+                        "nano-banana-3", "a ceramic mug", stream=False
+                    )
+                ]
+                self.assertEqual(len(chunks), 1)
+                token_manager.record_error.assert_not_awaited()
 
 
 if __name__ == "__main__":

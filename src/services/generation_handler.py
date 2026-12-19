@@ -33,6 +33,8 @@ NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
             "recaptcha 错误",
             "public_error_unusual_activity",
             "public_error_user_quota_reached",
+            "public_error_per_model_daily_quota_reached",
+            "public_error_daily_quota_reached",
             "too much traffic",
             "error_no_slot_available",
             "打码服务资源不足",
@@ -2322,11 +2324,22 @@ class GenerationHandler:
                 ):
                     scope = "image" if generation_type != "video" else "video"
                     if is_quota_error:
-                        credits = await self._refresh_token_credits(token)
+                        error_text = str(e or "").lower()
+                        is_daily_model_quota = (
+                            "per_model_daily_quota_reached" in error_text
+                            or "daily_quota_reached" in error_text
+                        )
+                        credits = (
+                            None
+                            if is_daily_model_quota
+                            else await self._refresh_token_credits(token)
+                        )
                         self.load_balancer.mark_quota_cooldown(
                             token.id, scope, credits=credits
                         )
-                        failover_reason = "配额耗尽"
+                        failover_reason = (
+                            "每日模型限额" if is_daily_model_quota else "配额耗尽"
+                        )
                         failover_notice = "当前账号配额已用尽，正在切换其他账号重试...\n"
                     else:
                         risk_failures += 1
@@ -2412,8 +2425,16 @@ class GenerationHandler:
 
     @staticmethod
     def _is_quota_exhausted_error(error: Exception) -> bool:
-        """账号配额耗尽：换一个账号通常可以成功。"""
-        return "public_error_user_quota_reached" in str(error or "").lower()
+        """账号配额/每日模型限额耗尽：换一个账号通常可以成功。"""
+        text = str(error or "").lower()
+        return any(
+            marker in text
+            for marker in (
+                "public_error_user_quota_reached",
+                "public_error_per_model_daily_quota_reached",
+                "public_error_daily_quota_reached",
+            )
+        )
 
     async def _refresh_token_credits(self, token) -> Optional[int]:
         """配额耗尽后刷新并落库余额，作为冷却解除的基准；失败时退回已知余额。"""

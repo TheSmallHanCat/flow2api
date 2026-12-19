@@ -46,6 +46,8 @@ class LoadBalancer:
         self._quota_cooldown: Dict[tuple[int, str], float] = {}
         # 配额耗尽时记录的余额；余额高于该值说明已充值，解除冷却
         self._quota_credits: Dict[tuple[int, str], int] = {}
+        # 显式标记配额/每日限额耗尽（包含 credits=None 的每日模型限额冷却）
+        self._quota_exhausted: set[tuple[int, str]] = set()
         # 连续风控次数，用于递增风控冷却
         self._risk_streak: Dict[tuple[int, str], int] = {}
 
@@ -70,6 +72,7 @@ class LoadBalancer:
         """
         key = (token_id, scope)
         self._quota_cooldown[key] = time.monotonic() + seconds
+        self._quota_exhausted.add(key)
         if credits is None:
             self._quota_credits.pop(key, None)
         else:
@@ -105,6 +108,9 @@ class LoadBalancer:
             for key in list(state):
                 if key[0] == token_id and (scope is None or key[1] == scope):
                     state.pop(key, None)
+        for key in list(self._quota_exhausted):
+            if key[0] == token_id and (scope is None or key[1] == scope):
+                self._quota_exhausted.discard(key)
 
     def _in_quota_cooldown(
         self, token_id: int, scope: Optional[str], credits: Optional[int] = None
@@ -118,6 +124,7 @@ class LoadBalancer:
         if time.monotonic() >= expires_at:
             self._quota_cooldown.pop(key, None)
             self._quota_credits.pop(key, None)
+            self._quota_exhausted.discard(key)
             return False
         exhausted_credits = self._quota_credits.get(key)
         if (
@@ -128,6 +135,7 @@ class LoadBalancer:
             # 余额比耗尽时高，说明已充值或额度已刷新
             self._quota_cooldown.pop(key, None)
             self._quota_credits.pop(key, None)
+            self._quota_exhausted.discard(key)
             return False
         return True
 
@@ -365,15 +373,36 @@ class LoadBalancer:
                 for_image_generation=for_image_generation,
                 for_video_generation=for_video_generation,
             )
+            in_cooldown = self._in_quota_cooldown(
+                token.id, scope, getattr(token, "credits", None)
+            )
+            key = (token.id, scope) if scope is not None else None
+            risk_streak = (
+                self._risk_streak.get(key, 0) if (in_cooldown and key is not None) else 0
+            )
+            quota_exhausted = bool(
+                in_cooldown
+                and key is not None
+                and (
+                    key in self._quota_exhausted
+                    or key in self._quota_credits
+                    or risk_streak == 0
+                )
+            )
+            cooldown_rank = (
+                (1, 1 if quota_exhausted else 0, risk_streak)
+                if in_cooldown
+                else (0, 0, 0)
+            )
             available_tokens.append(
                 {
-                "token": token,
-                "inflight": inflight,
-                "remaining": remaining,
-                "needs_refresh": self.token_manager.needs_at_refresh(token),
-                    "quota_cooldown": self._in_quota_cooldown(
-                        token.id, scope, getattr(token, "credits", None)
-                    ),
+                    "token": token,
+                    "inflight": inflight,
+                    "remaining": remaining,
+                    "needs_refresh": self.token_manager.needs_at_refresh(token),
+                    "quota_cooldown": in_cooldown,
+                    "risk_streak": risk_streak,
+                    "cooldown_rank": cooldown_rank,
                     "random": random.random(),
                 }
             )
@@ -399,8 +428,11 @@ class LoadBalancer:
                 scenario = "video"
 
             ordered_candidates = []
+            min_cooldown_rank = min(item["cooldown_rank"] for item in available_tokens)
             round_robin_candidates = [
-                item for item in available_tokens if not item["quota_cooldown"]
+                item
+                for item in available_tokens
+                if item["cooldown_rank"] == min_cooldown_rank
             ] or available_tokens
             first_candidate = await self._select_round_robin(
                 round_robin_candidates, scenario
@@ -435,8 +467,8 @@ class LoadBalancer:
         if ready_candidates and refresh_candidates:
             available_tokens = ready_candidates + refresh_candidates
 
-        # 配额冷却中的 token 排到最后（稳定排序，保持上面的顺序）
-        available_tokens.sort(key=lambda item: 1 if item["quota_cooldown"] else 0)
+        # 配额/风控冷却中的 token 排到最后；全员冷却时按连续风控次数从低到高排序，避免反复撞最受限账号
+        available_tokens.sort(key=lambda item: item["cooldown_rank"])
         if preferred_token_id is not None:
             available_tokens.sort(
                 key=lambda item: 0 if item["token"].id == preferred_token_id else 1

@@ -144,6 +144,75 @@ class TokenQuotaFailoverTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(attempted, [2])
 
+    async def test_daily_and_per_model_quota_fail_over_without_credit_refresh_or_ban(self):
+        daily_errors = (
+            "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED",
+            "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_DAILY_QUOTA_REACHED",
+        )
+        for daily_error in daily_errors:
+            with self.subTest(error=daily_error):
+                handler, _ = _build_handler([_token(1), _token(2)], set())
+                handler._refresh_token_credits = AsyncMock(return_value=16730)
+                seen_tokens = []
+
+                async def fake_image(
+                    self_handler, token, *args, generation_result=None, **kwargs
+                ):
+                    seen_tokens.append(token.id)
+                    if len(seen_tokens) == 1:
+                        raise RuntimeError(daily_error)
+                    self_handler._mark_generation_succeeded(generation_result)
+                    yield f"ok-from-token-{token.id}"
+
+                handler._handle_image_generation = fake_image.__get__(
+                    handler, GenerationHandler
+                )
+                with patch("src.services.generation_handler.record_generation_result"):
+                    chunks = [
+                        chunk
+                        async for chunk in handler.handle_generation(
+                            model="nano-banana-3",
+                            prompt="hello",
+                            stream=False,
+                        )
+                    ]
+
+                self.assertEqual(len(seen_tokens), 2)
+                self.assertEqual(set(seen_tokens), {1, 2})
+                first_token_id, second_token_id = seen_tokens
+                self.assertIn(f"ok-from-token-{second_token_id}", chunks)
+                handler._refresh_token_credits.assert_not_awaited()
+                handler.token_manager.refresh_credits.assert_not_awaited()
+                handler.token_manager.record_error.assert_not_awaited()
+                self.assertNotIn(
+                    (first_token_id, "image"), handler.load_balancer._quota_credits
+                )
+                self.assertTrue(
+                    handler.load_balancer._in_quota_cooldown(
+                        first_token_id, "image", credits=16730
+                    )
+                )
+                self.assertFalse(handler._should_count_token_error(daily_error))
+
+    async def test_daily_quota_failure_summary_uses_daily_model_quota_reason(self):
+        errors = {
+            1: "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED",
+            2: "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_DAILY_QUOTA_REACHED",
+        }
+        handler, _ = _build_handler(
+            [_token(1), _token(2)], set(), errors_by_token=errors
+        )
+        handler._refresh_token_credits = AsyncMock(return_value=100)
+
+        chunks = await _collect(handler)
+
+        error = json.loads(chunks[-1])["error"]["message"]
+        self.assertIn("已尝试 2 个账号均失败", error)
+        self.assertIn("#1 每日模型限额", error)
+        self.assertIn("#2 每日模型限额", error)
+        handler._refresh_token_credits.assert_not_awaited()
+        handler.token_manager.record_error.assert_not_awaited()
+
 
 class TokenUnusualActivityFailoverTests(unittest.IsolatedAsyncioTestCase):
     async def test_switches_to_another_token_on_unusual_activity(self):
@@ -366,6 +435,84 @@ class TokenCooldownPollingTests(unittest.IsolatedAsyncioTestCase):
             ]
 
         self.assertEqual(selected, [1, 2, 1, 2])
+
+    async def test_all_cooled_tokens_prefer_lower_risk_streak_over_heavily_throttled(self):
+        handler, _ = _build_handler([_token(1), _token(2), _token(3)], set())
+        lb = handler.load_balancer
+        # Token 1 repeatedly hit risk limit (streak=4), while tokens 2 & 3 hit once (streak=1)
+        for _ in range(4):
+            lb.mark_risk_cooldown(1, "image")
+        lb.mark_risk_cooldown(2, "image")
+        lb.mark_risk_cooldown(3, "image")
+
+        for _ in range(10):
+            picked = await lb.select_token(for_image_generation=True)
+            self.assertIn(picked.id, (2, 3))
+
+        # Polling mode also avoids high-streak token 1 while lower-streak tokens 2 & 3 exist
+        with patch.object(
+            type(config),
+            "call_logic_mode",
+            new_callable=PropertyMock,
+            return_value="polling",
+        ):
+            polled = [
+                (await lb.select_token(for_image_generation=True)).id
+                for _ in range(4)
+            ]
+        self.assertEqual(polled, [2, 3, 2, 3])
+
+    async def test_select_token_ranks_non_cooled_then_risk_streak_then_quota_exhausted(
+        self,
+    ):
+        for mode in ("random", "polling"):
+            with self.subTest(mode=mode):
+                tokens = [_token(i) for i in range(1, 6)]
+                handler, _ = _build_handler(tokens, set())
+                lb = handler.load_balancer
+
+                # Token 1: healthy (not cooled)
+                # Token 2: risk_streak=1
+                lb.mark_risk_cooldown(2, "image")
+                # Token 3: risk_streak=3
+                for _ in range(3):
+                    lb.mark_risk_cooldown(3, "image")
+                # Token 4: quota exhausted with cached credits
+                lb.mark_quota_cooldown(4, "image", credits=100)
+                # Token 5: daily/per-model quota exhausted (credits=None)
+                lb.mark_quota_cooldown(5, "image", credits=None)
+
+                with patch.object(
+                    type(config),
+                    "call_logic_mode",
+                    new_callable=PropertyMock,
+                    return_value=mode,
+                ):
+                    # Non-cooled token always comes first
+                    for _ in range(5):
+                        picked = await lb.select_token(for_image_generation=True)
+                        self.assertEqual(picked.id, 1)
+
+                    # Once non-cooled is excluded, lower risk_streak (2) beats higher (3) and quota-exhausted (4, 5)
+                    for _ in range(5):
+                        picked = await lb.select_token(
+                            for_image_generation=True, exclude_token_ids={1}
+                        )
+                        self.assertEqual(picked.id, 2)
+
+                    # Higher risk_streak (3) still beats quota-exhausted (4, 5)
+                    for _ in range(5):
+                        picked = await lb.select_token(
+                            for_image_generation=True, exclude_token_ids={1, 2}
+                        )
+                        self.assertEqual(picked.id, 3)
+
+                    # Only quota-exhausted tokens remain last
+                    for _ in range(5):
+                        picked = await lb.select_token(
+                            for_image_generation=True, exclude_token_ids={1, 2, 3}
+                        )
+                        self.assertIn(picked.id, (4, 5))
 
 
 if __name__ == "__main__":
