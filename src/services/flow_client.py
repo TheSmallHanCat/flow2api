@@ -10,7 +10,7 @@ import base64
 import gzip
 import ssl
 import re
-from typing import Dict, Any, Optional, List, Union, Callable, Awaitable
+from typing import Dict, Any, Optional, List, Tuple, Union, Callable, Awaitable
 from urllib.parse import quote, urljoin, urlparse
 import urllib.error
 import urllib.request
@@ -35,6 +35,69 @@ try:
     import httpx
 except ImportError:
     httpx = None
+
+
+TIMEOUT_ERROR_MARKERS: Tuple[str, ...] = (
+    "timed out",
+    "timeout",
+    "curl: (28)",
+    "connection timed out",
+    "operation timed out",
+)
+
+PROXY_CONNECTION_ERROR_MARKERS: Tuple[str, ...] = (
+    "failed to connect to 127.0.0.1 port",
+    "failed to connect to localhost port",
+    "proxyerror",
+    "proxy error",
+    "failed to connect to proxy",
+    "couldn't connect to server",
+    "could not resolve proxy",
+    "proxy handshake",
+    "connect tunnel failed",
+    "tunnel connection failed",
+    "curl: (5)",
+    "curl: (7)",
+    "curl: (97)",
+)
+
+RETRYABLE_NETWORK_ERROR_MARKERS: Tuple[str, ...] = (
+    "curl: (6)",
+    "curl: (28)",
+    "curl: (35)",
+    "curl: (52)",
+    "curl: (56)",
+    "curl: (60)",
+    "could not resolve host",
+    "ssl_error_syscall",
+    "tls connect error",
+    "ssl connect error",
+    "connection reset",
+    "connection aborted",
+    "connection was reset",
+    "connection timed out",
+    "timed out",
+    "timeout",
+    "unexpected eof",
+    "empty reply from server",
+    "recv failure",
+    "send failure",
+    "connection refused",
+    "network is unreachable",
+    "remote host closed connection",
+)
+
+TRANSPORT_FAULT_MARKERS: Tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *PROXY_CONNECTION_ERROR_MARKERS,
+            *RETRYABLE_NETWORK_ERROR_MARKERS,
+            *TIMEOUT_ERROR_MARKERS,
+            "could not connect",
+            "failed to connect",
+        )
+    )
+)
 
 
 def _safe_updated_flow_cookies(owner, original) -> str:
@@ -1044,64 +1107,22 @@ class _FlowClientBase(FlowFrontendMixin):
         except Exception as exc:
             raise Exception(f"Invalid JSON response: {body_text[:200]}") from exc
 
-    def _is_timeout_error(self, error: Exception) -> bool:
+    def _is_timeout_error(self, error: Union[Exception, str, None]) -> bool:
         """判断是否为网络超时，便于快速失败重试。"""
-        error_lower = str(error).lower()
-        return any(
-            keyword in error_lower
-            for keyword in [
-            "timed out",
-            "timeout",
-            "curl: (28)",
-            "connection timed out",
-            "operation timed out",
-            ]
-        )
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+            return True
+        error_lower = str(error or "").lower()
+        return any(keyword in error_lower for keyword in TIMEOUT_ERROR_MARKERS)
 
-    def _is_proxy_connection_error(self, error: Exception) -> bool:
+    def _is_proxy_connection_error(self, error: Union[Exception, str, None]) -> bool:
         """识别本地/上游代理不可用导致的连接失败。"""
-        error_lower = str(error).lower()
-        return any(
-            keyword in error_lower
-            for keyword in [
-            "failed to connect to 127.0.0.1 port",
-            "failed to connect to localhost port",
-            "proxyerror",
-            "proxy error",
-            "failed to connect to proxy",
-            "couldn't connect to server",
-            "curl: (7)",
-            ]
-        )
+        error_lower = str(error or "").lower()
+        return any(keyword in error_lower for keyword in PROXY_CONNECTION_ERROR_MARKERS)
 
     def _is_retryable_network_error(self, error_str: str) -> bool:
         """识别可重试的 TLS/连接类网络错误。"""
         error_lower = (error_str or "").lower()
-        return any(
-            keyword in error_lower
-            for keyword in [
-            "curl: (35)",
-            "curl: (52)",
-            "curl: (56)",
-            "ssl_error_syscall",
-            "tls connect error",
-            "ssl connect error",
-            "connection reset",
-            "connection aborted",
-            "connection was reset",
-            "connection timed out",
-            "curl: (28)",
-            "timed out",
-            "timeout",
-            "unexpected eof",
-            "empty reply from server",
-            "recv failure",
-            "send failure",
-            "connection refused",
-            "network is unreachable",
-            "remote host closed connection",
-            ]
-        )
+        return any(keyword in error_lower for keyword in RETRYABLE_NETWORK_ERROR_MARKERS)
 
     def _get_control_plane_timeout(self) -> int:
         """控制轻量控制面请求的超时，避免认证/项目接口长时间挂起。"""
