@@ -929,6 +929,229 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.manager.record_error.assert_not_awaited()
 
+    async def test_refresh_token_credentials_snapshot_updates_and_guards_edge_cases(
+        self,
+    ):
+        handler = GenerationHandler.__new__(GenerationHandler)
+        new_exp = datetime.now(timezone.utc) + timedelta(minutes=50)
+        old_exp = datetime.now(timezone.utc) + timedelta(minutes=10)
+        stale = SimpleNamespace(
+            id=3,
+            is_active=True,
+            google_cookies=VALID_COOKIES,
+            at="old-at",
+            at_expires=old_exp,
+        )
+        fresh = SimpleNamespace(
+            id=3,
+            is_active=True,
+            google_cookies=FRESH_COOKIES,
+            at="new-at",
+            at_expires=new_exp,
+        )
+
+        async def get_fresh(token_id):
+            self.assertEqual(token_id, 3)
+            return fresh
+
+        handler.token_manager = SimpleNamespace(get_token=get_fresh)
+        self.assertTrue(await handler._refresh_token_credentials_snapshot(stale))
+        self.assertEqual(stale.google_cookies, FRESH_COOKIES)
+        self.assertEqual(stale.at, "new-at")
+        self.assertEqual(stale.at_expires, new_exp)
+
+        # Unchanged credentials return False
+        self.assertFalse(await handler._refresh_token_credentials_snapshot(stale))
+
+        # Inactive/quarantined token in DB must not overwrite in-flight snapshot
+        quarantined = SimpleNamespace(
+            id=3,
+            is_active=False,
+            google_cookies=VALID_COOKIES,
+            at="bad-at",
+            at_expires=None,
+        )
+
+        async def get_quarantined(_token_id):
+            return quarantined
+
+        handler.token_manager = SimpleNamespace(get_token=get_quarantined)
+        self.assertFalse(await handler._refresh_token_credentials_snapshot(stale))
+        self.assertEqual(stale.google_cookies, FRESH_COOKIES)
+        self.assertEqual(stale.at, "new-at")
+
+        # Missing token returns False without mutation
+        async def get_missing(_token_id):
+            return None
+
+        handler.token_manager = SimpleNamespace(get_token=get_missing)
+        self.assertFalse(await handler._refresh_token_credentials_snapshot(stale))
+        self.assertEqual(stale.google_cookies, FRESH_COOKIES)
+
+        # Exception from get_token is logged and returns False
+        async def get_raises(_token_id):
+            raise RuntimeError("sqlite busy")
+
+        handler.token_manager = SimpleNamespace(get_token=get_raises)
+        with patch("src.services.generation_handler.debug_logger.log_warning") as log_warning:
+            self.assertFalse(await handler._refresh_token_credentials_snapshot(stale))
+        self.assertTrue(
+            any("sqlite busy" in call.args[0] for call in log_warning.call_args_list)
+        )
+
+        # Missing token_manager, non-async get_token, or missing token.id returns False
+        handler.token_manager = None
+        self.assertFalse(await handler._refresh_token_credentials_snapshot(stale))
+        handler.token_manager = SimpleNamespace(get_token=lambda _id: fresh)
+        self.assertFalse(await handler._refresh_token_credentials_snapshot(stale))
+        handler.token_manager = SimpleNamespace(get_token=get_fresh)
+        self.assertFalse(
+            await handler._refresh_token_credentials_snapshot(SimpleNamespace(id=None))
+        )
+
+    async def test_handle_image_generation_refreshes_rotated_credentials_before_submit(
+        self,
+    ):
+        old_exp = datetime.now(timezone.utc) + timedelta(minutes=15)
+        new_exp = datetime.now(timezone.utc) + timedelta(minutes=55)
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-rotate-img",
+                at="initial-at",
+                at_expires=old_exp,
+                email="rotate-img@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+                current_project_id="proj-live",
+            )
+        )
+        token = await self.db.get_token(token_id)
+        handler = await self._make_generation_handler(token)
+
+        events = []
+
+        async def _upload_with_midflight_rotation(*args, **kwargs):
+            events.append(("upload", kwargs.get("google_cookies"), args[0]))
+            # Simulate background cookie/AT rotation completing during upload
+            await self.db.update_token(
+                token_id,
+                google_cookies=FRESH_COOKIES,
+                at="rotated-at",
+                at_expires=new_exp,
+            )
+            return "media-ref-1"
+
+        async def _generate_image(**kwargs):
+            events.append(("generate_image", kwargs.get("google_cookies"), kwargs.get("at")))
+            return ({"media": []}, "sess-1", {})
+
+        self.flow.upload_image = AsyncMock(side_effect=_upload_with_midflight_rotation)
+        self.flow.generate_image = AsyncMock(side_effect=_generate_image)
+
+        model_config = {
+            "type": "image",
+            "model_name": "NARWHAL",
+            "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+        }
+        chunks = [
+            chunk
+            async for chunk in handler._handle_image_generation(
+                token=token,
+                project_id="proj-live",
+                model_config=model_config,
+                prompt="a glass vase",
+                images=[b"fake-image-bytes"],
+                stream=False,
+            )
+        ]
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(
+            events,
+            [
+                ("upload", VALID_COOKIES, "initial-at"),
+                ("generate_image", FRESH_COOKIES, "rotated-at"),
+            ],
+        )
+        self.assertEqual(token.google_cookies, FRESH_COOKIES)
+        self.assertEqual(token.at, "rotated-at")
+
+    async def test_handle_video_generation_refreshes_rotated_credentials_before_submit(
+        self,
+    ):
+        old_exp = datetime.now(timezone.utc) + timedelta(minutes=15)
+        new_exp = datetime.now(timezone.utc) + timedelta(minutes=55)
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-rotate-vid",
+                at="initial-vid-at",
+                at_expires=old_exp,
+                email="rotate-vid@example.com",
+                google_cookies=VALID_COOKIES,
+                is_active=True,
+                current_project_id="proj-live",
+            )
+        )
+        token = await self.db.get_token(token_id)
+        handler = await self._make_generation_handler(token)
+
+        events = []
+
+        async def _upload_with_midflight_rotation(*args, **kwargs):
+            events.append(("upload", kwargs.get("google_cookies"), args[0]))
+            await self.db.update_token(
+                token_id,
+                google_cookies=FRESH_COOKIES,
+                at="rotated-vid-at",
+                at_expires=new_exp,
+            )
+            return "media-start-1"
+
+        async def _generate_video_start_image(**kwargs):
+            events.append(
+                (
+                    "generate_video_start_image",
+                    kwargs.get("google_cookies"),
+                    kwargs.get("at"),
+                )
+            )
+            return {"operations": []}
+
+        self.flow.upload_image = AsyncMock(side_effect=_upload_with_midflight_rotation)
+        self.flow.generate_video_start_image = AsyncMock(
+            side_effect=_generate_video_start_image
+        )
+
+        model_config = {
+            "type": "video",
+            "video_type": "i2v",
+            "supports_images": True,
+            "min_images": 1,
+            "max_images": 2,
+            "model_key": "veo_3_1_i2v_s_fast_fl",
+            "aspect_ratio": "VIDEO_ASPECT_RATIO_LANDSCAPE",
+        }
+        chunks = [
+            chunk
+            async for chunk in handler._handle_video_generation(
+                token=token,
+                project_id="proj-live",
+                model_config=model_config,
+                prompt="slow camera pan",
+                images=[b"fake-frame-bytes"],
+                stream=False,
+            )
+        ]
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(
+            events,
+            [
+                ("upload", VALID_COOKIES, "initial-vid-at"),
+                ("generate_video_start_image", FRESH_COOKIES, "rotated-vid-at"),
+            ],
+        )
+        self.assertEqual(token.google_cookies, FRESH_COOKIES)
+        self.assertEqual(token.at, "rotated-vid-at")
+
 
 if __name__ == "__main__":
     unittest.main()
