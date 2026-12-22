@@ -255,7 +255,7 @@ class VideoMediaOriginPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
         chunks = []
         async for chunk in handler.handle_generation(
-            model="veo-3.1-fast-extend",
+            model="omni-1.2-flash-extend",
             prompt="continue panning left",
             images=None,
             stream=False,
@@ -329,7 +329,7 @@ class VideoMediaOriginPersistenceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(gh.debug_logger, "log_warning") as mock_warn:
             chunks = []
             async for chunk in handler.handle_generation(
-                model="veo-3.1-fast-extend",
+                model="omni-1.2-flash-extend",
                 prompt="continue camera zoom",
                 images=None,
                 stream=False,
@@ -427,7 +427,7 @@ class VideoMediaOriginPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
         chunks = []
         async for chunk in handler.handle_generation(
-            model="veo-3.1-fast-extend",
+            model="omni-1.2-flash-extend",
             prompt="extend unknown clip",
             images=None,
             stream=False,

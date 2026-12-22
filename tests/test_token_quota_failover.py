@@ -7,7 +7,6 @@ from src.core.config import config
 from src.services.flow_client import FlowClient
 
 from src.services.generation_handler import (
-    MODEL_CONFIG,
     _VIDEO_MEDIA_ORIGINS,
     MAX_RISK_FAILOVER_ATTEMPTS,
     MAX_TOKEN_FAILOVER_ATTEMPTS,
@@ -21,7 +20,7 @@ from src.services.load_balancer import (
 from src.services.token_manager import TokenManager
 
 
-MODEL = "veo-3.1-fast-i2v-6s-landscape"
+MODEL = "veo-3.1-lite-i2v-6s-landscape"
 QUOTA_ERROR = "Flow frontend RPC rejected: rpc=eb1hJf, error=PUBLIC_ERROR_USER_QUOTA_REACHED"
 UNUSUAL_ERROR = "Flow frontend RPC rejected: rpc=eb1hJf, error=PUBLIC_ERROR_UNUSUAL_ACTIVITY"
 
@@ -113,7 +112,7 @@ class TokenQuotaFailoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempted, [])
 
     async def test_extend_conflict_rejected_before_project_mutation(self):
-        model = next(k for k, v in MODEL_CONFIG.items() if v.get("video_type") == "extend")
+        model = "omni-1.2-flash-extend"
         handler, attempted = _build_handler([_token(1), _token(2)], set())
         manager = handler.token_manager
         manager.resolve_or_create_project = AsyncMock()

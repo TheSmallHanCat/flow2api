@@ -115,8 +115,8 @@ class CatalogI18nAndFileCachePerfTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r3.status_code, 200)
-        self.assertEqual(len(r1.json()["data"]), 15)
-        self.assertEqual(len(r2.json()["models"]), 15)
+        self.assertEqual(len(r1.json()["data"]), 10)
+        self.assertEqual(len(r2.json()["models"]), 10)
         self.assertEqual(len(r1.json()["data"]), len(routes._get_openai_model_catalog()))
         self.assertEqual(len(r2.json()["models"]), len(routes._get_gemini_model_catalog()))
 
