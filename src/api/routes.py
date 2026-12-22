@@ -353,24 +353,50 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
     return None
 
 
+def _redact_uri_fallback(cleaned: str) -> str:
+    """Conservatively redact userinfo, query, and fragment when urlparse fails."""
+    scheme, rest = cleaned.split("://", 1)
+    no_fragment = rest.split("#", 1)[0]
+    has_query = "?" in no_fragment
+    before_query = no_fragment.split("?", 1)[0]
+    if "/" in before_query:
+        authority, path = before_query.split("/", 1)
+        path = f"/{path}"
+    else:
+        authority, path = before_query, ""
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    rebuilt = f"{scheme}://{authority}{path}"
+    if has_query:
+        rebuilt = f"{rebuilt}?<redacted>"
+    return rebuilt
+
+
 def _format_untrusted_uri_for_error(uri: str, max_len: int = 160) -> str:
     """Sanitize and bound untrusted URI strings before echoing them in HTTP 400 details."""
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(uri)).strip()
     lowered = cleaned.lower()
-    if lowered.startswith(("http://", "https://")):
-        parsed = urlparse(cleaned)
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
+    if "://" in cleaned and not lowered.startswith("data:"):
         try:
-            port = parsed.port
+            parsed = urlparse(cleaned)
+            host = parsed.hostname or ""
         except ValueError:
-            port = None
-        netloc = f"{host}:{port}" if port is not None else host
-        rebuilt = f"{parsed.scheme}://{netloc}{parsed.path}"
-        if parsed.query:
-            rebuilt = f"{rebuilt}?<redacted>"
-        cleaned = rebuilt
+            cleaned = _redact_uri_fallback(cleaned)
+        else:
+            if parsed.scheme:
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                netloc = f"{host}:{port}" if port is not None else host
+                rebuilt = f"{parsed.scheme}://{netloc}{parsed.path}"
+                if parsed.query:
+                    rebuilt = f"{rebuilt}?<redacted>"
+                cleaned = rebuilt
+            else:
+                cleaned = _redact_uri_fallback(cleaned)
 
     if len(cleaned) > max_len:
         return f"{cleaned[:max_len]}... (truncated, {len(uri)} chars total)"

@@ -59,6 +59,53 @@ class TestImageUriErrorSanitization(unittest.IsolatedAsyncioTestCase):
         loaded = await routes._load_image_bytes_from_uri(data_url)
         self.assertEqual(loaded, payload)
 
+    async def test_malformed_ipv6_urls_return_400_and_redact_secrets(self):
+        cases = [
+            "https://[::1",
+            "https://[invalid-ipv6/foo",
+            "https://alice:super-secret@[invalid-ipv6/foo?token=topsecret#frag",
+        ]
+        with patch.object(routes, "retrieve_image_data", AsyncMock(return_value=None)):
+            for uri in cases:
+                with self.subTest(uri=uri):
+                    with self.assertRaises(HTTPException) as ctx:
+                        await routes._load_image_bytes_from_uri(uri)
+                    self.assertEqual(ctx.exception.status_code, 400)
+                    detail = str(ctx.exception.detail)
+                    self.assertNotIn("alice", detail)
+                    self.assertNotIn("super-secret", detail)
+                    self.assertNotIn("topsecret", detail)
+                    self.assertNotIn("#frag", detail)
+
+        self.assertEqual(
+            routes._format_untrusted_uri_for_error(
+                "https://alice:super-secret@[invalid-ipv6/foo?token=topsecret#frag"
+            ),
+            "https://[invalid-ipv6/foo?<redacted>",
+        )
+
+    async def test_non_http_schemes_redact_userinfo_query_and_fragment(self):
+        ftp_uri = "ftp://alice:secret@example.com/file?token=secret#frag"
+        with self.assertRaises(HTTPException) as ctx:
+            await routes._load_image_bytes_from_uri(ftp_uri)
+        self.assertEqual(ctx.exception.status_code, 400)
+        ftp_detail = str(ctx.exception.detail)
+        self.assertIn("ftp://example.com/file?<redacted>", ftp_detail)
+        self.assertNotIn("alice", ftp_detail)
+        self.assertNotIn("secret", ftp_detail)
+        self.assertNotIn("#frag", ftp_detail)
+
+        custom_tmp_uri = "custom://alice:secret@example.com/tmp/img.png?sig=secret#frag"
+        with patch.object(routes, "retrieve_image_data", AsyncMock(return_value=None)):
+            with self.assertRaises(HTTPException) as ctx:
+                await routes._load_image_bytes_from_uri(custom_tmp_uri)
+        self.assertEqual(ctx.exception.status_code, 400)
+        custom_detail = str(ctx.exception.detail)
+        self.assertIn("custom://example.com/tmp/img.png?<redacted>", custom_detail)
+        self.assertNotIn("alice", custom_detail)
+        self.assertNotIn("secret", custom_detail)
+        self.assertNotIn("#frag", custom_detail)
+
 
 if __name__ == "__main__":
     unittest.main()
