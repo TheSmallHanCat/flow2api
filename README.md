@@ -25,6 +25,17 @@
   Thanks to <strong>useapi.net</strong> for sponsoring this project! <strong>One subscription, every API</strong>: useapi.net runs hosted APIs on your own Google account: <strong>Google Flow</strong> (Veo 3.1, audio-native <strong>Omni 1.2 Flash</strong> at 3 to 15 seconds with extend and voices, Nano Banana Pro), <strong>Google Vids</strong> (Omni 1.2 Flash 15-second videos, 30-second talking avatar videos from a photo, text to speech, <strong>no captcha</strong>, an allowance separate from Flow, so using both on one account roughly doubles your Omni capacity), <strong>Google Flow Music</strong> (full songs with Lyria 3.5), <strong>Gemini Notebook</strong> (NotebookLM) and <strong>Meta Muse</strong> (muse.ai, free plan included). Nothing to self-host. The same flat $15/month also covers Dreamina, Kling, PixVerse, MiniMax, Mureka, Runway and more. <a href="https://useapi.net/docs/articles/gemini-omni-1-2-flash-api?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Omni 1.2 guide</a> · <a href="https://useapi.net/docs/api-google-flow-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Flow docs</a> · <a href="https://useapi.net/docs/api-google-vids-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Vids docs</a> · <a href="https://buy.stripe.com/8x2aEX4Bd8Vh9PMg4qeUU03?client_reference_id=flow2api">Subscribe</a>
 </td>
 </tr>
+<tr>
+<td width="180" align="center" valign="middle">
+  <a href="https://www.ipwo.net/?ref=githubflow2api">
+    <img src="static/sponsors/ipwo-logo.png" alt="IPWO" width="150">
+  </a>
+</td>
+<td valign="middle">
+  感谢 <a href="https://www.ipwo.net/?ref=githubflow2api"><strong>IPWO</strong></a> 赞助本项目，为 AI 应用与自动化工作流提供稳定的网络连接支持。IPWO 提供全球住宅代理 IP 服务，拥有超过 9,000 万个住宅 IP，覆盖 195+ 个国家和地区，支持 HTTP(S) 和 SOCKS5。动态住宅代理可免费测试，静态住宅代理低至 <strong>9.9 元/月/条</strong>。优惠码：<code>0204</code>。<br>官网：<a href="https://www.ipwo.net/?ref=githubflow2api">www.ipwo.net</a><br><br>
+  Thanks to <a href="https://www.ipwo.net/?ref=githubflow2api"><strong>IPWO</strong></a> for sponsoring this project and providing reliable connectivity for AI applications and automated workflows. IPWO offers over 90 million residential IPs across 195+ countries and regions, with support for HTTP(S) and SOCKS5. Rotating residential proxies are available for a free trial. Static residential proxies start at <strong>¥9.90 per IP per month</strong>. Promo code: <code>0204</code>.<br>Website: <a href="https://www.ipwo.net/?ref=githubflow2api">www.ipwo.net</a>
+</td>
+</tr>
 </table>
 
 ## ✨ 核心特性
