@@ -15,13 +15,45 @@ KNOWN_PAYGATE_TIERS = {
     PAYGATE_TIER_TIER1P5,
 }
 
+CONFIRMED_HIGH_PAYGATE_TIERS = {
+    PAYGATE_TIER_TWO,
+    PAYGATE_TIER_TIER1P5,
+}
+
 
 def normalize_user_paygate_tier(user_paygate_tier: Optional[str]) -> str:
     """Normalize an account tier, defaulting unknown values to free tier."""
-    normalized = (user_paygate_tier or "").strip()
+    normalized = str(user_paygate_tier or "").strip().upper()
     if normalized in KNOWN_PAYGATE_TIERS:
         return normalized
     return PAYGATE_TIER_NOT_PAID
+
+
+def canonicalize_paygate_tier(user_paygate_tier: Optional[str]) -> Optional[str]:
+    """Trim and uppercase known paygate tiers while preserving None/unknown values."""
+    cleaned = str(user_paygate_tier or "").strip()
+    if not cleaned:
+        return None
+    upper = cleaned.upper()
+    if upper in KNOWN_PAYGATE_TIERS:
+        return upper
+    return cleaned
+
+
+def preserve_confirmed_paygate_tier(
+    existing_tier: Optional[str],
+    incoming_tier: Optional[str],
+) -> Optional[str]:
+    """Keep a confirmed Ultra/TIER1P5 tier when nzlxg returns a lower synthetic tier."""
+    existing_canonical = canonicalize_paygate_tier(existing_tier)
+    incoming_canonical = canonicalize_paygate_tier(incoming_tier)
+    if existing_canonical in CONFIRMED_HIGH_PAYGATE_TIERS:
+        if incoming_canonical is None or (
+            get_paygate_tier_rank(incoming_canonical)
+            < get_paygate_tier_rank(existing_canonical)
+        ):
+            return existing_canonical
+    return incoming_canonical
 
 
 def get_paygate_tier_rank(user_paygate_tier: Optional[str]) -> int:

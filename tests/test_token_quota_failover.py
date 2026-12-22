@@ -335,7 +335,7 @@ class TokenCreditRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.manager = TokenManager.__new__(TokenManager)
         self.manager.db = MagicMock()
         self.manager.db.get_token = AsyncMock(return_value=self.token)
-        self.manager.db.update_token = AsyncMock()
+        self.manager.db.update_token_if_cookie_matches = AsyncMock(return_value=True)
         self.manager.ensure_valid_token = AsyncMock(return_value=self.token)
         self.manager.flow_client = MagicMock()
         self.manager.flow_client.get_credits = AsyncMock()
@@ -350,7 +350,7 @@ class TokenCreditRefreshTests(unittest.IsolatedAsyncioTestCase):
         lb.mark_quota_cooldown(self.token.id, "video", credits=credits)
 
         self.assertEqual(credits, self.token.credits)
-        self.manager.db.update_token.assert_not_awaited()
+        self.manager.db.update_token_if_cookie_matches.assert_not_awaited()
         self.assertTrue(
             lb._in_quota_cooldown(self.token.id, "video", self.token.credits)
         )
@@ -364,15 +364,17 @@ class TokenCreditRefreshTests(unittest.IsolatedAsyncioTestCase):
         credits = await self.handler._refresh_token_credits(self.token)
 
         self.assertEqual(credits, 0)
-        self.manager.db.update_token.assert_awaited_once_with(
-            self.token.id, credits=0, user_paygate_tier="PAYGATE_TIER_ONE"
+        self.manager.db.update_token_if_cookie_matches.assert_awaited_once_with(
+            self.token.id, "", credits=0, user_paygate_tier="PAYGATE_TIER_ONE",
+            preserve_confirmed_paygate_tier=True,
+            expected_email=self.token.email, expected_login_account=None,
         )
 
     async def test_default_refresh_keeps_existing_failure_contract(self):
         self.manager.flow_client.get_credits.side_effect = OSError("connection failed")
 
         self.assertEqual(await self.manager.refresh_credits(self.token.id), 0)
-        self.manager.db.update_token.assert_not_awaited()
+        self.manager.db.update_token_if_cookie_matches.assert_not_awaited()
 
 
 class TokenCooldownPollingTests(unittest.IsolatedAsyncioTestCase):

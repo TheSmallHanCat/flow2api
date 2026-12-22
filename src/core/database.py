@@ -10,6 +10,12 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
+from .account_tiers import (
+    PAYGATE_TIER_TIER1P5,
+    PAYGATE_TIER_TWO,
+    canonicalize_paygate_tier,
+    get_paygate_tier_rank,
+)
 from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type
 from .models import (
     Token,
@@ -27,6 +33,8 @@ from .models import (
     CallLogicConfig,
     TokenRefreshConfig,
 )
+
+_UNSET = object()
 
 
 class Database:
@@ -1569,10 +1577,47 @@ class Database:
                 await db.execute(query, params)
                 await db.commit()
 
+    @staticmethod
+    def _build_preserve_paygate_tier_assignment(
+        incoming_tier: Optional[str],
+    ) -> Tuple[str, List[Any]]:
+        """Build an atomic SQL assignment preserving confirmed high tiers in DB."""
+        incoming_value = canonicalize_paygate_tier(incoming_tier)
+        incoming_rank = (
+            get_paygate_tier_rank(incoming_value) if incoming_value is not None else -1
+        )
+        higher_confirmed_tiers = [
+            tier
+            for tier in (PAYGATE_TIER_TIER1P5, PAYGATE_TIER_TWO)
+            if get_paygate_tier_rank(tier) > incoming_rank
+        ]
+        if not higher_confirmed_tiers:
+            return "user_paygate_tier = ?", [incoming_value]
+
+        when_clauses: List[str] = []
+        params: List[Any] = []
+        for tier in higher_confirmed_tiers:
+            when_clauses.append(
+                "WHEN UPPER(TRIM(COALESCE(user_paygate_tier, ''))) = ? THEN ?"
+            )
+            params.extend([tier, tier])
+        params.append(incoming_value)
+        return (
+            f"user_paygate_tier = CASE {' '.join(when_clauses)} ELSE ? END",
+            params,
+        )
+
     async def update_token_if_cookie_matches(
-        self, token_id: int, expected_cookies: str, **kwargs
+        self,
+        token_id: int,
+        expected_cookies: str,
+        *,
+        preserve_confirmed_paygate_tier: bool = False,
+        expected_email: Any = _UNSET,
+        expected_login_account: Any = _UNSET,
+        **kwargs,
     ) -> bool:
-        """Save a refresh without overwriting a newer account Cookie push."""
+        """Save a refresh without overwriting a newer account Cookie push or identity change."""
         allowed = {
             "google_cookies", "st", "at", "at_expires", "credits",
             "user_paygate_tier", "last_st_refresh_at", "last_st_refresh_result",
@@ -1581,10 +1626,31 @@ class Database:
         if not kwargs or not set(kwargs).issubset(allowed):
             raise ValueError("Invalid cookie refresh fields")
         async with self._connect(write=True) as db:
-            assignments = ", ".join(f"{key} = ?" for key in kwargs)
+            assignments: List[str] = []
+            params: List[Any] = []
+            for key, value in kwargs.items():
+                if key == "user_paygate_tier" and preserve_confirmed_paygate_tier:
+                    clause, clause_params = self._build_preserve_paygate_tier_assignment(
+                        value
+                    )
+                    assignments.append(clause)
+                    params.extend(clause_params)
+                else:
+                    assignments.append(f"{key} = ?")
+                    params.append(value)
+
+            where_clauses = ["id = ?", "COALESCE(google_cookies, '') = ?"]
+            where_params: List[Any] = [token_id, expected_cookies or ""]
+            if expected_email is not _UNSET:
+                where_clauses.append("LOWER(TRIM(COALESCE(email, ''))) = ?")
+                where_params.append(str(expected_email or "").strip().lower())
+            if expected_login_account is not _UNSET:
+                where_clauses.append("LOWER(TRIM(COALESCE(login_account, ''))) = ?")
+                where_params.append(str(expected_login_account or "").strip().lower())
+
             cursor = await db.execute(
-                f"UPDATE tokens SET {assignments} WHERE id = ? AND COALESCE(google_cookies, '') = ?",
-                [*kwargs.values(), token_id, expected_cookies or ""],
+                f"UPDATE tokens SET {', '.join(assignments)} WHERE {' AND '.join(where_clauses)}",
+                [*params, *where_params],
             )
             await db.commit()
             return cursor.rowcount > 0
