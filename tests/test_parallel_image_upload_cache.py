@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import hashlib
 import os
 import sqlite3
@@ -14,11 +15,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.core.account_tiers import PAYGATE_TIER_ONE
 from src.core.database import Database
+from src.core.models import Project, Token
 from src.services import generation_handler as gh
+from src.services.flow_frontend import FlowFrontendMixin
 from src.services.generation_handler import (
     GenerationHandler,
     _is_stale_uploaded_media_error,
+    evict_uploaded_image_cache_for_project,
+    evict_uploaded_image_cache_for_token,
 )
+from src.services.token_manager import TokenManager
 
 
 def _make_token(token_id: int = 1, project_id: str = "proj-1"):
@@ -123,25 +129,28 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_parallel_upload_runs_concurrently_and_preserves_order(self):
         images = [f"image-bytes-{i}".encode("utf-8") for i in range(4)]
-        # Later images finish faster so order must be preserved by index, not completion order
-        delays = {
-            images[0]: 0.16,
-            images[1]: 0.14,
-            images[2]: 0.12,
-            images[3]: 0.10,
-        }
+        index_by_bytes = {images[i]: i for i in range(4)}
         expected_ids = {images[i]: f"media-id-{i}" for i in range(4)}
         active = 0
         peak_active = 0
         completion_order = []
+        release_gates = {images[i]: asyncio.Event() for i in range(4)}
 
         async def fake_upload(at, image_bytes, aspect_ratio, **kwargs):
             nonlocal active, peak_active
+            idx = index_by_bytes[image_bytes]
             active += 1
             peak_active = max(peak_active, active)
             try:
-                await asyncio.sleep(delays[image_bytes])
+                # Wait until all 4 uploads are simultaneously active, then release
+                # in strict reverse index order (3 -> 2 -> 1 -> 0) to prove both
+                # peak_active == 4 and index-order preservation without wall-clock sleeps.
+                if active == 4:
+                    release_gates[images[3]].set()
+                await asyncio.wait_for(release_gates[image_bytes].wait(), timeout=2.0)
                 completion_order.append(expected_ids[image_bytes])
+                if idx > 0:
+                    release_gates[images[idx - 1]].set()
                 return expected_ids[image_bytes]
             finally:
                 active -= 1
@@ -150,37 +159,76 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler.flow_client.upload_image = AsyncMock(side_effect=fake_upload)
         token = _make_token(1, "proj-parallel")
 
-        started = time.perf_counter()
         media_ids, hits, misses = await handler._upload_images_parallel(
             token=token,
             project_id="proj-parallel",
             images=images,
             aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
         )
-        elapsed = time.perf_counter() - started
 
-        # Sequential sum is 0.52s; parallel with concurrency=4 should finish well under 0.35s
-        self.assertLess(elapsed, 0.35)
         self.assertEqual(peak_active, 4)
         self.assertEqual(
             media_ids, ["media-id-0", "media-id-1", "media-id-2", "media-id-3"]
         )
         self.assertEqual(hits, 0)
         self.assertEqual(misses, 4)
-        self.assertEqual(completion_order[0], "media-id-3")
-        self.assertEqual(completion_order[-1], "media-id-0")
+        self.assertEqual(
+            completion_order, ["media-id-3", "media-id-2", "media-id-1", "media-id-0"]
+        )
 
-        # Verify FLOW2API_UPLOAD_CONCURRENCY caps active uploads
+        # Verify FLOW2API_UPLOAD_CONCURRENCY deterministically caps active uploads at 2
         gh._UPLOADED_IMAGE_CACHE.clear()
         active = 0
         peak_active = 0
         completion_order.clear()
+        started_events = [asyncio.Event() for _ in range(4)]
+        capped_release_events = [asyncio.Event() for _ in range(4)]
+
+        async def fake_upload_capped(at, image_bytes, aspect_ratio, **kwargs):
+            nonlocal active, peak_active
+            idx = index_by_bytes[image_bytes]
+            active += 1
+            peak_active = max(peak_active, active)
+            started_events[idx].set()
+            try:
+                await asyncio.wait_for(capped_release_events[idx].wait(), timeout=2.0)
+                completion_order.append(expected_ids[image_bytes])
+                return expected_ids[image_bytes]
+            finally:
+                active -= 1
+
+        handler.flow_client.upload_image = AsyncMock(side_effect=fake_upload_capped)
         with patch.dict(os.environ, {"FLOW2API_UPLOAD_CONCURRENCY": "2"}):
-            media_ids_capped, hits_c, misses_c = await handler._upload_images_parallel(
-                token=token,
-                project_id="proj-parallel",
-                images=images,
-                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            upload_task = asyncio.create_task(
+                handler._upload_images_parallel(
+                    token=token,
+                    project_id="proj-parallel",
+                    images=images,
+                    aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+                )
+            )
+            await asyncio.wait_for(
+                asyncio.gather(started_events[0].wait(), started_events[1].wait()),
+                timeout=2.0,
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.assertEqual(peak_active, 2)
+            self.assertFalse(started_events[2].is_set())
+            self.assertFalse(started_events[3].is_set())
+
+            # Complete first wave in reverse order (1 then 0), unlocking wave 2 (2 and 3)
+            capped_release_events[1].set()
+            capped_release_events[0].set()
+            await asyncio.wait_for(
+                asyncio.gather(started_events[2].wait(), started_events[3].wait()),
+                timeout=2.0,
+            )
+            self.assertEqual(peak_active, 2)
+            capped_release_events[3].set()
+            capped_release_events[2].set()
+            media_ids_capped, hits_c, misses_c = await asyncio.wait_for(
+                upload_task, timeout=2.0
             )
         self.assertEqual(peak_active, 2)
         self.assertEqual(
@@ -501,16 +549,19 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         token = _make_token(3, "proj-sf")
         dup_img = b"identical-image-bytes"
 
-        # Case 1: Two identical images inside the same request
+        # Case 1: Two identical images inside the same cold request (in-request dedup != cache hit)
+        upload_stats = {}
         media_ids, hits, misses = await handler._upload_images_parallel(
             token=token,
             project_id="proj-sf",
             images=[dup_img, dup_img],
             aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            stats=upload_stats,
         )
         self.assertEqual(upload_calls, 1)
         self.assertEqual(media_ids, ["sf-media-1", "sf-media-1"])
-        self.assertEqual((hits, misses), (1, 1))
+        self.assertEqual((hits, misses), (0, 1))
+        self.assertEqual(upload_stats["in_request_dedup_hits"], 1)
         self.assertEqual(len(gh._UPLOADED_IMAGE_INFLIGHT), 0)
 
         # Case 2: Two concurrent requests for another uncached image
@@ -755,11 +806,40 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
             _is_stale_uploaded_media_error(RuntimeError("Flow RPC rejected: code=[5]"))
         )
         self.assertTrue(
+            _is_stale_uploaded_media_error(
+                RuntimeError("Flow RPC rejected: code=[5, 7]")
+            )
+        )
+        self.assertTrue(
             _is_stale_uploaded_media_error(RuntimeError("Media not found in project"))
         )
         self.assertTrue(
             _is_stale_uploaded_media_error(
                 RuntimeError("INVALID_ARGUMENT: reference media id is invalid")
+            )
+        )
+        # gRPC NOT_FOUND is code=[5], NOT HTTP 5xx codes like code=[500]/502/503/504
+        for http_5xx in ("code=[500]", "code=[502]", "code=[503]", "code=[504]"):
+            with self.subTest(http_5xx=http_5xx):
+                self.assertFalse(
+                    _is_stale_uploaded_media_error(
+                        RuntimeError(f"Flow frontend RPC rejected: {http_5xx}")
+                    )
+                )
+        # Word-boundary HTTP 401/403/429 exclusion must not match digits inside IDs/timestamps
+        self.assertTrue(
+            _is_stale_uploaded_media_error(
+                RuntimeError("NOT_FOUND: media 550e8400401e29b missing ts=1714290000")
+            )
+        )
+        self.assertFalse(
+            _is_stale_uploaded_media_error(
+                RuntimeError("HTTP 403 Forbidden: NOT_FOUND")
+            )
+        )
+        self.assertFalse(
+            _is_stale_uploaded_media_error(
+                RuntimeError("HTTP 429 Too Many Requests: code=[5]")
             )
         )
         self.assertFalse(
@@ -869,16 +949,22 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler = _make_handler(db=self.db)
         handler.flow_client.upload_image = AsyncMock(side_effect=fake_upload)
 
-        # I2V 2-frame: parallel upload + exact start/end order
+        # I2V 2-frame: deterministic parallel upload + exact start/end order
         active = 0
         peak_active = 0
+        i2v_release = {frame_start: asyncio.Event(), frame_end: asyncio.Event()}
 
         async def tracked_upload(at, image_bytes, aspect_ratio, **kwargs):
             nonlocal active, peak_active
             active += 1
             peak_active = max(peak_active, active)
             try:
-                await asyncio.sleep(delays[image_bytes])
+                if image_bytes in i2v_release:
+                    if active == 2:
+                        i2v_release[frame_end].set()
+                    await asyncio.wait_for(i2v_release[image_bytes].wait(), timeout=2.0)
+                    if image_bytes == frame_end:
+                        i2v_release[frame_start].set()
                 return id_map[image_bytes]
             finally:
                 active -= 1
@@ -981,6 +1067,322 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
             )
         ]
         self.assertEqual(handler.flow_client.upload_image.await_count, 5)
+
+    async def test_singleflight_owner_cancellation_does_not_poison_waiter_or_leak_inflight(
+        self,
+    ):
+        token = _make_token(61, "proj-cancel")
+        img = b"singleflight-cancel-img"
+        owner_started = asyncio.Event()
+        upload_calls = 0
+
+        async def controlled_upload(at, image_bytes, aspect_ratio, **kwargs):
+            nonlocal upload_calls
+            upload_calls += 1
+            if upload_calls == 1:
+                owner_started.set()
+                await asyncio.Future()  # wait until owner task is cancelled
+            return f"recovered-media-{upload_calls}"
+
+        handler = _make_handler(db=self.db)
+        handler.flow_client.upload_image = AsyncMock(side_effect=controlled_upload)
+
+        task_a = asyncio.create_task(
+            handler._upload_image_cached(
+                token=token,
+                project_id="proj-cancel",
+                image_bytes=img,
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            )
+        )
+        await asyncio.wait_for(owner_started.wait(), timeout=2.0)
+
+        # Request B attaches to Request A's inflight future
+        task_b = asyncio.create_task(
+            handler._upload_image_cached(
+                token=token,
+                project_id="proj-cancel",
+                image_bytes=img,
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(len(gh._UPLOADED_IMAGE_INFLIGHT), 1)
+
+        # Cancel owner Request A; waiter Request B must transparently retry and succeed
+        task_a.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task_a
+
+        media_id_b, hit_b = await asyncio.wait_for(task_b, timeout=2.0)
+        self.assertEqual(media_id_b, "recovered-media-2")
+        self.assertFalse(hit_b)
+        self.assertEqual(upload_calls, 2)
+        self.assertEqual(len(gh._UPLOADED_IMAGE_INFLIGHT), 0)
+
+        # Also verify cancellation during finally cookie persistence never leaks _UPLOADED_IMAGE_INFLIGHT
+        img_cookie = b"singleflight-cookie-cancel-img"
+        persist_started = asyncio.Event()
+
+        class _CookieRotatingFlowClient(FlowFrontendMixin):
+            async def upload_image(self, at, image_bytes, aspect_ratio, **kwargs):
+                orig = kwargs.get("google_cookies")
+                if not hasattr(self, "_flow_cookie_storage_ctx"):
+                    self._flow_cookie_storage_ctx = contextvars.ContextVar(
+                        "flow_cookie_storage", default=None
+                    )
+                self._flow_cookie_storage_ctx.set((orig, "OSID=rotated-cookie"))
+                return "media-before-persist-cancel"
+
+        async def blocking_persist(*args, **kwargs):
+            persist_started.set()
+            await asyncio.Future()
+
+        handler2 = _make_handler(db=self.db, flow_client=_CookieRotatingFlowClient())
+        handler2.token_manager.persist_rotated_cookies = AsyncMock(
+            side_effect=blocking_persist
+        )
+
+        task_c = asyncio.create_task(
+            handler2._upload_image_cached(
+                token=token,
+                project_id="proj-cancel",
+                image_bytes=img_cookie,
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            )
+        )
+        await asyncio.wait_for(persist_started.wait(), timeout=2.0)
+        # Inflight key must already be popped BEFORE awaiting persist_rotated_cookies
+        self.assertEqual(len(gh._UPLOADED_IMAGE_INFLIGHT), 0)
+        task_c.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task_c
+        self.assertEqual(len(gh._UPLOADED_IMAGE_INFLIGHT), 0)
+
+    async def test_parallel_upload_cookie_rotation_serializes_cas_and_preserves_parent_context(
+        self,
+    ):
+        cookies_orig = '[{"name":"__Secure-1PSID","value":"orig","domain":".google.com","path":"/","secure":true}]'
+        cookies_c1 = '[{"name":"__Secure-1PSID","value":"rot-1","domain":".google.com","path":"/","secure":true}]'
+        cookies_c2 = '[{"name":"__Secure-1PSID","value":"rot-2","domain":".google.com","path":"/","secure":true}]'
+
+        token_model = Token(
+            id=None,
+            st="frontend-initial",
+            email="cookie-race@example.com",
+            google_cookies=cookies_orig,
+            current_project_id="proj-cookie",
+            at="at-cookie",
+        )
+        token_id = await self.db.add_token(token_model)
+        token = await self.db.get_token(token_id)
+
+        img1 = b"cookie-race-img-1"
+        img2 = b"cookie-race-img-2"
+        both_started = asyncio.Event()
+        allow_img2_finish = asyncio.Event()
+        started_count = 0
+
+        class _RotatingFlowClient(FlowFrontendMixin):
+            def __init__(self):
+                self._flow_cookie_storage_ctx = contextvars.ContextVar(
+                    "flow_cookie_storage", default=None
+                )
+
+            async def upload_image(self, at, image_bytes, aspect_ratio, **kwargs):
+                nonlocal started_count
+                orig = kwargs.get("google_cookies")
+                started_count += 1
+                if started_count == 2:
+                    both_started.set()
+                await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                if image_bytes == img1:
+                    self._flow_cookie_storage_ctx.set((orig, cookies_c1))
+                    return "mid-c1"
+                await asyncio.wait_for(allow_img2_finish.wait(), timeout=2.0)
+                self._flow_cookie_storage_ctx.set((orig, cookies_c2))
+                return "mid-c2"
+
+        flow_client = _RotatingFlowClient()
+        tm = TokenManager(self.db, flow_client)
+        orig_persist = tm.persist_rotated_cookies
+        persist_order = []
+
+        async def tracked_persist(tok, original_cookies=None):
+            res = await orig_persist(tok, original_cookies=original_cookies)
+            persist_order.append((original_cookies, res))
+            if len(persist_order) == 1:
+                allow_img2_finish.set()
+            return res
+
+        tm.persist_rotated_cookies = tracked_persist
+        handler = _make_handler(db=self.db, flow_client=flow_client)
+        handler.token_manager = tm
+
+        with patch(
+            "src.services.browser_cookie_utils.validate_flow_cookie_storage",
+            return_value=None,
+        ):
+            media_ids, hits, misses = await handler._upload_images_parallel(
+                token=token,
+                project_id="proj-cookie",
+                images=[img1, img2],
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            )
+
+        self.assertEqual(media_ids, ["mid-c1", "mid-c2"])
+        self.assertEqual((hits, misses), (0, 2))
+        # Both rotations persisted via serialized CAS: orig -> c1, then c1 -> c2
+        self.assertEqual(persist_order, [(cookies_orig, cookies_c1), (cookies_c1, cookies_c2)])
+        self.assertEqual(token.google_cookies, cookies_c2)
+        db_token = await self.db.get_token(token_id)
+        self.assertEqual(db_token.google_cookies, cookies_c2)
+        # Parent context must NOT be clobbered with mismatched (orig, c2)
+        self.assertIsNone(flow_client._flow_cookie_storage_ctx.get())
+
+        # Case B: when token.google_cookies already advanced and a task fails to persist,
+        # parent context must NOT be clobbered with mismatched (parent_orig, stale_snapshot).
+        gh._UPLOADED_IMAGE_CACHE.clear()
+        token_b = _make_token(62, "proj-cookie-b")
+        token_b.google_cookies = cookies_orig
+        flow_client_b = _RotatingFlowClient()
+        flow_client_b._flow_cookie_storage_ctx.set(("keep-base", "keep-val"))
+
+        async def advance_then_fail_upload(at, image_bytes, aspect_ratio, **kwargs):
+            orig = kwargs.get("google_cookies")
+            token_b.google_cookies = cookies_c1  # simulated advance
+            flow_client_b._flow_cookie_storage_ctx.set((orig, cookies_c2))
+            return "mid-b"
+
+        flow_client_b.upload_image = AsyncMock(side_effect=advance_then_fail_upload)
+        handler_b = _make_handler(db=self.db, flow_client=flow_client_b)
+        handler_b.token_manager.persist_rotated_cookies = AsyncMock(return_value=None)
+
+        await handler_b._upload_images_parallel(
+            token=token_b,
+            project_id="proj-cookie-b",
+            images=[b"img-b"],
+            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+        )
+        self.assertEqual(
+            flow_client_b._flow_cookie_storage_ctx.get(), ("keep-base", "keep-val")
+        )
+
+    async def test_cold_in_request_duplicate_images_do_not_trigger_stale_cache_retry(
+        self,
+    ):
+        token = _make_token(71, "proj-dup-cold")
+        img_a = b"brand-new-duplicate-image"
+
+        handler = _make_handler(db=self.db)
+        handler.flow_client.upload_image = AsyncMock(return_value="fresh-dup-media-id")
+        handler.flow_client.generate_image = AsyncMock(
+            side_effect=RuntimeError("Flow frontend RPC rejected: code=[5], error=NOT_FOUND")
+        )
+
+        perf_trace = {}
+        with self.assertRaises(RuntimeError):
+            _ = [
+                c
+                async for c in handler._handle_image_generation(
+                    token=token,
+                    project_id="proj-dup-cold",
+                    model_config={
+                        "type": "image",
+                        "model_name": "BELUGA",
+                        "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+                    },
+                    prompt="cold duplicate images",
+                    images=[img_a, img_a],
+                    stream=False,
+                    perf_trace=perf_trace,
+                )
+            ]
+
+        # Only 1 upstream upload (in-request deduped), 0 cross-request cache hits,
+        # so generation must NOT trigger a spurious stale-cache invalidation + retry!
+        self.assertEqual(handler.flow_client.upload_image.await_count, 1)
+        self.assertEqual(handler.flow_client.generate_image.await_count, 1)
+        self.assertEqual(perf_trace["image_generation"]["upload_cache_hits"], 0)
+        self.assertEqual(perf_trace["image_generation"]["upload_cache_misses"], 1)
+        self.assertEqual(
+            perf_trace["image_generation"]["upload_in_request_dedup_hits"], 1
+        )
+        self.assertNotIn("upload_cache_stale_retries", perf_trace["image_generation"])
+
+    async def test_l1_and_l2_eviction_on_token_and_project_deletion(self):
+        tok1_id = await self.db.add_token(
+            Token(
+                id=None,
+                st="st-evict-1",
+                email="evict1@example.com",
+                current_project_id="proj-evict-a",
+                at="at-1",
+            )
+        )
+        tok2_id = await self.db.add_token(
+            Token(
+                id=None,
+                st="st-evict-2",
+                email="evict2@example.com",
+                current_project_id="proj-evict-c",
+                at="at-2",
+            )
+        )
+        await self.db.add_project(
+            Project(project_id="proj-evict-a", token_id=tok1_id, project_name="A")
+        )
+        await self.db.add_project(
+            Project(project_id="proj-evict-b", token_id=tok1_id, project_name="B")
+        )
+        await self.db.add_project(
+            Project(project_id="proj-evict-c", token_id=tok2_id, project_name="C")
+        )
+
+        # Populate L1 + L2 across two tokens and three projects
+        entries = [
+            (tok1_id, "proj-evict-a", "sha-a", "mid-a"),
+            (tok1_id, "proj-evict-b", "sha-b", "mid-b"),
+            (tok2_id, "proj-evict-c", "sha-c", "mid-c"),
+        ]
+        for tid, pid, sha, mid in entries:
+            GenerationHandler._cache_uploaded_image_l1((tid, pid, sha), mid)
+            await self.db.upsert_uploaded_image_cache(tid, pid, sha, mid)
+
+        # Deleting project A evicts only project A from both L1 and L2
+        await self.db.delete_project("proj-evict-a")
+        self.assertNotIn((tok1_id, "proj-evict-a", "sha-a"), gh._UPLOADED_IMAGE_CACHE)
+        self.assertIn((tok1_id, "proj-evict-b", "sha-b"), gh._UPLOADED_IMAGE_CACHE)
+        self.assertIn((tok2_id, "proj-evict-c", "sha-c"), gh._UPLOADED_IMAGE_CACHE)
+        self.assertIsNone(
+            await self.db.get_uploaded_image_cache(tok1_id, "proj-evict-a", "sha-a")
+        )
+        self.assertEqual(
+            await self.db.get_uploaded_image_cache(tok1_id, "proj-evict-b", "sha-b"),
+            "mid-b",
+        )
+
+        # Deleting token 1 evicts all remaining token 1 entries from both L1 and L2
+        await self.db.delete_token(tok1_id)
+        self.assertNotIn((tok1_id, "proj-evict-b", "sha-b"), gh._UPLOADED_IMAGE_CACHE)
+        self.assertIn((tok2_id, "proj-evict-c", "sha-c"), gh._UPLOADED_IMAGE_CACHE)
+        self.assertIsNone(
+            await self.db.get_uploaded_image_cache(tok1_id, "proj-evict-b", "sha-b")
+        )
+        self.assertEqual(
+            await self.db.get_uploaded_image_cache(tok2_id, "proj-evict-c", "sha-c"),
+            "mid-c",
+        )
+
+        # Direct helper smoke checks
+        self.assertEqual(evict_uploaded_image_cache_for_project("proj-evict-c"), 1)
+        self.assertEqual(len(gh._UPLOADED_IMAGE_CACHE), 0)
+        GenerationHandler._cache_uploaded_image_l1(
+            (tok2_id, "proj-evict-c", "sha-c2"), "mid-c2"
+        )
+        self.assertEqual(evict_uploaded_image_cache_for_token(tok2_id), 1)
+        self.assertEqual(len(gh._UPLOADED_IMAGE_CACHE), 0)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import aiosqlite
 import json
 import os
 import sqlite3
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -35,6 +36,26 @@ from .models import (
 )
 
 _UNSET = object()
+
+
+def _evict_uploaded_image_l1_cache(
+    *,
+    token_id: Optional[int] = None,
+    project_id: Optional[str] = None,
+) -> None:
+    """Keep the process-local L1 uploaded-image cache aligned with L2 deletions."""
+    root_pkg = (__package__ or "src.core").rpartition(".")[0] or "src"
+    gh_mod = sys.modules.get(f"{root_pkg}.services.generation_handler")
+    if gh_mod is None:
+        return
+    if token_id is not None:
+        evict_token = getattr(gh_mod, "evict_uploaded_image_cache_for_token", None)
+        if callable(evict_token):
+            evict_token(token_id)
+    if project_id is not None:
+        evict_project = getattr(gh_mod, "evict_uploaded_image_cache_for_project", None)
+        if callable(evict_project):
+            evict_project(project_id)
 
 
 class Database:
@@ -1698,6 +1719,7 @@ class Database:
             )
             await db.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
             await db.commit()
+        _evict_uploaded_image_l1_cache(token_id=token_id)
 
     # Project operations
     async def add_project(self, project: Project) -> int:
@@ -1775,6 +1797,7 @@ class Database:
             )
             await db.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
             await db.commit()
+        _evict_uploaded_image_l1_cache(project_id=project_id)
 
     # Task operations
     async def create_task(self, task: Task) -> int:
