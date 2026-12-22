@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import inspect
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, List
@@ -678,6 +677,7 @@ class TokenManager:
             identity_changed = email_changed or login_account_changed
             if identity_changed:
                 update_fields["user_paygate_tier"] = None
+                update_fields["credits"] = 0
 
         if auto_enable_on_update and credential_updated and token and not token.is_active:
             debug_logger.log_info(
@@ -770,18 +770,6 @@ class TokenManager:
             return True
         return self._should_refresh_at(token)
 
-    @staticmethod
-    def _preserve_confirmed_paygate_tier(
-        existing_tier: Optional[str],
-        incoming_tier: Optional[str],
-    ) -> Optional[str]:
-        """Keep a confirmed Ultra/TIER1P5 tier when nzlxg returns a lower synthetic tier."""
-        return preserve_confirmed_paygate_tier(existing_tier, incoming_tier)
-
-    def _has_async_db_method(self, method_name: str) -> bool:
-        method = getattr(self.db, method_name, None)
-        return method is not None and inspect.iscoroutinefunction(method)
-
     async def _update_token_credits_and_tier(
         self,
         token: Token,
@@ -790,25 +778,15 @@ class TokenManager:
         incoming_tier: Optional[str],
     ) -> bool:
         """Persist credits/tier atomically with cookie+identity CAS and DB-level tier preservation."""
-        if self._has_async_db_method("update_token_if_cookie_matches"):
-            return await self.db.update_token_if_cookie_matches(
-                token.id,
-                getattr(token, "google_cookies", None) or "",
-                credits=credits,
-                user_paygate_tier=incoming_tier,
-                preserve_confirmed_paygate_tier=True,
-                expected_email=getattr(token, "email", None),
-                expected_login_account=getattr(token, "login_account", None),
-            )
-        preserved_tier = self._preserve_confirmed_paygate_tier(
-            token.user_paygate_tier, incoming_tier
-        )
-        await self.db.update_token(
+        return await self.db.update_token_if_cookie_matches(
             token.id,
+            getattr(token, "google_cookies", None) or "",
             credits=credits,
-            user_paygate_tier=preserved_tier,
+            user_paygate_tier=incoming_tier,
+            preserve_confirmed_paygate_tier=True,
+            expected_email=getattr(token, "email", None),
+            expected_login_account=getattr(token, "login_account", None),
         )
-        return True
 
     async def ensure_valid_token(self, token: Optional[Token]) -> Optional[Token]:
         """确保 token 的 AT 可用，并在必要时返回刷新后的最新对象。"""
@@ -1263,10 +1241,12 @@ class TokenManager:
         }
         if "credits" in session:
             updates["credits"] = session["credits"]
+        elif account_switched:
+            updates["credits"] = 0
         preserve_tier_in_db = False
         if account_switched:
             updates["user_paygate_tier"] = (
-                self._preserve_confirmed_paygate_tier(None, session["userPaygateTier"])
+                preserve_confirmed_paygate_tier(None, session["userPaygateTier"])
                 if "userPaygateTier" in session
                 else None
             )
@@ -1530,6 +1510,119 @@ class TokenManager:
                 return selected_project.project_id
             except Exception as e:
                 raise ValueError(f"Failed to prepare project pool: {str(e)}")
+
+    async def find_generation_project(
+        self, project_id: Optional[str], project_name: Optional[str]
+    ) -> Optional[Project]:
+        """Resolve an existing project before choosing its account."""
+        if project_id:
+            matches = await self.db.list_active_projects(project_id=project_id)
+            if not matches:
+                raise ValueError("指定项目不存在或已停用")
+            return Project(**matches[0])
+        if project_name:
+            target = project_name.strip().lower()
+            matches = [
+                row for row in await self.db.list_active_projects()
+                if row["project_name"].strip().lower() == target
+            ]
+            if len(matches) > 1:
+                raise ValueError("存在多个同名项目，请指定 project_id")
+            return Project(**matches[0]) if matches else None
+        return None
+
+    async def resolve_or_create_project(
+        self,
+        token_id: int,
+        *,
+        project_id: Optional[str] = None,
+        project_name: Optional[str] = None,
+        reuse_if_exists: bool = True,
+    ) -> tuple[str, str, bool]:
+        """Resolve an explicit project_id or find/create a named Flow project for a token.
+
+        Returns:
+            (project_id, project_name, created)
+        """
+        clean_id = str(project_id or "").strip()
+        clean_name = str(project_name or "").strip()
+        if not clean_id and not clean_name:
+            resolved_id = await self.ensure_project_exists(token_id)
+            token = await self.db.get_token(token_id)
+            return resolved_id, (getattr(token, "current_project_name", None) or ""), False
+
+        project_lock = await self._get_token_lock(
+            self._project_locks,
+            self._project_lock_guard,
+            token_id,
+        )
+        async with project_lock:
+            token = await self.db.get_token(token_id)
+            if not token or not token.is_active:
+                raise ValueError("指定账号不存在或已停用")
+
+            projects = [
+                project
+                for project in await self.db.get_projects_by_token(token_id)
+                if project.is_active
+            ]
+
+            if clean_id:
+                existing = next((p for p in projects if p.project_id == clean_id), None)
+                if existing is None:
+                    raise ValueError("指定项目不存在、已停用或不属于当前账号")
+                await self.db.update_token(
+                    token_id,
+                    current_project_id=clean_id,
+                    current_project_name=existing.project_name,
+                )
+                return clean_id, existing.project_name, False
+
+            if reuse_if_exists:
+                target_lower = clean_name.lower()
+                matched = next(
+                    (
+                        p
+                        for p in projects
+                        if str(p.project_name or "").strip().lower() == target_lower
+                    ),
+                    None,
+                )
+                if matched:
+                    await self.db.update_token(
+                        token_id,
+                        current_project_id=matched.project_id,
+                        current_project_name=matched.project_name,
+                    )
+                    return matched.project_id, matched.project_name, False
+
+            new_project_id = await self.flow_client.create_project(
+                token.st,
+                clean_name,
+                google_cookies=token.google_cookies,
+            )
+            project = Project(
+                project_id=new_project_id,
+                token_id=token_id,
+                project_name=clean_name,
+            )
+            project.id = await self.db.add_project(project)
+            await self.persist_rotated_cookies(token)
+            await self.db.update_token(
+                token_id,
+                current_project_id=new_project_id,
+                current_project_name=clean_name,
+            )
+            debug_logger.log_info(
+                f"[PROJECT] Created named project for token {token_id}"
+            )
+            return new_project_id, clean_name, True
+
+    async def list_token_projects(
+        self, token_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """List active Flow projects across all tokens or a specific token."""
+        return await self.db.list_active_projects(token_id)
 
     async def record_usage(self, token_id: int, is_video: bool = False):
         """Record token usage"""

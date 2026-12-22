@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple
@@ -22,6 +23,7 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
+from .flow_current import ImageResultError
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -1643,6 +1645,85 @@ class GenerationHandler:
             flow_client=flow_client,
         )
 
+    @staticmethod
+    def _extract_video_media_id_from_url(video_url: Optional[str]) -> str:
+        match = re.search(r"/video/([0-9a-fA-F-]{36})", video_url or "")
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _cache_video_media_origin(
+        media_id: str, token_id: Optional[int], project_id: str
+    ) -> None:
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+        _VIDEO_MEDIA_ORIGINS.pop(normalized_media_id, None)
+        while len(_VIDEO_MEDIA_ORIGINS) >= _VIDEO_MEDIA_ORIGINS_MAX:
+            oldest_key = next(iter(_VIDEO_MEDIA_ORIGINS))
+            _VIDEO_MEDIA_ORIGINS.pop(oldest_key, None)
+        _VIDEO_MEDIA_ORIGINS[normalized_media_id] = (token_id, normalized_project_id)
+
+    async def _get_video_media_origin(
+        self, media_id: Optional[str]
+    ) -> Optional[Tuple[Optional[int], str]]:
+        normalized_media_id = str(media_id or "").strip()
+        if not normalized_media_id:
+            return None
+
+        cached = _VIDEO_MEDIA_ORIGINS.get(normalized_media_id)
+        if cached is not None:
+            return cached
+
+        db = getattr(self, "db", None)
+        getter = getattr(db, "get_video_media_origin", None)
+        if not callable(getter):
+            return None
+
+        try:
+            origin = await getter(normalized_media_id)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[VIDEO_ORIGIN] Failed to load origin for {normalized_media_id}: {exc}"
+            )
+            return None
+
+        if origin is not None:
+            self._cache_video_media_origin(normalized_media_id, origin[0], origin[1])
+        return origin
+
+    async def _record_video_media_origin(
+        self,
+        media_id: Optional[str],
+        token_id: Optional[int],
+        project_id: Optional[str],
+    ) -> None:
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+
+        self._cache_video_media_origin(
+            normalized_media_id, token_id, normalized_project_id
+        )
+
+        db = getattr(self, "db", None)
+        upserter = getattr(db, "upsert_video_media_origin", None)
+        if not callable(upserter):
+            return
+
+        try:
+            await upserter(
+                normalized_media_id,
+                token_id,
+                normalized_project_id,
+                max_entries=_VIDEO_MEDIA_ORIGINS_MAX,
+            )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[VIDEO_ORIGIN] Failed to persist origin for {normalized_media_id}: {exc}"
+            )
+
     def _create_generation_result(self) -> Dict[str, Any]:
         """????????????????"""
         return dict(success=False, error_message=None, error_emitted=False)
@@ -1715,13 +1796,9 @@ class GenerationHandler:
                 or ""
             )
 
-        import re as _re
-
-        uuid_match = _re.search(r"/video/([0-9a-f-]{36})", video_url or "")
         video_media_id = (
-            uuid_match.group(1)
-            if uuid_match
-            else str(media_generation_id or media_lookup_id or "")
+            self._extract_video_media_id_from_url(video_url)
+            or str(media_generation_id or media_lookup_id or "")
         )
 
         return {
@@ -1811,6 +1888,9 @@ class GenerationHandler:
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
         aspect_ratio_override: Optional[str] = None,
+        image_count: Optional[int] = None,
+        project_id_override: Optional[str] = None,
+        project_name_override: Optional[str] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -1869,6 +1949,36 @@ class GenerationHandler:
             f"[GENERATION] 开始生成 - 模型: {model}, 类型: {generation_type}, Prompt: {prompt[:50]}..."
         )
 
+        extend_origin = (
+            await self._get_video_media_origin(video_media_id)
+            if video_media_id and video_type_for_op == "extend"
+            else None
+        )
+        required_token_id = None
+        if project_id_override or project_name_override:
+            try:
+                project = await self.token_manager.find_generation_project(
+                    project_id_override, project_name_override
+                )
+            except ValueError as exc:
+                yield self._create_error_response(str(exc), status_code=400)
+                return
+            if project:
+                project_id_override = project.project_id
+                required_token_id = project.token_id
+            if extend_origin:
+                origin_token_id, origin_project_id = extend_origin
+                if project_id_override != origin_project_id or (
+                    origin_token_id is not None
+                    and required_token_id is not None
+                    and required_token_id != origin_token_id
+                ):
+                    yield self._create_error_response(
+                        "指定项目与续写视频的来源项目或账号不一致", status_code=400
+                    )
+                    return
+                required_token_id = required_token_id or origin_token_id
+
         # 向用户展示开始信息
         if stream:
             yield self._create_stream_chunk(
@@ -1911,6 +2021,7 @@ class GenerationHandler:
             if generation_type != "video":
                 token = await self.load_balancer.select_token(
                     for_image_generation=True,
+                    required_token_id=required_token_id,
                     model=model,
                     reserve=False,
                     enforce_concurrency_filter=False,
@@ -1918,13 +2029,9 @@ class GenerationHandler:
                     exclude_token_ids=failed_token_ids,
                 )
             else:
-                extend_origin = (
-                    _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
-                    if video_media_id and model_config.get("video_type") == "extend"
-                    else None
-                )
                 token = await self.load_balancer.select_token(
                     for_video_generation=True,
+                    required_token_id=required_token_id,
                     model=model,
                     reserve=False,
                     enforce_concurrency_filter=False,
@@ -1937,8 +2044,8 @@ class GenerationHandler:
             )
 
             if not token:
-                error_msg = None
-                if self.load_balancer and hasattr(
+                error_msg = "指定项目所属账号不可用" if required_token_id is not None else None
+                if not error_msg and self.load_balancer and hasattr(
                     self.load_balancer, "get_unavailable_reason"
                 ):
                     error_msg = await self.load_balancer.get_unavailable_reason(
@@ -2032,11 +2139,24 @@ class GenerationHandler:
                     return
 
                 ensure_project_started_at = time.time()
-                project_id = await self.token_manager.ensure_project_exists(token.id)
-                if video_media_id and model_config.get("video_type") == "extend":
-                    extend_origin = _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
-                    if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):
-                        project_id = extend_origin[1] or project_id
+                if project_id_override or project_name_override:
+                    project_id, _, _ = await self.token_manager.resolve_or_create_project(
+                        token.id,
+                        project_id=project_id_override,
+                        project_name=project_name_override,
+                    )
+                    required_token_id = token.id
+                else:
+                    project_id = await self.token_manager.ensure_project_exists(token.id)
+                if extend_origin:
+                    origin_token_id, origin_project_id = extend_origin
+                    if origin_token_id is None or origin_token_id == token.id:
+                        project_id = origin_project_id or project_id
+                    else:
+                        debug_logger.log_warning(
+                            f"[VIDEO_ORIGIN] Extend media {video_media_id} belongs to token {origin_token_id}, "
+                            f"which is unavailable; falling back to token {token.id} with project {project_id}"
+                        )
                 perf_trace["ensure_project_ms"] = int(
                     (time.time() - ensure_project_started_at) * 1000
                 )
@@ -2075,6 +2195,7 @@ class GenerationHandler:
                         pending_token_state=pending_token_state,
                         thinking_level=thinking_level,
                         segment_edits=segment_edits,
+                        image_count=image_count,
                     ):
                         yield chunk
                 elif generation_type == "svg":
@@ -2291,7 +2412,8 @@ class GenerationHandler:
                         {"token_id": token.id, "error": str(e)[:200]}
                     )
                     if (
-                        token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
+                        required_token_id is None
+                        and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
                         and risk_failures < MAX_RISK_FAILOVER_ATTEMPTS
                     ):
                         debug_logger.log_warning(
@@ -2393,6 +2515,9 @@ class GenerationHandler:
         reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
+        if isinstance(error, ImageResultError):
+            return False
+
         error_text = str(error or "").strip().lower()
         if not error_text:
             return True
@@ -2440,6 +2565,7 @@ class GenerationHandler:
         pending_token_state: Optional[Dict[str, bool]] = None,
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
+        image_count: Optional[int] = None,
     ) -> AsyncGenerator:
         """处理图片生成 (同步返回)"""
 
@@ -2542,6 +2668,14 @@ class GenerationHandler:
                 extra_gen_kwargs["thinking_level"] = thinking_level
             if segment_edits is not None:
                 extra_gen_kwargs["segment_edits"] = segment_edits
+            normalized_image_count = 1
+            if image_count is not None:
+                try:
+                    normalized_image_count = max(1, min(4, int(image_count)))
+                except (TypeError, ValueError):
+                    normalized_image_count = 1
+            if normalized_image_count > 1:
+                extra_gen_kwargs["image_count"] = normalized_image_count
 
             native_2k_used = False
             generate_started_at = time.time()
@@ -2635,23 +2769,156 @@ class GenerationHandler:
                 progress=72,
             )
 
-            # 提取URL和mediaId
+            # 提取URL和mediaId (支持 1..4 张多图变体)
             media = result.get("media", [])
-            if not media:
+            image_entries: List[tuple[Optional[str], str]] = []
+            for item in media if isinstance(media, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                item_url = (
+                    ((item.get("image") or {}).get("generatedImage") or {}).get(
+                        "fifeUrl"
+                    )
+                    or ""
+                )
+                if item_url:
+                    image_entries.append((item.get("name"), str(item_url)))
+            if not image_entries:
                 self._mark_generation_failed(
                     generation_result, "\u751f\u6210\u7ed3\u679c\u4e3a\u7a7a"
                 )
                 yield self._create_error_response("生成结果为空", status_code=502)
                 return
 
-            image_url = media[0]["image"]["generatedImage"]["fifeUrl"]
-            media_id = media[0].get("name")  # 用于 upsample
+            media_id, image_url = image_entries[0]
+            origin_urls = [url for _, url in image_entries]
             response_state["generated_assets"] = {
                 "type": "image",
                 "origin_image_url": image_url,
             }
+            if len(origin_urls) > 1:
+                response_state["generated_assets"]["origin_image_urls"] = origin_urls
 
-            # 检查是否需要 upsample (原生 2K 成功时跳过 SPrCad)
+            # 多图放大路径 (2..4 张)
+            if upsample_resolution and len(image_entries) > 1:
+                upsample_started_at = time.time()
+                upper_res = str(upsample_resolution).upper()
+                if "8K" in upper_res or upper_res.endswith("_E"):
+                    resolution_name = "8K"
+                elif "4K" in upper_res:
+                    resolution_name = "4K"
+                else:
+                    resolution_name = "2K"
+                await self._update_request_log_progress(
+                    request_log_state,
+                    token_id=token.id,
+                    status_text=f"upsampling_{resolution_name.lower()}",
+                    progress=82,
+                )
+                if stream:
+                    yield self._create_stream_chunk(
+                        f"正在放大 {len(image_entries)} 张图片到 {resolution_name}...\n"
+                    )
+                final_urls: List[str] = []
+                fallback_indices: List[int] = []
+                for idx_img, (entry_media_id, entry_origin_url) in enumerate(
+                    image_entries, start=1
+                ):
+                    final_entry_url = entry_origin_url
+                    if entry_media_id:
+                        try:
+                            encoded_image = await self.flow_client.upsample_image(
+                                at=token.at,
+                                project_id=project_id,
+                                media_id=entry_media_id,
+                                target_resolution=upsample_resolution,
+                                user_paygate_tier=normalized_tier,
+                                session_id=generation_session_id,
+                                token_id=token.id,
+                                google_cookies=getattr(token, "google_cookies", None),
+                            )
+                            if encoded_image:
+                                if str(encoded_image).startswith("https://"):
+                                    final_entry_url = str(encoded_image)
+                                else:
+                                    try:
+                                        cached_filename = (
+                                            await self.file_cache.cache_base64_image(
+                                                encoded_image, resolution_name
+                                            )
+                                        )
+                                        final_entry_url = f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
+                                    except Exception as cache_err:
+                                        debug_logger.log_error(
+                                            f"Failed to cache upscaled variant {idx_img}: {cache_err}"
+                                        )
+                                        final_entry_url = (
+                                            f"data:image/jpeg;base64,{encoded_image}"
+                                        )
+                        except Exception as up_err:
+                            debug_logger.log_warning(
+                                f"[UPSAMPLE] 变体 #{idx_img} 放大失败，回退原图: {up_err}"
+                            )
+                    if final_entry_url == entry_origin_url:
+                        fallback_indices.append(idx_img - 1)
+                        if stream:
+                            yield self._create_stream_chunk(
+                                f"第 {idx_img} 张图片放大失败，已返回原图。\n"
+                            )
+                    if final_entry_url == entry_origin_url and config.cache_enabled:
+                        try:
+                            cached_filename = await self.file_cache.download_and_cache(
+                                entry_origin_url, "image"
+                            )
+                            final_entry_url = f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
+                        except Exception as cache_err:
+                            debug_logger.log_error(
+                                f"Failed to cache variant {idx_img}: {cache_err}"
+                            )
+                    final_urls.append(final_entry_url)
+                if image_trace is not None:
+                    image_trace["upsample_ms"] = int(
+                        (time.time() - upsample_started_at) * 1000
+                    )
+                response_state["url"] = final_urls[0]
+                response_state["urls"] = final_urls
+                response_state["generated_assets"] = {
+                    "type": "image",
+                    "origin_image_url": image_url,
+                    "origin_image_urls": origin_urls,
+                    "final_image_url": final_urls[0],
+                    "final_image_urls": final_urls,
+                }
+                if fallback_indices:
+                    response_state["generated_assets"]["upscaled_image"] = {
+                        "requested_resolution": resolution_name,
+                        "failed": True,
+                        "delivery_mode": (
+                            "origin_fallback" if len(fallback_indices) == len(final_urls)
+                            else "partial_fallback"
+                        ),
+                        "fallback_indices": fallback_indices,
+                    }
+                else:
+                    response_state["generated_assets"]["upscaled_image"] = {
+                        "resolution": resolution_name,
+                        "urls": final_urls,
+                    }
+                self._mark_generation_succeeded(generation_result)
+                markdown_output = "\n\n".join(
+                    f"![Generated Image]({u})" for u in final_urls
+                )
+                if stream:
+                    yield self._create_stream_chunk(
+                        markdown_output, finish_reason="stop"
+                    )
+                else:
+                    yield self._create_completion_response(
+                        final_urls, media_type="image"
+                    )
+                return
+
+            # 检查是否需要 upsample (单图; 原生 2K 成功时跳过 SPrCad)
             if upsample_resolution and media_id:
                 upsample_started_at = time.time()
                 upper_res = str(upsample_resolution).upper()
@@ -2852,7 +3119,7 @@ class GenerationHandler:
                         "delivery_mode": "origin_fallback",
                     }
 
-            local_url = image_url
+            final_urls: List[str] = list(origin_urls)
             cache_started_at = time.time()
             if config.cache_enabled:
                 await self._update_request_log_progress(
@@ -2862,23 +3129,39 @@ class GenerationHandler:
                     progress=90,
                 )
                 if stream:
-                    yield self._create_stream_chunk("正在缓存 1K 图片文件...\n")
-                try:
-                    cached_filename = await self.file_cache.download_and_cache(
-                        image_url, "image"
+                    yield self._create_stream_chunk(
+                        f"正在缓存 {len(origin_urls)} 张图片文件...\n"
+                        if len(origin_urls) > 1
+                        else "正在缓存 1K 图片文件...\n"
                     )
-                    local_url = (
-                        f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
-                    )
-                    if stream:
-                        yield self._create_stream_chunk(
-                            "✅ 1K 图片缓存成功,准备返回缓存地址...\n"
+                cached_urls: List[str] = []
+                cache_failed_err: Optional[Exception] = None
+                for idx_img, origin_url in enumerate(origin_urls, start=1):
+                    try:
+                        cached_filename = await self.file_cache.download_and_cache(
+                            origin_url, "image"
                         )
-                except Exception as e:
-                    debug_logger.log_error(f"Failed to cache 1K image: {str(e)}")
-                    local_url = image_url
-                    if stream:
-                        cache_error = self._normalize_error_message(e, max_length=120)
+                        cached_urls.append(
+                            f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
+                        )
+                    except Exception as e:
+                        debug_logger.log_error(
+                            f"Failed to cache image #{idx_img}: {str(e)}"
+                        )
+                        cache_failed_err = e
+                        cached_urls.append(origin_url)
+                final_urls = cached_urls
+                if stream:
+                    if cache_failed_err is None:
+                        yield self._create_stream_chunk(
+                            "✅ 图片缓存成功,准备返回缓存地址...\n"
+                            if len(origin_urls) > 1
+                            else "✅ 1K 图片缓存成功,准备返回缓存地址...\n"
+                        )
+                    else:
+                        cache_error = self._normalize_error_message(
+                            cache_failed_err, max_length=120
+                        )
                         yield self._create_stream_chunk(
                             f"⚠️ 缓存失败: {cache_error}\n正在返回源链接...\n"
                         )
@@ -2891,12 +3174,18 @@ class GenerationHandler:
 
             # 返回结果
             # 存储URL用于日志记录
+            local_url = final_urls[0]
             response_state["url"] = local_url
+            if len(final_urls) > 1:
+                response_state["urls"] = final_urls
             final_assets = {
                 "type": "image",
                 "origin_image_url": image_url,
                 "final_image_url": local_url,
             }
+            if len(final_urls) > 1:
+                final_assets["origin_image_urls"] = origin_urls
+                final_assets["final_image_urls"] = final_urls
             if native_2k_used:
                 final_assets["native_2k"] = True
             # 保留放大失败回退标记（如有），便于调用方感知实际交付分辨率
@@ -2909,12 +3198,15 @@ class GenerationHandler:
             self._mark_generation_succeeded(generation_result)
 
             if stream:
+                markdown_output = "\n\n".join(
+                    f"![Generated Image]({u})" for u in final_urls
+                )
                 yield self._create_stream_chunk(
-                    f"![Generated Image]({local_url})", finish_reason="stop"
+                    markdown_output, finish_reason="stop"
                 )
             else:
                 yield self._create_completion_response(
-                    local_url,  # 直接传URL,让方法内部格式化
+                    final_urls if len(final_urls) > 1 else local_url,
                     media_type="image",
                 )
 
@@ -3417,6 +3709,17 @@ class GenerationHandler:
 
             direct_video_url = str(result.get("video_url") or "").strip()
             if result.get("direct_media") and direct_video_url:
+                direct_media_id = (
+                    str(result.get("media_id") or "").strip()
+                    or str(result.get("mediaGenerationId") or "").strip()
+                    or self._extract_video_media_id_from_url(direct_video_url)
+                )
+                if direct_media_id:
+                    await self._record_video_media_origin(
+                        direct_media_id,
+                        getattr(token, "id", None),
+                        project_id,
+                    )
                 await self.token_manager.record_usage(token.id, is_video=True)
                 await self.token_manager.record_success(token.id)
                 if getattr(self, "load_balancer", None):
@@ -3804,6 +4107,13 @@ class GenerationHandler:
                     metadata = resolved_video["metadata"]
                     video_info = resolved_video["video_info"]
 
+                    if video_media_id:
+                        await self._record_video_media_origin(
+                            video_media_id,
+                            getattr(token, "id", None),
+                            project_id,
+                        )
+
                     if not video_url:
                         media_name_for_fetch = operation.get("mediaName") or operation[
                             "operation"
@@ -3975,13 +4285,6 @@ class GenerationHandler:
                     )
 
                     # 存储URL用于日志记录
-                    if video_media_id:
-                        if len(_VIDEO_MEDIA_ORIGINS) >= _VIDEO_MEDIA_ORIGINS_MAX:
-                            _VIDEO_MEDIA_ORIGINS.clear()
-                        _VIDEO_MEDIA_ORIGINS[str(video_media_id)] = (
-                            getattr(token, "id", None),
-                            project_id,
-                        )
                     response_state["url"] = local_url
                     response_state["generated_assets"] = {
                         "type": "video",
@@ -4088,14 +4391,14 @@ class GenerationHandler:
 
     def _create_completion_response(
         self,
-        content: str,
+        content: Any,
         media_type: str = "image",
         is_availability_check: bool = False,
     ) -> str:
         """创建非流式响应
 
         Args:
-            content: 媒体URL或纯文本消息
+            content: 媒体URL(字符串或URL列表)或纯文本消息
             media_type: 媒体类型 ("image" 或 "video")
             is_availability_check: 是否为可用性检查响应 (纯文本消息)
 
@@ -4105,9 +4408,21 @@ class GenerationHandler:
         import json
         import time
 
+        extra_urls: Optional[List[str]] = None
         # 可用性检查或纯文本/JSON工具响应: 返回纯文本消息
         if is_availability_check or media_type == "text":
-            formatted_content = content
+            formatted_content = str(content)
+        elif isinstance(content, list):
+            extra_urls = [str(u) for u in content if u]
+            if media_type == "video":
+                formatted_content = "\n\n".join(
+                    f"```html\n<video src='{u}' controls></video>\n```"
+                    for u in extra_urls
+                )
+            else:
+                formatted_content = "\n\n".join(
+                    f"![Generated Image]({u})" for u in extra_urls
+                )
         else:
             # 媒体生成: 根据媒体类型格式化内容为Markdown
             if media_type == "video":
@@ -4124,12 +4439,14 @@ class GenerationHandler:
             "model": "flow2api",
             "choices": [
                 {
-                "index": 0,
+                    "index": 0,
                     "message": {"role": "assistant", "content": formatted_content},
                     "finish_reason": "stop",
                 }
             ],
         }
+        if extra_urls:
+            response["urls"] = extra_urls
 
         return json.dumps(response, ensure_ascii=False)
 
@@ -4228,6 +4545,17 @@ class GenerationHandler:
         except Exception as e:
             debug_logger.log_error(f"Failed to update request log progress: {e}")
 
+    @staticmethod
+    def _image_log_value(value: Any) -> Any:
+        """Omit inline image bytes without mutating client data or shifting variant indices."""
+        if isinstance(value, str) and value.startswith("data:image/"):
+            return None
+        if isinstance(value, list):
+            return [GenerationHandler._image_log_value(item) for item in value]
+        if isinstance(value, dict):
+            return {key: GenerationHandler._image_log_value(item) for key, item in value.items()}
+        return value
+
     async def _log_request(
         self,
         token_id: Optional[int],
@@ -4257,6 +4585,11 @@ class GenerationHandler:
             effective_progress = max(0, min(100, int(effective_progress)))
 
             request_body = json.dumps(request_data, ensure_ascii=False)
+            if operation == "generate_image":
+                response_data = response_data.copy()
+                for key in ("url", "generated_assets"):
+                    if key in response_data:
+                        response_data[key] = self._image_log_value(response_data[key])
             response_body = json.dumps(response_data, ensure_ascii=False)
 
             if log_id:

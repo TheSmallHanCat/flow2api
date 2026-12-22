@@ -15,6 +15,7 @@ from src.core.account_tiers import (
     PAYGATE_TIER_TIER1P5,
     PAYGATE_TIER_TWO,
     normalize_user_paygate_tier,
+    preserve_confirmed_paygate_tier,
 )
 from src.core.database import Database
 from src.core.models import Token
@@ -65,25 +66,25 @@ def _make_token(**overrides):
 class PaygateTierPreservationTests(unittest.IsolatedAsyncioTestCase):
     def test_preserve_confirmed_high_tier_on_lower_or_none_incoming(self):
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 PAYGATE_TIER_TWO, PAYGATE_TIER_ONE
             ),
             PAYGATE_TIER_TWO,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 PAYGATE_TIER_TWO, PAYGATE_TIER_NOT_PAID
             ),
             PAYGATE_TIER_TWO,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 PAYGATE_TIER_TIER1P5, PAYGATE_TIER_ONE
             ),
             PAYGATE_TIER_TIER1P5,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(PAYGATE_TIER_TWO, None),
+            preserve_confirmed_paygate_tier(PAYGATE_TIER_TWO, None),
             PAYGATE_TIER_TWO,
         )
 
@@ -93,25 +94,25 @@ class PaygateTierPreservationTests(unittest.IsolatedAsyncioTestCase):
             PAYGATE_TIER_TWO,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 "  paygate_tier_two  ", "paygate_tier_one"
             ),
             PAYGATE_TIER_TWO,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 "paygate_tier_tier1p5", "  paygate_tier_two "
             ),
             PAYGATE_TIER_TIER1P5,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 "paygate_tier_two", "paygate_tier_tier1p5"
             ),
             PAYGATE_TIER_TIER1P5,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 "paygate_tier_one", "  paygate_tier_not_paid "
             ),
             PAYGATE_TIER_NOT_PAID,
@@ -119,19 +120,19 @@ class PaygateTierPreservationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_allows_upgrade_and_standard_tier_updates(self):
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 PAYGATE_TIER_TWO, PAYGATE_TIER_TIER1P5
             ),
             PAYGATE_TIER_TIER1P5,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(
+            preserve_confirmed_paygate_tier(
                 PAYGATE_TIER_ONE, PAYGATE_TIER_NOT_PAID
             ),
             PAYGATE_TIER_NOT_PAID,
         )
         self.assertEqual(
-            TokenManager._preserve_confirmed_paygate_tier(None, PAYGATE_TIER_ONE),
+            preserve_confirmed_paygate_tier(None, PAYGATE_TIER_ONE),
             PAYGATE_TIER_ONE,
         )
 
@@ -294,6 +295,7 @@ class PaygateTierPreservationTests(unittest.IsolatedAsyncioTestCase):
 
         _, kwargs = db.update_token.call_args
         self.assertEqual(kwargs["email"], "new@example.com")
+        self.assertEqual(kwargs["credits"], 0)
         self.assertIn("user_paygate_tier", kwargs)
         self.assertIsNone(kwargs["user_paygate_tier"])
         self.assertFalse(tm._has_recent_at_validation(1))
@@ -457,7 +459,7 @@ class PaygateTierDatabaseAtomicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.email, "new-account@example.com")
         self.assertEqual(latest.email, "new-account@example.com")
         self.assertIsNone(latest.user_paygate_tier)
-        self.assertEqual(latest.credits, 25000)
+        self.assertEqual(latest.credits, 0)
 
     async def test_do_refresh_at_cookie_cas_path_preserves_db_tier_and_respects_reset(
         self,
@@ -554,6 +556,20 @@ class PaygateTierDatabaseAtomicTests(unittest.IsolatedAsyncioTestCase):
         saved2 = await self.db.get_token(legacy_id)
         self.assertEqual(saved2.credits, 80)
         self.assertEqual(saved2.user_paygate_tier, PAYGATE_TIER_ONE)
+
+    async def test_account_switch_without_balance_clears_previous_credits(self):
+        token = await self.db.get_token(self.token_id)
+        self.flow.st_to_at = AsyncMock(return_value={
+            "access_token": "flow-frontend-cookie",
+            "expires": "2027-01-01T00:00:00Z",
+        })
+        await self.manager._save_refreshed_cookies(
+            self.token_id, token,
+            {"google_cookies": COOKIES_V2, "email": "new@example.com"},
+        )
+        saved = await self.db.get_token(self.token_id)
+        self.assertEqual(saved.credits, 0)
+        self.assertIsNone(saved.user_paygate_tier)
 
     async def test_save_refreshed_cookies_real_switch_resets_tier_even_when_tier_absent(
         self,

@@ -7,6 +7,8 @@ from src.core.config import config
 from src.services.flow_client import FlowClient
 
 from src.services.generation_handler import (
+    MODEL_CONFIG,
+    _VIDEO_MEDIA_ORIGINS,
     MAX_RISK_FAILOVER_ATTEMPTS,
     MAX_TOKEN_FAILOVER_ATTEMPTS,
     GenerationHandler,
@@ -80,6 +82,55 @@ async def _collect(handler):
 
 
 class TokenQuotaFailoverTests(unittest.IsolatedAsyncioTestCase):
+    async def test_project_owner_is_required_even_on_quota_error(self):
+        handler, attempted = _build_handler([_token(1), _token(2)], {2})
+        manager = handler.token_manager
+        manager.find_generation_project = AsyncMock(
+            return_value=SimpleNamespace(project_id="campaign", token_id=2)
+        )
+        manager.resolve_or_create_project = AsyncMock(return_value=("campaign", "Brand", False))
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks = [chunk async for chunk in handler.handle_generation(
+                MODEL, "prompt", project_name_override="Brand"
+            )]
+        self.assertEqual(attempted, [2])
+        self.assertIn("PUBLIC_ERROR_USER_QUOTA_REACHED", chunks[-1])
+        manager.resolve_or_create_project.assert_awaited_once_with(
+            2, project_id="campaign", project_name="Brand"
+        )
+
+    async def test_unavailable_project_owner_blocks_other_accounts(self):
+        handler, attempted = _build_handler([_token(1)], set())
+        handler.token_manager.find_generation_project = AsyncMock(
+            return_value=SimpleNamespace(project_id="campaign", token_id=2)
+        )
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks = [chunk async for chunk in handler.handle_generation(
+                "gemini-3.1-flash-image", "prompt", project_id_override="campaign"
+            )]
+        self.assertEqual(json.loads(chunks[-1])["error"]["status_code"], 503)
+        handler.token_manager.ensure_valid_token.assert_not_awaited()
+        self.assertEqual(attempted, [])
+
+    async def test_extend_conflict_rejected_before_project_mutation(self):
+        model = next(k for k, v in MODEL_CONFIG.items() if v.get("video_type") == "extend")
+        handler, attempted = _build_handler([_token(1), _token(2)], set())
+        manager = handler.token_manager
+        manager.resolve_or_create_project = AsyncMock()
+        handler.db = SimpleNamespace(get_video_media_origin=AsyncMock(return_value=(1, "original")))
+        with patch.dict(_VIDEO_MEDIA_ORIGINS, clear=True):
+            for project_id, owner in (("other", 1), ("original", 2)):
+                manager.find_generation_project = AsyncMock(
+                    return_value=SimpleNamespace(project_id=project_id, token_id=owner)
+                )
+                chunks = [chunk async for chunk in handler.handle_generation(
+                    model, "prompt", video_media_id="clip", project_id_override=project_id
+                )]
+                self.assertEqual(json.loads(chunks[-1])["error"]["status_code"], 400)
+        manager.get_active_tokens.assert_not_awaited()
+        manager.resolve_or_create_project.assert_not_awaited()
+        self.assertEqual(attempted, [])
+
     async def test_switches_to_another_token_on_quota_error(self):
         handler, attempted = _build_handler([_token(1), _token(2)], {1})
 
@@ -285,7 +336,7 @@ class TokenCreditRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.manager = TokenManager.__new__(TokenManager)
         self.manager.db = MagicMock()
         self.manager.db.get_token = AsyncMock(return_value=self.token)
-        self.manager.db.update_token = AsyncMock()
+        self.manager.db.update_token_if_cookie_matches = AsyncMock(return_value=True)
         self.manager.ensure_valid_token = AsyncMock(return_value=self.token)
         self.manager.flow_client = MagicMock()
         self.manager.flow_client.get_credits = AsyncMock()
@@ -300,7 +351,7 @@ class TokenCreditRefreshTests(unittest.IsolatedAsyncioTestCase):
         lb.mark_quota_cooldown(self.token.id, "video", credits=credits)
 
         self.assertEqual(credits, self.token.credits)
-        self.manager.db.update_token.assert_not_awaited()
+        self.manager.db.update_token_if_cookie_matches.assert_not_awaited()
         self.assertTrue(
             lb._in_quota_cooldown(self.token.id, "video", self.token.credits)
         )
@@ -314,15 +365,17 @@ class TokenCreditRefreshTests(unittest.IsolatedAsyncioTestCase):
         credits = await self.handler._refresh_token_credits(self.token)
 
         self.assertEqual(credits, 0)
-        self.manager.db.update_token.assert_awaited_once_with(
-            self.token.id, credits=0, user_paygate_tier="PAYGATE_TIER_TWO"
+        self.manager.db.update_token_if_cookie_matches.assert_awaited_once_with(
+            self.token.id, "", credits=0, user_paygate_tier="PAYGATE_TIER_ONE",
+            preserve_confirmed_paygate_tier=True,
+            expected_email=self.token.email, expected_login_account=None,
         )
 
     async def test_default_refresh_keeps_existing_failure_contract(self):
         self.manager.flow_client.get_credits.side_effect = OSError("connection failed")
 
         self.assertEqual(await self.manager.refresh_credits(self.token.id), 0)
-        self.manager.db.update_token.assert_not_awaited()
+        self.manager.db.update_token_if_cookie_matches.assert_not_awaited()
 
 
 class TokenCooldownPollingTests(unittest.IsolatedAsyncioTestCase):

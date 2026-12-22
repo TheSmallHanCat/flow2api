@@ -1,7 +1,9 @@
 """Current flow.google.com frontend RPC transport and response adapters."""
 
 import hashlib
+import inspect
 import json
+import math
 import contextvars
 import random
 import re
@@ -378,6 +380,16 @@ class FlowFrontendMixin:
             return 1
         return cls.IMAGE_NATIVE_RESOLUTION_MAP.get(key)
 
+    @staticmethod
+    def _normalize_image_count(image_count: Optional[Any]) -> int:
+        if image_count is None:
+            return 1
+        try:
+            parsed = int(image_count)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(4, parsed))
+
     def _build_frontend_image_generation_argument(
         self,
         *,
@@ -391,6 +403,7 @@ class FlowFrontendMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
+        image_count: int = 1,
     ) -> List[Any]:
         formatted_refs: List[List[Any]] = []
         for image_input in image_inputs or []:
@@ -409,42 +422,47 @@ class FlowFrontendMixin:
                 input_type = 1
             formatted_refs.append([media_id, None, None, None, input_type])
 
+        count = self._normalize_image_count(image_count)
         client_context = self._frontend_project_context(project_id, recaptcha_token)
-        seed = random.randint(1, 2147483647)
-        request: List[Any] = [
-            None,
-            None,
-            formatted_refs or None,
-            seed,
-            self._map_frontend_image_aspect_ratio(aspect_ratio),
-            model_name,
-            None,
-            client_context,
-            [[[prompt]]],
-            None,
-            None,
-            None,
-            session_id,
-            str(uuid.uuid4()).upper(),
-        ]
-
+        mapped_aspect_ratio = self._map_frontend_image_aspect_ratio(aspect_ratio)
         thinking_enum = self._normalize_thinking_level(thinking_level)
         if thinking_enum is None and formatted_refs:
             thinking_enum = 4
         encoded_segments = self._encode_frontend_segment_edits(segment_edits)
         resolution_enum = self._normalize_native_resolution(image_resolution)
 
-        if resolution_enum is not None:
-            request.extend([thinking_enum, encoded_segments, None, resolution_enum])
-        elif encoded_segments is not None:
-            request.extend([thinking_enum, encoded_segments])
-        elif thinking_enum is not None:
-            request.append(thinking_enum)
+        requests: List[List[Any]] = []
+        for _ in range(count):
+            seed = random.randint(1, 2147483647)
+            request: List[Any] = [
+                None,
+                None,
+                formatted_refs or None,
+                seed,
+                mapped_aspect_ratio,
+                model_name,
+                None,
+                client_context,
+                [[[prompt]]],
+                None,
+                None,
+                None,
+                session_id,
+                str(uuid.uuid4()).upper(),
+            ]
+
+            if resolution_enum is not None:
+                request.extend([thinking_enum, encoded_segments, None, resolution_enum])
+            elif encoded_segments is not None:
+                request.extend([thinking_enum, encoded_segments])
+            elif thinking_enum is not None:
+                request.append(thinking_enum)
+            requests.append(request)
 
         return [
             None,
-            [request],
-            1,
+            requests,
+            count,
             client_context,
             [session_id],
         ]
@@ -541,21 +559,123 @@ class FlowFrontendMixin:
                     return candidate
         return ""
 
+    @staticmethod
+    def _is_frontend_auth_error(exc: Exception) -> bool:
+        message = str(exc or "")
+        lowered = message.lower()
+        return (
+            "flow 登录认证失败" in lowered
+            or "requires google session cookies" in lowered
+            or "unauthenticated" in lowered
+            or "session expired" in lowered
+            or bool(re.search(r"\b401\b", lowered))
+            or bool(
+                re.search(
+                    r"\bcode=(?:\[\s*16(?=\s*(?:[,\]\)]|$))|16\b(?!\.\d))",
+                    lowered,
+                )
+            )
+        )
+
     @classmethod
-    def _normalize_frontend_image_generation_response(
-        cls, payload: Any
+    def _normalize_frontend_image_media_id(cls, raw_id: Any) -> str:
+        media_id = str(raw_id or "").strip()
+        if not media_id:
+            return ""
+        if "/" in media_id:
+            tail = media_id.rstrip("/").rsplit("/", 1)[-1]
+            if cls._is_uuid(tail):
+                return tail
+        return media_id
+
+    @classmethod
+    def _frontend_image_entry_key(cls, media_id: str) -> str:
+        return media_id.lower() if cls._is_uuid(media_id) else media_id
+
+    @staticmethod
+    def _build_get_media_kwargs(
+        get_media: Any,
+        *,
+        google_cookies: Optional[str],
+        token_id: Optional[int],
+        project_id: Optional[str],
     ) -> Dict[str, Any]:
+        candidate_kwargs = {
+            "google_cookies": google_cookies,
+            "token_id": token_id,
+            "project_id": project_id,
+        }
+        try:
+            params = inspect.signature(get_media).parameters
+        except (TypeError, ValueError):
+            return candidate_kwargs
+        if any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params.values()
+        ):
+            return candidate_kwargs
+        return {
+            key: value
+            for key, value in candidate_kwargs.items()
+            if key in params
+        }
+
+    @classmethod
+    def _extract_frontend_image_entries(
+        cls, payload: Any
+    ) -> List[tuple[str, str]]:
+        """Extract unique (media_id, inline_image_url) entries in payload order."""
         media_items = (
             payload[0]
             if isinstance(payload, list) and payload and isinstance(payload[0], list)
             else []
         )
-        media: List[Dict[str, Any]] = []
+        entries: List[tuple[str, str]] = []
+        index_by_id: Dict[str, int] = {}
         for item in media_items:
             if not isinstance(item, list) or not item:
                 continue
-            media_id = str(item[0] or "").strip()
+            media_id = cls._normalize_frontend_image_media_id(item[0])
+            if not media_id:
+                continue
             image_url = cls._find_flow_content_url(item, "image")
+            key = cls._frontend_image_entry_key(media_id)
+            if key in index_by_id:
+                existing_idx = index_by_id[key]
+                existing_id, existing_url = entries[existing_idx]
+                if not existing_url and image_url:
+                    entries[existing_idx] = (existing_id, image_url)
+                continue
+            index_by_id[key] = len(entries)
+            entries.append((media_id, image_url))
+        return entries
+
+    @classmethod
+    def _extract_resolved_image_url(cls, resolved: Any) -> str:
+        """Extract an image download URL from a get_media (as29s) result."""
+        if not isinstance(resolved, dict):
+            return ""
+        image = resolved.get("image")
+        if isinstance(image, dict):
+            generated_image = image.get("generatedImage")
+            if isinstance(generated_image, dict):
+                url = str(generated_image.get("fifeUrl") or "").strip()
+                if url:
+                    return url
+            url = str(image.get("fifeUrl") or "").strip()
+            if url:
+                return url
+        direct_url = str(resolved.get("fifeUrl") or "").strip()
+        if direct_url:
+            return direct_url
+        return cls._find_flow_content_url(resolved, "image")
+
+    @classmethod
+    def _normalize_frontend_image_generation_response(
+        cls, payload: Any
+    ) -> Dict[str, Any]:
+        media: List[Dict[str, Any]] = []
+        for media_id, image_url in cls._extract_frontend_image_entries(payload):
             if media_id and image_url:
                 media.append(
                     {
@@ -567,16 +687,102 @@ class FlowFrontendMixin:
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
         return {"media": media, "frontendRpc": "ogiZ0b"}
 
+    async def _resolve_frontend_image_generation_response(
+        self,
+        payload: Any,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Normalize ogiZ0b output and resolve unresolved UUID items via as29s get_media.
+
+        When Google returns capability URLs (e.g. lh3.googleusercontent.com/asb/...)
+        instead of inline signed flow-content.google/image/... URLs, fetch the signed
+        download URL for each unresolved UUID while preserving item order and skipping
+        get_media calls for items that already resolved inline.
+        """
+        entries = self._extract_frontend_image_entries(payload)
+        unresolved_ids = [
+            media_id
+            for media_id, image_url in entries
+            if not image_url and self._is_uuid(media_id)
+        ]
+
+        get_media = getattr(self, "get_media", None)
+        if not unresolved_ids or not callable(get_media):
+            return self._normalize_frontend_image_generation_response(payload)
+
+        get_media_kwargs = self._build_get_media_kwargs(
+            get_media,
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+        )
+        resolved_urls: Dict[str, str] = {}
+        used_as29s = False
+        last_get_media_error: Optional[Exception] = None
+        for media_id in unresolved_ids:
+            try:
+                resolved = await get_media(
+                    getattr(self, "FRONTEND_ACCESS_TOKEN", ""),
+                    media_id,
+                    **get_media_kwargs,
+                )
+            except Exception as exc:
+                if self._is_frontend_auth_error(exc):
+                    raise
+                last_get_media_error = exc
+                debug_logger.log_warning(
+                    f"[FLOW_FRONTEND] as29s get_media fallback failed for {media_id}: {exc}"
+                )
+                continue
+            image_url = self._extract_resolved_image_url(resolved)
+            if image_url:
+                resolved_urls[self._frontend_image_entry_key(media_id)] = image_url
+                used_as29s = True
+
+        media: List[Dict[str, Any]] = []
+        for media_id, inline_url in entries:
+            final_url = inline_url or resolved_urls.get(
+                self._frontend_image_entry_key(media_id), ""
+            )
+            if final_url:
+                media.append(
+                    {
+                        "name": media_id,
+                        "image": {"generatedImage": {"fifeUrl": final_url}},
+                    }
+                )
+
+        if not media:
+            if last_get_media_error is not None:
+                raise last_get_media_error
+            raise RuntimeError("Flow frontend image RPC returned no downloadable media")
+
+        return {
+            "media": media,
+            "frontendRpc": "ogiZ0b+as29s" if used_as29s else "ogiZ0b",
+        }
+
     @staticmethod
     def _normalize_frontend_segments_response(payload: Any) -> Dict[str, Any]:
         """Normalize CsdYNb object segmentation response into structured segments."""
         raw_items = payload
         if isinstance(raw_items, list) and len(raw_items) == 1 and isinstance(raw_items[0], list):
-            # Unwrap outer list if payload is [[seg1, seg2, ...]]
-            if raw_items[0] and isinstance(raw_items[0][0], list) and (
-                not raw_items[0][0] or not isinstance(raw_items[0][0][0], (int, float))
+            # Unwrap outer list if payload is [[seg1, seg2, ...]] rather than [seg1]
+            first = raw_items[0]
+            if (
+                first
+                and all(isinstance(item, list) for item in first)
+                and (
+                    len(first) > 1
+                    or not first[0]
+                    or isinstance(first[0][0], list)
+                    or (len(first[0]) > 1 and isinstance(first[0][1], str))
+                )
             ):
-                raw_items = raw_items[0]
+                raw_items = first
 
         segments: List[Dict[str, Any]] = []
         if isinstance(raw_items, list):
@@ -588,9 +794,22 @@ class FlowFrontendMixin:
                 priority = entry[2] if len(entry) > 2 else None
                 segments.append(
                     {
-                        "box": [int(coord) for coord in box[:4]] if len(box) >= 4 else box,
+                        "box": [
+                            int(coord)
+                            if isinstance(coord, (int, float))
+                            and not isinstance(coord, bool)
+                            and math.isfinite(coord)
+                            else 0
+                            for coord in box[:4]
+                        ],
                         "label": label,
-                        "priority": int(priority) if isinstance(priority, (int, float)) else priority,
+                        "priority": (
+                            int(priority)
+                            if isinstance(priority, (int, float))
+                            and not isinstance(priority, bool)
+                            and math.isfinite(priority)
+                            else priority
+                        ),
                     }
                 )
         return {"segments": segments, "frontendRpc": "CsdYNb"}
