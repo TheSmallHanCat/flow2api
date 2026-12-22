@@ -2141,6 +2141,7 @@ class GenerationHandler:
             debug_logger.log_info(f"[GENERATION] 正在选择可用Token...")
             token_select_started_at = time.time()
 
+            probe_lease: Dict[str, Any] = {}
             if generation_type != "video":
                 token = await self.load_balancer.select_token(
                     for_image_generation=True,
@@ -2152,6 +2153,7 @@ class GenerationHandler:
                     exclude_token_ids=failed_token_ids,
                     skip_quota_exhausted=True,
                     allow_quota_probe=(token_attempt == 0),
+                    probe_lease_out=probe_lease,
                 )
             else:
                 token = await self.load_balancer.select_token(
@@ -2165,6 +2167,7 @@ class GenerationHandler:
                     preferred_token_id=extend_origin[0] if extend_origin else None,
                     skip_quota_exhausted=True,
                     allow_quota_probe=(token_attempt == 0),
+                    probe_lease_out=probe_lease,
                 )
             perf_trace["token_select_ms"] = int(
                 (time.time() - token_select_started_at) * 1000
@@ -2207,6 +2210,8 @@ class GenerationHandler:
                 yield self._create_error_response(error_msg, status_code=503)
                 return
 
+            selected_token_id = token.id
+            is_quota_probe = bool(probe_lease.get("lease_token"))
             debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
             pending_token_state["active"] = True
             await self._update_request_log_progress(
@@ -2323,6 +2328,7 @@ class GenerationHandler:
                         thinking_level=thinking_level,
                         segment_edits=segment_edits,
                         image_count=image_count,
+                        is_quota_probe=is_quota_probe,
                     ):
                         yield chunk
                 elif generation_type == "svg":
@@ -2377,6 +2383,7 @@ class GenerationHandler:
                         pending_token_state=pending_token_state,
                         video_media_id=video_media_id,
                         source_videos=source_videos,
+                        is_quota_probe=is_quota_probe,
                     ):
                         yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
@@ -2617,14 +2624,16 @@ class GenerationHandler:
                     except Exception:
                         pass
                 if (
-                    token is not None
+                    probe_lease.get("lease_token") is not None
                     and self.load_balancer
                     and hasattr(self.load_balancer, "release_quota_probe")
                 ):
                     self.load_balancer.release_quota_probe(
-                        token.id,
+                        selected_token_id,
                         scope="video" if generation_type == "video" else "image",
                         model=model,
+                        lease_token=probe_lease.get("lease_token"),
+                        qkeys=probe_lease.get("qkeys"),
                     )
                 if pending_token_state.get("active") and token and self.load_balancer:
                     await self.load_balancer.release_pending(
@@ -2662,22 +2671,45 @@ class GenerationHandler:
         scope: str,
         *,
         model: Optional[str] = None,
+        is_quota_probe: bool = False,
     ) -> None:
         """参考图/视频上传前快速检查：若该账号已进入配额冷却，跳过昂贵上传并立即触发换号。"""
+        if is_quota_probe:
+            return
         lb = getattr(self, "load_balancer", None)
         if lb is None or not hasattr(lb, "is_token_quota_exhausted"):
             return
-        if (
-            hasattr(lb, "is_quota_probe_active")
-            and lb.is_quota_probe_active(token.id, scope, model=model) is True
-        ):
-            return
+        credits = getattr(token, "credits", None)
+        if hasattr(lb, "get_token_quota_exhausted_keys"):
+            active_keys = lb.get_token_quota_exhausted_keys(
+                token.id,
+                scope,
+                model=model,
+                credits=credits,
+            )
+            if isinstance(active_keys, (list, tuple, set)):
+                if not active_keys:
+                    return
+                has_model_bucket_key = any(
+                    isinstance(key, tuple) and len(key) >= 2 and ":" in str(key[1])
+                    for key in active_keys
+                )
+                if has_model_bucket_key:
+                    skip_err = RuntimeError(
+                        "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
+                    )
+                else:
+                    skip_err = RuntimeError(
+                        "PUBLIC_ERROR_USER_QUOTA_REACHED (pre-upload cooldown skip)"
+                    )
+                skip_err.pre_upload_skip = True
+                raise skip_err
         if (
             lb.is_token_quota_exhausted(
                 token.id,
                 scope,
                 model=model,
-                credits=getattr(token, "credits", None),
+                credits=credits,
             )
             is True
         ):
@@ -2782,6 +2814,7 @@ class GenerationHandler:
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
         image_count: Optional[int] = None,
+        is_quota_probe: bool = False,
     ) -> AsyncGenerator:
         """处理图片生成 (同步返回)"""
 
@@ -2830,6 +2863,7 @@ class GenerationHandler:
                         )
                         or model_config.get("model_name")
                     ),
+                    is_quota_probe=is_quota_probe,
                 )
                 if stream:
                     yield self._create_stream_chunk(
@@ -3611,6 +3645,7 @@ class GenerationHandler:
         pending_token_state: Optional[Dict[str, bool]] = None,
         video_media_id: Optional[str] = None,
         source_videos: Optional[List[bytes]] = None,
+        is_quota_probe: bool = False,
     ) -> AsyncGenerator:
         """处理视频生成 (异步轮询)"""
 
@@ -3742,6 +3777,7 @@ class GenerationHandler:
                         )
                         or model_config.get("model_key")
                     ),
+                    is_quota_probe=is_quota_probe,
                 )
 
             # Omni video edit: 先上传源视频，参考图随后按 Omni 参考图流程上传

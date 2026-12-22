@@ -534,6 +534,292 @@ class PreUploadCooldownSkipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("http://probe-ok", chunks[-1])
         self.assertFalse(lb.is_token_quota_exhausted(1, "image", model="nano-banana-3"))
 
+    async def test_pre_upload_skip_classifies_generic_vs_per_model_cooldown(self):
+        # Case 1: generic scope-level USER_QUOTA_REACHED must NOT be mislabeled as per-model daily quota
+        handler, lb, _ = _make_handler([_make_token(1, credits=0)])
+        handler.flow_client.upload_image = AsyncMock(return_value="media-1")
+
+        async def mark_generic_during_project(token_id):
+            lb.mark_quota_cooldown(token_id, "video", credits=0)
+            return f"project-{token_id}"
+
+        handler.token_manager.ensure_project_exists = AsyncMock(
+            side_effect=mark_generic_during_project
+        )
+
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks = [
+                c
+                async for c in handler.handle_generation(
+                    "veo-3.1-lite-i2v-6s-landscape",
+                    "animate",
+                    images=[b"start-frame"],
+                    stream=False,
+                )
+            ]
+
+        handler.flow_client.upload_image.assert_not_awaited()
+        err_msg = json.loads(chunks[-1])["error"]["message"]
+        self.assertIn("PUBLIC_ERROR_USER_QUOTA_REACHED", err_msg)
+        self.assertNotIn("PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED", err_msg)
+        self.assertIn("#1 配额耗尽", err_msg)
+        self.assertNotIn("每日模型限额", err_msg)
+
+        # Case 2: per-model cooldown reports PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED / 每日模型限额
+        handler2, lb2, _ = _make_handler([_make_token(1)])
+        handler2.flow_client.upload_image = AsyncMock(return_value="media-1")
+
+        async def mark_per_model_during_project(token_id):
+            lb2.mark_token_quota_exhausted(
+                token_id, "video", model="veo-3.1-lite-i2v-6s-landscape"
+            )
+            return f"project-{token_id}"
+
+        handler2.token_manager.ensure_project_exists = AsyncMock(
+            side_effect=mark_per_model_during_project
+        )
+
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks2 = [
+                c
+                async for c in handler2.handle_generation(
+                    "veo-3.1-lite-i2v-6s-landscape",
+                    "animate",
+                    images=[b"start-frame"],
+                    stream=False,
+                )
+            ]
+
+        handler2.flow_client.upload_image.assert_not_awaited()
+        err_msg2 = json.loads(chunks2[-1])["error"]["message"]
+        self.assertIn("PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED", err_msg2)
+        self.assertIn("#1 每日模型限额", err_msg2)
+
+
+class VideoModelBucketSeparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_veo_tiers_and_operations_do_not_over_collapse(self):
+        lb, _ = _make_load_balancer([_make_token(1)])
+
+        # Exhaust veo-3.1-quality -> must NOT block fast, lite, ultra, or extend/r2v
+        lb.mark_token_quota_exhausted(
+            1, "video", model="veo-3.1-quality-8s-landscape"
+        )
+        self.assertTrue(
+            lb.is_token_quota_exhausted(
+                1, "video", model="veo-3.1-quality-8s-portrait"
+            )
+        )
+        self.assertTrue(
+            lb.is_token_quota_exhausted(
+                1, "video", model="veo_3_1_t2v_portrait"
+            )
+        )
+        for unaffected in (
+            "veo-3.1-fast",
+            "veo-3.1-fast-8s-landscape",
+            "veo-3.1-lite",
+            "veo-3.1-lite-i2v-6s-landscape",
+            "veo_3_1_t2v_fast_ultra",
+            "veo-3.1-quality-extend-8s-landscape",
+            "veo-3.1-fast-r2v-8s-landscape",
+        ):
+            with self.subTest(unaffected=unaffected):
+                self.assertFalse(
+                    lb.is_token_quota_exhausted(1, "video", model=unaffected)
+                )
+
+        # Exhaust veo-3.1-fast-landscape -> groups landscape/portrait/4s/8s/resolution variants
+        lb.clear_token_quota_exhausted(1)
+        lb.mark_token_quota_exhausted(
+            1, "video", model="veo-3.1-fast-landscape"
+        )
+        for same_fast_bucket in (
+            "veo-3.1-fast-portrait",
+            "veo-3.1-fast-4s-landscape",
+            "veo-3.1-fast-8s-portrait",
+            "veo_3_1_t2v_fast_landscape",
+            "veo_3_1_t2v_fast_4k",
+        ):
+            with self.subTest(same_fast_bucket=same_fast_bucket):
+                self.assertTrue(
+                    lb.is_token_quota_exhausted(1, "video", model=same_fast_bucket)
+                )
+        for other_veo_bucket in (
+            "veo-3.1-quality-8s-landscape",
+            "veo-3.1-lite-8s-landscape",
+            "veo_3_1_t2v_fast_ultra",
+            "veo-3.1-fast-r2v-8s-landscape",
+            "veo-3.1-fast-extend-8s-landscape",
+        ):
+            with self.subTest(other_veo_bucket=other_veo_bucket):
+                self.assertFalse(
+                    lb.is_token_quota_exhausted(1, "video", model=other_veo_bucket)
+                )
+
+    async def test_omni_1_2_and_omni_1_1_and_extend_are_separated(self):
+        lb, _ = _make_load_balancer([_make_token(1)])
+
+        lb.mark_token_quota_exhausted(
+            1, "video", model="omni-1.2-flash-8s-landscape"
+        )
+        for same_omni_1_2 in (
+            "omni-1.2-flash",
+            "omni-1.2-flash-10s-portrait-360p",
+            "omni",
+            "omni_portrait",
+            "macaron_cookie_t2v_8s",
+        ):
+            with self.subTest(same_omni_1_2=same_omni_1_2):
+                self.assertTrue(
+                    lb.is_token_quota_exhausted(1, "video", model=same_omni_1_2)
+                )
+
+        # omni-1.1 (abra*) and omni-1.2 extend must NOT be blocked
+        for unaffected in (
+            "omni-1.1-flash",
+            "omni-1.1-flash-8s-landscape",
+            "abra_t2v_8s",
+            "omni-1.2-flash-extend-8s-landscape",
+            "macaron_cookie_extend_8s",
+        ):
+            with self.subTest(unaffected=unaffected):
+                self.assertFalse(
+                    lb.is_token_quota_exhausted(1, "video", model=unaffected)
+                )
+
+
+class ProbeLeaseOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_request_cannot_piggyback_or_release_another_probe_lease(
+        self,
+    ):
+        handler, lb, token_manager = _make_handler([_make_token(1), _make_token(2)])
+        uploaded_for_tokens = []
+        probe_lease_a = {}
+
+        async def fake_upload_image(*args, **kwargs):
+            uploaded_for_tokens.append(kwargs.get("token_id"))
+            return f"media-{kwargs.get('token_id')}"
+
+        handler.flow_client.upload_image = AsyncMock(side_effect=fake_upload_image)
+        handler.flow_client.generate_image = AsyncMock(
+            return_value=(
+                {
+                    "media": [
+                        {"image": {"generatedImage": {"fifeUrl": "http://img-t2"}}}
+                    ]
+                },
+                "session-2",
+                {},
+            )
+        )
+        handler.file_cache = SimpleNamespace(
+            download_and_cache=AsyncMock(return_value="cached.png")
+        )
+        handler._get_base_url = MagicMock(return_value="http://localhost:8000")
+
+        # Request B picks token 1 BEFORE cooldown (not a probe). While Request B prepares
+        # its project, token 1 enters cooldown AND concurrent Request A claims a probe lease on token 1.
+        async def simulate_concurrent_cooldown_and_probe_a(token_id):
+            if token_id == 1:
+                lb.mark_token_quota_exhausted(1, "image", model="nano-banana-3")
+                lb._quota_last_probe[(1, "image:nano-banana-3")] -= (
+                    QUOTA_PROBE_INTERVAL_SECONDS + 5
+                )
+                # Request A claims a probe lease on token 1 (exclude token 2 so all candidates are cooled)
+                probed = await lb.select_token(
+                    for_image_generation=True,
+                    model="nano-banana-3",
+                    exclude_token_ids={2},
+                    skip_quota_exhausted=True,
+                    allow_quota_probe=True,
+                    probe_lease_out=probe_lease_a,
+                )
+                self.assertIsNotNone(probed)
+                self.assertEqual(probed.id, 1)
+                self.assertTrue(bool(probe_lease_a.get("lease_token")))
+            return f"project-{token_id}"
+
+        token_manager.ensure_project_exists = AsyncMock(
+            side_effect=simulate_concurrent_cooldown_and_probe_a
+        )
+
+        with patch("src.services.generation_handler.record_generation_result"), patch(
+            "src.services.load_balancer.random.random", side_effect=[0.1, 0.9] * 4
+        ):
+            chunks = [
+                c
+                async for c in handler.handle_generation(
+                    "nano-banana-3",
+                    "normal concurrent request",
+                    images=[b"ref-img"],
+                    stream=False,
+                )
+            ]
+
+        # Request B must NOT piggyback on Request A's probe to upload on token 1;
+        # it skips upload on token 1 and succeeds on token 2.
+        self.assertEqual(uploaded_for_tokens, [2])
+        self.assertIn("http://img-t2", chunks[-1])
+
+        # Request B's finally block must NOT have released Request A's probe lease!
+        self.assertTrue(
+            lb.is_quota_probe_active(
+                1,
+                "image",
+                model="nano-banana-3",
+                lease_token=probe_lease_a["lease_token"],
+            )
+        )
+
+        # Mismatched lease token cannot release Request A's lease
+        lb.release_quota_probe(
+            1, "image", model="nano-banana-3", lease_token="someone-elses-token"
+        )
+        self.assertTrue(
+            lb.is_quota_probe_active(
+                1,
+                "image",
+                model="nano-banana-3",
+                lease_token=probe_lease_a["lease_token"],
+            )
+        )
+
+        # Request A's own lease token releases it cleanly
+        lb.release_quota_probe(
+            1,
+            "image",
+            model="nano-banana-3",
+            lease_token=probe_lease_a["lease_token"],
+        )
+        self.assertFalse(lb.is_quota_probe_active(1, "image", model="nano-banana-3"))
+
+    async def test_cleared_cooldown_during_select_await_does_not_resurrect_last_probe(
+        self,
+    ):
+        lb, token_manager = _make_load_balancer([_make_token(1)])
+        lb.mark_token_quota_exhausted(1, "image", model="nano-banana-3")
+        qkey = (1, "image:nano-banana-3")
+        lb._quota_last_probe[qkey] -= QUOTA_PROBE_INTERVAL_SECONDS + 5
+
+        async def clear_during_validation(token):
+            lb.clear_token_quota_exhausted(1, "image", model="nano-banana-3")
+            return token
+
+        token_manager.ensure_valid_token = AsyncMock(side_effect=clear_during_validation)
+        lease_out = {}
+        picked = await lb.select_token(
+            for_image_generation=True,
+            model="nano-banana-3",
+            skip_quota_exhausted=True,
+            allow_quota_probe=True,
+            probe_lease_out=lease_out,
+        )
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.id, 1)
+        self.assertNotIn(qkey, lb._quota_last_probe)
+        self.assertNotIn(qkey, lb._quota_probe_inflight)
+        self.assertEqual(lease_out, {})
+
 
 if __name__ == "__main__":
     unittest.main()
