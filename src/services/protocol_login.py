@@ -1,5 +1,6 @@
 """Validate exported Google cookies against the current Flow frontend."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -135,6 +136,8 @@ class ProtocolLogin:
 
     @staticmethod
     def _is_transient_rotate_error(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, ConnectionError, asyncio.TimeoutError)):
+            return True
         text = str(exc or "").lower()
         return any(
             marker in text
@@ -148,13 +151,13 @@ class ProtocolLogin:
                 "curl: (7)",
                 "curl: (52)",
                 "curl: (56)",
-                "eof",
+                "unexpected eof",
+                "ssl_error_eof",
+                "eof occurred",
             )
         )
 
     async def _post_rotate_google_cookies(self, post_fn: Any) -> Any:
-        import asyncio
-
         max_attempts = max(1, int(getattr(self, "_ROTATE_MAX_ATTEMPTS", 2) or 1))
         retry_delay = max(
             0.0, float(getattr(self, "_ROTATE_RETRY_DELAY_SECONDS", 1.5) or 0.0)
