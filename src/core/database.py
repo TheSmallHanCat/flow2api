@@ -1,11 +1,13 @@
 """Database storage layer for Flow2API"""
 
 import asyncio
+import atexit
 import aiosqlite
 import json
 import os
 import sqlite3
 import time
+import weakref
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Optional, List, Dict, Any, Tuple
@@ -37,6 +39,30 @@ from .models import (
 _UNSET = object()
 
 
+class _DetachedCloseFuture:
+    """Minimal Future-like shim to close sqlite3 on its aiosqlite worker thread when its loop is gone."""
+
+    def get_loop(self):
+        return self
+
+    def call_soon_threadsafe(self, *args, **kwargs):
+        return None
+
+
+_ACTIVE_DATABASES: "weakref.WeakSet[Database]" = weakref.WeakSet()
+
+
+def _close_all_databases_at_exit() -> None:
+    for db in list(_ACTIVE_DATABASES):
+        try:
+            db._close_pool_sync()
+        except Exception:
+            pass
+
+
+atexit.register(_close_all_databases_at_exit)
+
+
 class Database:
     """SQLite database manager"""
 
@@ -59,6 +85,7 @@ class Database:
         self._read_pool_size = 4
         self._pool_init_lock: Optional[asyncio.Lock] = None
         self._pool_init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        _ACTIVE_DATABASES.add(self)
 
     def db_exists(self) -> bool:
         """Check if database file exists"""
@@ -90,7 +117,10 @@ class Database:
             await db.execute("PRAGMA mmap_size = 134217728")
 
     async def _open_configured_connection(self, *, enable_wal: bool = False) -> aiosqlite.Connection:
-        db = await aiosqlite.connect(self.db_path, timeout=self._connect_timeout)
+        conn = aiosqlite.connect(self.db_path, timeout=self._connect_timeout)
+        if hasattr(conn, "daemon"):
+            conn.daemon = True
+        db = await conn
         try:
             await self._configure_connection(db, enable_wal=enable_wal)
             return db
@@ -110,6 +140,47 @@ class Database:
         except Exception:
             pass
 
+    @staticmethod
+    def _close_conn_sync_quietly(conn: Optional[aiosqlite.Connection]) -> None:
+        """Close an aiosqlite.Connection when its event loop is closed or unavailable."""
+        if conn is None:
+            return
+        try:
+            is_alive = bool(getattr(conn, "is_alive", lambda: False)())
+            raw_conn = getattr(conn, "_connection", None)
+            tx = getattr(conn, "_tx", None)
+            if is_alive and raw_conn is not None and tx is not None:
+                tx.put_nowait((_DetachedCloseFuture(), raw_conn.close))
+                try:
+                    conn._connection = None
+                except Exception:
+                    pass
+            if is_alive or getattr(conn, "_running", False):
+                stop_fn = getattr(conn, "_stop_running", None) or getattr(conn, "stop", None)
+                if callable(stop_fn):
+                    stop_fn()
+            if is_alive and hasattr(conn, "join"):
+                conn.join(timeout=1.0)
+        except Exception:
+            pass
+
+    def _close_pool_sync(self) -> None:
+        """Synchronously close pooled connections (safe for atexit or closed-loop teardown)."""
+        old_write = self._write_conn
+        old_queue = self._read_pool
+        self._write_conn = None
+        self._read_pool = None
+        self._pool_loop = None
+        self._pool_db_stat = None
+
+        if old_queue is not None:
+            while not old_queue.empty():
+                try:
+                    self._close_conn_sync_quietly(old_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+        self._close_conn_sync_quietly(old_write)
+
     async def _reset_pool_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         old_loop = self._pool_loop
         old_write = self._write_conn
@@ -119,7 +190,8 @@ class Database:
         self._pool_loop = loop
         self._pool_db_stat = self._current_file_stat()
 
-        # Only await closing if the cached connections belong to this still-open loop.
+        # Close cached connections from the previous loop; if the old loop is gone,
+        # tear down their worker threads synchronously instead of leaking threads/FDs.
         if old_loop is loop:
             await self._close_conn_quietly(old_write)
             if old_queue is not None:
@@ -128,6 +200,14 @@ class Database:
                         await self._close_conn_quietly(old_queue.get_nowait())
                     except asyncio.QueueEmpty:
                         break
+        else:
+            if old_queue is not None:
+                while not old_queue.empty():
+                    try:
+                        self._close_conn_sync_quietly(old_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+            self._close_conn_sync_quietly(old_write)
 
     def _needs_pool_reset(
         self,
@@ -175,17 +255,21 @@ class Database:
         except RuntimeError:
             loop = None
         if loop is not None and self._pool_loop is loop:
-            await self._close_conn_quietly(self._write_conn)
-            if self._read_pool is not None:
-                while not self._read_pool.empty():
+            old_write = self._write_conn
+            old_queue = self._read_pool
+            self._write_conn = None
+            self._read_pool = None
+            self._pool_loop = None
+            self._pool_db_stat = None
+            if old_queue is not None:
+                while not old_queue.empty():
                     try:
-                        await self._close_conn_quietly(self._read_pool.get_nowait())
+                        await self._close_conn_quietly(old_queue.get_nowait())
                     except asyncio.QueueEmpty:
                         break
-        self._write_conn = None
-        self._read_pool = None
-        self._pool_loop = None
-        self._pool_db_stat = None
+            await self._close_conn_quietly(old_write)
+        else:
+            self._close_pool_sync()
 
     def _current_stats_date(self) -> str:
         """Return the logical date used by daily token statistics."""
