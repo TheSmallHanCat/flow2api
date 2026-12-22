@@ -1679,6 +1679,18 @@ def _resolve_tier_two_model_key(model_key: str) -> str:
     return candidate if candidate in _known_video_model_keys() else model_key
 
 
+def source_video_validation_error(model_config: dict, count: int) -> Optional[str]:
+    if not count:
+        return None
+    if model_config.get("video_type") != "omni":
+        return "仅 Omni 模型支持源视频。"
+    if model_config["model_key"].endswith("_360p"):
+        return "Omni 视频编辑不支持 360p 输出。"
+    if count > 1:
+        return f"Omni 视频编辑仅支持 1 个源视频，当前提供了 {count} 个。"
+    return None
+
+
 class GenerationHandler:
     """统一生成处理器"""
 
@@ -1951,6 +1963,7 @@ class GenerationHandler:
         image_count: Optional[int] = None,
         project_id_override: Optional[str] = None,
         project_name_override: Optional[str] = None,
+        source_videos: Optional[List[bytes]] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -1959,6 +1972,7 @@ class GenerationHandler:
             prompt: 提示词
             images: 图片列表 (bytes格式)
             stream: 是否流式输出
+            source_videos: Omni 视频编辑的源视频 (bytes, 最多 1 个)
         """
         start_time = time.time()
         token = None
@@ -2322,6 +2336,7 @@ class GenerationHandler:
                         request_log_state=request_log_state,
                         pending_token_state=pending_token_state,
                         video_media_id=video_media_id,
+                        source_videos=source_videos,
                     ):
                         yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
@@ -3469,6 +3484,7 @@ class GenerationHandler:
         request_log_state: Optional[Dict[str, Any]] = None,
         pending_token_state: Optional[Dict[str, bool]] = None,
         video_media_id: Optional[str] = None,
+        source_videos: Optional[List[bytes]] = None,
     ) -> AsyncGenerator:
         """处理视频生成 (异步轮询)"""
 
@@ -3526,6 +3542,18 @@ class GenerationHandler:
             # 图片数量
             image_count = len(images) if images else 0
 
+            # 源视频 (Omni video edit) 校验
+            source_video_count = len(source_videos) if source_videos else 0
+            if video_trace is not None:
+                video_trace["input_video_count"] = source_video_count
+            source_video_error = source_video_validation_error(model_config, source_video_count)
+            if source_video_error:
+                if stream:
+                    yield self._create_stream_chunk(f"{source_video_error}\n")
+                self._mark_generation_failed(generation_result, source_video_error)
+                yield self._create_error_response(source_video_error, status_code=400)
+                return
+
             # ========== 验证和处理图片 ==========
 
             # T2V: 文生视频 - 不支持图片
@@ -3575,6 +3603,23 @@ class GenerationHandler:
             start_media_id = None
             end_media_id = None
             reference_images = []
+
+            # Omni video edit: 先上传源视频，参考图随后按 Omni 参考图流程上传
+            source_video: Optional[Dict[str, Any]] = None
+            if video_type == "omni" and source_videos:
+                if stream:
+                    yield self._create_stream_chunk("上传 Omni 源视频...\n")
+                source_video = await self.flow_client.upload_video(
+                    token.at,
+                    source_videos[0],
+                    project_id=project_id,
+                    token_id=token.id,
+                    google_cookies=getattr(token, "google_cookies", None),
+                )
+                debug_logger.log_info(
+                    f"[VIDEO OMNI-EDIT] 源视频已上传: {source_video['mediaId']} "
+                    f"({source_video['durationSeconds']:.2f}s)"
+                )
 
             # I2V: 首尾帧处理
             if video_type == "i2v" and images:
@@ -3724,6 +3769,25 @@ class GenerationHandler:
                     model_key=model_config["model_key"],
                     aspect_ratio=model_config["aspect_ratio"],
                     reference_images=reference_images,
+                    user_paygate_tier=normalized_tier,
+                    token_id=token.id,
+                    token_video_concurrency=token.video_concurrency,
+                    google_cookies=getattr(token, "google_cookies", None),
+                )
+
+            # Omni video edit: 源视频 + 可选参考图 (jIps6 / macaron_cookie_edit)
+            elif video_type == "omni" and source_video:
+                if stream:
+                    yield self._create_stream_chunk("提交 Omni 视频编辑任务...\n")
+                result = await self.flow_client.generate_video_edit(
+                    at=token.at,
+                    project_id=project_id,
+                    prompt=prompt,
+                    model_key=model_config.get("edit_model_key", "macaron_cookie_edit"),
+                    aspect_ratio=model_config["aspect_ratio"],
+                    video_media_id=source_video["mediaId"],
+                    video_duration_seconds=source_video["durationSeconds"],
+                    reference_media_ids=[ref["mediaId"] for ref in reference_images],
                     user_paygate_tier=normalized_tier,
                     token_id=token.id,
                     token_video_concurrency=token.video_concurrency,

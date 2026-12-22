@@ -36,7 +36,11 @@ from ..core.models import (
     GeminiContent,
     GeminiGenerateContentRequest,
 )
-from ..services.generation_handler import MODEL_CONFIG, GenerationHandler
+from ..services.generation_handler import (
+    MODEL_CONFIG,
+    GenerationHandler,
+    source_video_validation_error,
+)
 from ..services.browser_captcha_extension import ExtensionCaptchaService
 
 router = APIRouter()
@@ -214,6 +218,7 @@ class NormalizedGenerationRequest:
     separate_image_choices: bool = False
     project_id: Optional[str] = None
     project_name: Optional[str] = None
+    source_videos: Optional[List[bytes]] = None
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -513,6 +518,8 @@ async def _extract_prompt_and_images_from_gemini_contents(
                 prompt_parts.append(text)
         elif part.inlineData is not None:
             mime_type = part.inlineData.mimeType.lower()
+            if mime_type.startswith("video/"):
+                continue  # collected by _extract_source_videos_from_gemini_contents
             if not mime_type.startswith("image/"):
                 raise HTTPException(
                     status_code=400,
@@ -533,6 +540,41 @@ async def _extract_prompt_and_images_from_gemini_contents(
 
     prompt = "\n".join(part for part in prompt_parts if part).strip()
     return prompt, images
+
+
+def _extract_source_videos_from_gemini_contents(
+    contents: List[GeminiContent],
+) -> List[bytes]:
+    """Inline video parts of the last user turn: the source clip of an Omni video edit."""
+    if not contents:
+        return []
+    target_content = next(
+        (
+            content
+            for content in reversed(contents)
+            if (content.role or "user") == "user"
+        ),
+        contents[-1],
+    )
+    videos = []
+    for part in target_content.parts:
+        data = part.inlineData
+        if not data or not data.mimeType.lower().startswith("video/"):
+            continue
+        try:
+            video = base64.b64decode(data.data, validate=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="源视频的 Base64 编码无效。") from exc
+        if not video:
+            raise HTTPException(status_code=400, detail="源视频不能为空。")
+        videos.append(video)
+    return videos
+
+
+def _validate_source_videos(model: str, source_videos: List[bytes]) -> None:
+    error = source_video_validation_error(MODEL_CONFIG.get(model) or {}, len(source_videos))
+    if error:
+        raise HTTPException(status_code=400, detail=error)
 
 
 def _extract_gemini_video_media_id(
@@ -688,7 +730,9 @@ async def _normalize_gemini_request(
         request.contents
     )
     video_media_id = _extract_gemini_video_media_id(request, request.contents)
+    source_videos = _extract_source_videos_from_gemini_contents(request.contents)
     resolved_model = _resolve_request_model(model, request, images=images)
+    _validate_source_videos(resolved_model, source_videos)
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
     model_config = MODEL_CONFIG.get(resolved_model)
     media_model = bool(
@@ -720,6 +764,7 @@ async def _normalize_gemini_request(
         separate_image_choices=extras["separate_image_choices"],
         project_id=extras.get("project_id"),
         project_name=extras.get("project_name"),
+        source_videos=source_videos or None,
     )
 
 
@@ -743,10 +788,13 @@ async def _collect_non_stream_result(
     image_count: Optional[int] = None,
     project_id_override: Optional[str] = None,
     project_name_override: Optional[str] = None,
+    source_videos: Optional[List[bytes]] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
     extra_kwargs: Dict[str, Any] = {}
+    if source_videos:
+        extra_kwargs["source_videos"] = source_videos
     if thinking_level is not None:
         extra_kwargs["thinking_level"] = thinking_level
     if segment_edits is not None:
@@ -1039,6 +1087,8 @@ async def _iterate_generation_stream(
 ):
     handler = _ensure_generation_handler()
     extra_kwargs: Dict[str, Any] = {}
+    if normalized.source_videos:
+        extra_kwargs["source_videos"] = normalized.source_videos
     if normalized.thinking_level is not None:
         extra_kwargs["thinking_level"] = normalized.thinking_level
     if normalized.segment_edits is not None:
@@ -1196,6 +1246,7 @@ async def create_chat_completion(
                 normalized.images,
                 base_url_override=request_base_url,
                 video_media_id=normalized.video_media_id,
+                source_videos=normalized.source_videos,
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,
@@ -1244,6 +1295,7 @@ async def generate_content(
                     normalized.images,
                     base_url_override=request_base_url,
                     video_media_id=normalized.video_media_id,
+                    source_videos=normalized.source_videos,
                     thinking_level=normalized.thinking_level,
                     segment_edits=normalized.segment_edits,
                     aspect_ratio_override=normalized.aspect_ratio_override,

@@ -488,6 +488,35 @@ class FlowFrontendMixin:
     def _frontend_media_reference(media_id: str) -> List[Any]:
         return [None, str(media_id or "").strip()]
 
+    # Flow expresses the source clip range of a video edit in 1/30 s units
+    # (a 5.01 s upload is sent as 0..150 next to its [5, 10000000] duration).
+    FRONTEND_VIDEO_SEGMENT_UNITS_PER_SECOND = 30
+
+    @classmethod
+    def _frontend_video_source_segment(
+        cls,
+        video_media_id: str,
+        duration_seconds: float,
+    ) -> List[Any]:
+        """Source clip of a jIps6 video edit: [_, mediaId, start, end, _, [], duration]."""
+        duration = float(duration_seconds or 0)
+        if duration <= 0:
+            raise ValueError("Video edit requires the source video duration")
+        seconds = int(duration)
+        nanos = int(round((duration - seconds) * 1_000_000_000))
+        end_units = max(
+            1, int(round(duration * cls.FRONTEND_VIDEO_SEGMENT_UNITS_PER_SECOND))
+        )
+        return [
+            None,
+            str(video_media_id or "").strip(),
+            0,
+            end_units,
+            None,
+            [],
+            [seconds, nanos],
+        ]
+
     @staticmethod
     def _frontend_video_resolution(resolution: Optional[str]) -> Optional[int]:
         normalized = str(resolution or "").strip().upper()
@@ -972,6 +1001,7 @@ class FlowFrontendMixin:
         video_media_id: Optional[str] = None,
         resolution: Optional[str] = None,
         output_spec: Optional[Any] = None,
+        source_duration_seconds: Optional[float] = None,
     ) -> tuple[str, List[Any]]:
         prompt_value = self._frontend_prompt(prompt)
         prompt_message = [None, None, prompt_value]
@@ -1040,6 +1070,26 @@ class FlowFrontendMixin:
                 None,
                 output_spec,
             ]
+        elif normalized_mode == "edit":
+            # Omni video edit: a source clip ("ingredient") plus optional image
+            # references, captured from flow.google.com (Dec 2026, jIps6).
+            rpc_id = "jIps6"
+            request = [
+                self._frontend_video_source_segment(
+                    video_media_id or "", source_duration_seconds or 0
+                ),
+                prompt_message,
+                model_key,
+                aspect_value,
+                metadata,
+            ]
+            references = [
+                self._frontend_media_reference(media_id)
+                for media_id in (reference_media_ids or [])
+                if str(media_id or "").strip()
+            ]
+            if references:
+                request.extend([None, None, None, references])
         elif normalized_mode == "upsample":
             rpc_id = "p0UkFb"
             request = [
