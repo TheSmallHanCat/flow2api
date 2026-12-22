@@ -1202,6 +1202,7 @@ async def create_chat_completion(
                 normalized.images,
                 base_url_override=request_base_url,
                 video_media_id=normalized.video_media_id,
+                source_videos=normalized.source_videos,
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,

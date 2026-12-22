@@ -246,6 +246,31 @@ class GeminiSourceVideoRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edit["video_duration_seconds"], 5.01)
         self.assertEqual(edit["reference_media_ids"], [IMAGE_ID])
 
+    def test_chat_contents_passes_source_video_in_both_response_modes(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[verify_api_key_flexible] = lambda: "local"
+        calls = []
+
+        async def generate(**kwargs):
+            calls.append(kwargs)
+            yield json.dumps({"choices": []})
+
+        handler = SimpleNamespace(handle_generation=generate)
+        with patch.object(routes, "generation_handler", handler), TestClient(app) as client:
+            for stream in (False, True):
+                response = client.post("/v1/chat/completions", json={
+                    "model": "omni-1.2-flash",
+                    "contents": [{"parts": [{"text": PROMPT}, VIDEO_PART, IMAGE_PART]}],
+                    "project_id": PROJECT_ID,
+                    "stream": stream,
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(calls[-1].get("source_videos"), [b"mp4-bytes"])
+                self.assertEqual(calls[-1]["images"], [b"png-bytes"])
+                self.assertEqual(calls[-1]["project_id_override"], PROJECT_ID)
+        self.assertEqual(len(calls), 2)
+
     def test_invalid_edit_input_is_rejected_before_generation(self):
         app = FastAPI()
         app.include_router(routes.router)
