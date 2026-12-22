@@ -222,6 +222,30 @@ class AdminDrainApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(after_expiry["drain"]["enabled"])
             self.assertIsNone(after_expiry["drain"]["reason"])
 
+    async def test_admin_drain_accepts_null_retry_after_and_ttl_defaults(self):
+        mono = _ManualClock(200.0)
+        wall = _ManualClock(1_700_000_000.0)
+        mgr = DrainManager(clock=mono, wall_clock=wall)
+
+        payload = admin_api.DrainModeRequest.model_validate(
+            {
+                "enabled": True,
+                "reason": "null defaults",
+                "retry_after_seconds": None,
+                "ttl_seconds": None,
+            }
+        )
+        self.assertIsNone(payload.retry_after_seconds)
+        self.assertIsNone(payload.ttl_seconds)
+
+        with patch.object(admin_api, "drain_manager", mgr):
+            enabled = await admin_api.set_drain_mode(payload, token="admin-tok")
+            self.assertTrue(enabled["success"])
+            self.assertTrue(enabled["drain"]["enabled"])
+            self.assertEqual(enabled["drain"]["retry_after_seconds"], 5)
+            self.assertEqual(enabled["drain"]["ttl_seconds"], 600)
+            self.assertEqual(enabled["drain"]["remaining_ttl_seconds"], 600.0)
+
 
 class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_openai_and_gemini_while_models_stays_200(self):
@@ -537,6 +561,300 @@ class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Exception):
                 await resp(scope, receive, failing_send)
 
+            self.assertEqual(mgr.get_status()["in_flight"], 0)
+            self.assertTrue(mgr.get_status()["drained"])
+
+    async def test_streaming_asgi_spec_2_3_disconnect_finishes_inner_cleanup_before_drained(
+        self,
+    ):
+        mgr = DrainManager()
+        started = asyncio.Event()
+        disconnect_trigger = asyncio.Event()
+        inner_cleanup_done = False
+        in_flight_during_inner_cleanup = None
+        drained_during_inner_cleanup = None
+
+        async def hanging_stream(**kwargs):
+            nonlocal inner_cleanup_done
+            nonlocal in_flight_during_inner_cleanup
+            nonlocal drained_during_inner_cleanup
+            started.set()
+            try:
+                await asyncio.sleep(10.0)
+                yield 'data: {"choices":[{"index":0,"delta":{"content":"never"},"finish_reason":"stop"}]}\n\n'
+            finally:
+                # Real async suspension point inside Starlette 0.48's cancelled CancelScope.
+                await asyncio.sleep(0.03)
+                snapshot = mgr.get_status()
+                in_flight_during_inner_cleanup = snapshot["in_flight"]
+                drained_during_inner_cleanup = snapshot["drained"]
+                inner_cleanup_done = True
+
+        mock_handler = types.SimpleNamespace(handle_generation=hanging_stream)
+
+        with (
+            patch.object(api_routes, "drain_manager", mgr),
+            patch.object(api_routes, "generation_handler", mock_handler),
+        ):
+            resp = await api_routes.create_chat_completion(
+                ChatCompletionRequest(
+                    model="gemini-3.1-flash-image-landscape",
+                    messages=[ChatMessage(role="user", content="asgi 2.3 disconnect")],
+                    stream=True,
+                ),
+                raw_request=_fake_request(),
+                api_key="test-key",
+            )
+            self.assertEqual(mgr.get_status()["in_flight"], 1)
+            mgr.set_draining(True, reason="deploy-2.3", retry_after_seconds=5)
+
+            async def receive():
+                await disconnect_trigger.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                pass
+
+            async def trigger():
+                await started.wait()
+                disconnect_trigger.set()
+
+            scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+            trig_task = asyncio.create_task(trigger())
+            try:
+                await resp(scope, receive, send)
+            finally:
+                await trig_task
+
+            self.assertTrue(inner_cleanup_done)
+            # Inner async cleanup must complete while in_flight is still 1 / drained is False.
+            self.assertEqual(in_flight_during_inner_cleanup, 1)
+            self.assertFalse(drained_during_inner_cleanup)
+            self.assertEqual(mgr.get_status()["in_flight"], 0)
+            self.assertTrue(mgr.get_status()["drained"])
+
+    async def test_streaming_asgi_spec_2_3_disconnect_during_send_finishes_inner_cleanup_before_drained(
+        self,
+    ):
+        mgr = DrainManager()
+        send_blocked = asyncio.Event()
+        disconnect_trigger = asyncio.Event()
+        inner_cleanup_done = False
+        in_flight_during_inner_cleanup = None
+
+        async def chunk_then_wait_stream(**kwargs):
+            nonlocal inner_cleanup_done, in_flight_during_inner_cleanup
+            try:
+                yield 'data: {"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}\n\n'
+                await asyncio.sleep(10.0)
+            finally:
+                await asyncio.sleep(0.03)
+                in_flight_during_inner_cleanup = mgr.get_status()["in_flight"]
+                inner_cleanup_done = True
+
+        mock_handler = types.SimpleNamespace(handle_generation=chunk_then_wait_stream)
+
+        with (
+            patch.object(api_routes, "drain_manager", mgr),
+            patch.object(api_routes, "generation_handler", mock_handler),
+        ):
+            resp = await api_routes.stream_generate_content(
+                model="gemini-3.1-flash-image-landscape",
+                request=GeminiGenerateContentRequest(
+                    contents=[GeminiContent(role="user", parts=[{"text": "send block"}])]
+                ),
+                raw_request=_fake_request(),
+                api_key="test-key",
+            )
+            mgr.set_draining(True, reason="deploy-send", retry_after_seconds=5)
+
+            async def receive():
+                await disconnect_trigger.wait()
+                return {"type": "http.disconnect"}
+
+            async def blocking_send(message):
+                if message["type"] == "http.response.body" and b"first" in message.get(
+                    "body", b""
+                ):
+                    send_blocked.set()
+                    await asyncio.sleep(10.0)
+
+            async def trigger():
+                await send_blocked.wait()
+                disconnect_trigger.set()
+
+            scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+            trig_task = asyncio.create_task(trigger())
+            try:
+                await resp(scope, receive, blocking_send)
+            finally:
+                await trig_task
+
+            self.assertTrue(inner_cleanup_done)
+            self.assertEqual(in_flight_during_inner_cleanup, 1)
+            self.assertEqual(mgr.get_status()["in_flight"], 0)
+            self.assertTrue(mgr.get_status()["drained"])
+
+    async def test_flow_media_tool_mutations_reject_during_drain_while_read_stays_accessible(
+        self,
+    ):
+        mgr = DrainManager()
+        mgr.set_draining(True, reason="maintenance", retry_after_seconds=11)
+
+        token = types.SimpleNamespace(
+            id=1,
+            at="at-tok",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+            google_cookies=None,
+        )
+        flow_client = types.SimpleNamespace(
+            segment_image=MagicMock(
+                side_effect=AssertionError("segment_image must not run while draining")
+            ),
+            decompose_image_layers=MagicMock(
+                side_effect=AssertionError("decompose_image_layers must not run while draining")
+            ),
+            generate_svg_layers=MagicMock(
+                side_effect=AssertionError("generate_svg_layers must not run while draining")
+            ),
+            crop_image=MagicMock(
+                side_effect=AssertionError("crop_image must not run while draining")
+            ),
+            upsample_image=MagicMock(
+                side_effect=AssertionError("upsample_image must not run while draining")
+            ),
+            get_svg_layers=MagicMock(
+                side_effect=lambda *args, **kwargs: asyncio.sleep(
+                    0, result={"mediaId": "svg-123", "layers": []}
+                )
+            ),
+        )
+        load_balancer = types.SimpleNamespace(
+            select_token=MagicMock(side_effect=lambda **kwargs: asyncio.sleep(0, result=token)),
+        )
+        token_manager = types.SimpleNamespace(
+            ensure_valid_token=MagicMock(side_effect=lambda t: asyncio.sleep(0, result=t)),
+            ensure_project_exists=MagicMock(
+                side_effect=lambda tid: asyncio.sleep(0, result="proj-1")
+            ),
+        )
+        mock_handler = types.SimpleNamespace(
+            flow_client=flow_client,
+            load_balancer=load_balancer,
+            token_manager=token_manager,
+            _log_request=MagicMock(side_effect=lambda **kwargs: asyncio.sleep(0)),
+        )
+        fake_http_request = types.SimpleNamespace(
+            headers={},
+            url=types.SimpleNamespace(scheme="http", netloc="testserver"),
+        )
+
+        with (
+            patch.object(api_routes, "drain_manager", mgr),
+            patch.object(api_routes, "generation_handler", mock_handler),
+        ):
+            seg_resp = await api_routes.flow_segment_image(
+                api_routes.FlowMediaToolRequest(mediaId="m-1"),
+                fake_http_request,
+                api_key="test-key",
+            )
+            layers_resp = await api_routes.flow_decompose_image_layers(
+                api_routes.FlowMediaToolRequest(mediaId="m-1"),
+                fake_http_request,
+                api_key="test-key",
+            )
+            svg_resp = await api_routes.flow_generate_svg(
+                api_routes.FlowSvgGenerateRequest(prompt="a star"),
+                fake_http_request,
+                api_key="test-key",
+            )
+            crop_resp = await api_routes.flow_crop_image(
+                api_routes.FlowCropRequest(
+                    mediaId="m-1", top=0.0, left=0.0, bottom=0.5, right=0.5
+                ),
+                api_key="test-key",
+            )
+            upsample_resp = await api_routes.flow_upsample_image(
+                api_routes.FlowUpsampleRequest(mediaId="m-1", resolution="2k"),
+                api_key="test-key",
+            )
+
+            for resp in (seg_resp, layers_resp, svg_resp, crop_resp, upsample_resp):
+                self.assertEqual(resp.status_code, 503)
+                self.assertEqual(resp.headers.get("retry-after"), "11")
+                body = json.loads(resp.body.decode("utf-8"))
+                self.assertEqual(body["error"]["code"], "server_draining")
+                self.assertIn("maintenance", body["error"]["message"])
+
+            # Read-only GET /v1/flow/images/svg/{media_id} remains accessible during drain.
+            get_svg_result = await api_routes.flow_get_svg(
+                media_id="svg-123",
+                api_key="test-key",
+            )
+            self.assertEqual(get_svg_result, {"mediaId": "svg-123", "layers": []})
+
+        status = mgr.get_status()
+        self.assertEqual(status["rejected_count"], 5)
+        self.assertEqual(status["in_flight"], 0)
+        self.assertTrue(status["drained"])
+
+    async def test_flow_media_tool_tracks_in_flight_until_completion(self):
+        mgr = DrainManager()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        token = types.SimpleNamespace(
+            id=2,
+            at="at-tok",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+            google_cookies=None,
+        )
+
+        async def slow_segment(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return {"segments": [{"id": 1}]}
+
+        mock_handler = types.SimpleNamespace(
+            flow_client=types.SimpleNamespace(segment_image=slow_segment),
+            load_balancer=types.SimpleNamespace(
+                select_token=MagicMock(
+                    side_effect=lambda **kwargs: asyncio.sleep(0, result=token)
+                ),
+            ),
+            token_manager=types.SimpleNamespace(
+                ensure_valid_token=MagicMock(
+                    side_effect=lambda t: asyncio.sleep(0, result=t)
+                ),
+                ensure_project_exists=MagicMock(
+                    side_effect=lambda tid: asyncio.sleep(0, result="proj-2")
+                ),
+            ),
+            _log_request=MagicMock(side_effect=lambda **kwargs: asyncio.sleep(0)),
+        )
+        fake_http_request = types.SimpleNamespace(
+            headers={},
+            url=types.SimpleNamespace(scheme="http", netloc="testserver"),
+        )
+
+        with (
+            patch.object(api_routes, "drain_manager", mgr),
+            patch.object(api_routes, "generation_handler", mock_handler),
+        ):
+            in_flight_task = asyncio.create_task(
+                api_routes.flow_segment_image(
+                    api_routes.FlowMediaToolRequest(mediaId="m-2"),
+                    fake_http_request,
+                    api_key="test-key",
+                )
+            )
+            await started.wait()
+            mgr.set_draining(True, reason="deploy", retry_after_seconds=4)
+            self.assertEqual(mgr.get_status()["in_flight"], 1)
+            self.assertFalse(mgr.get_status()["drained"])
+
+            release.set()
+            out = await in_flight_task
+            self.assertEqual(out, {"mediaId": "m-2", "segments": [{"id": 1}]})
             self.assertEqual(mgr.get_status()["in_flight"], 0)
             self.assertTrue(mgr.get_status()["drained"])
 

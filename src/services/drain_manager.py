@@ -101,8 +101,8 @@ class DrainManager:
         enabled: bool,
         *,
         reason: Optional[str] = None,
-        retry_after_seconds: int = DEFAULT_RETRY_AFTER_SECONDS,
-        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        retry_after_seconds: Optional[int] = DEFAULT_RETRY_AFTER_SECONDS,
+        ttl_seconds: Optional[int] = DEFAULT_TTL_SECONDS,
     ) -> Dict[str, Any]:
         """Enable or disable in-memory drain mode and return the updated status snapshot."""
         if enabled:

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import aclosing
 import json
 import math
 import re
@@ -2303,77 +2304,92 @@ class GenerationHandler:
                 generation_pipeline_started_at = time.time()
                 if generation_type == "image":
                     debug_logger.log_info(f"[GENERATION] 开始图片生成流程...")
-                    async for chunk in self._handle_image_generation(
-                        token,
-                        project_id,
-                        model_config,
-                        prompt,
-                        images,
-                        stream,
-                        perf_trace=perf_trace,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                        request_log_state=request_log_state,
-                        pending_token_state=pending_token_state,
-                        thinking_level=thinking_level,
-                        segment_edits=segment_edits,
-                        image_count=image_count,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_image_generation(
+                            token,
+                            project_id,
+                            model_config,
+                            prompt,
+                            images,
+                            stream,
+                            perf_trace=perf_trace,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                            request_log_state=request_log_state,
+                            pending_token_state=pending_token_state,
+                            thinking_level=thinking_level,
+                            segment_edits=segment_edits,
+                            image_count=image_count,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "svg":
                     debug_logger.log_info(f"[GENERATION] 开始分层 SVG 生成流程...")
-                    async for chunk in self._handle_svg_generation(
-                        token,
-                        project_id,
-                        prompt,
-                        images,
-                        stream,
-                        aspect_ratio=aspect_ratio_override,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_svg_generation(
+                            token,
+                            project_id,
+                            prompt,
+                            images,
+                            stream,
+                            aspect_ratio=aspect_ratio_override,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "layers":
                     debug_logger.log_info(f"[GENERATION] 开始图像拆图层流程...")
-                    async for chunk in self._handle_layers_generation(
-                        token,
-                        project_id,
-                        prompt,
-                        images,
-                        stream,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_layers_generation(
+                            token,
+                            project_id,
+                            prompt,
+                            images,
+                            stream,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "segments":
                     debug_logger.log_info(f"[GENERATION] 开始图像对象分割流程...")
-                    async for chunk in self._handle_segments_generation(
-                        token,
-                        project_id,
-                        images,
-                        stream,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_segments_generation(
+                            token,
+                            project_id,
+                            images,
+                            stream,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 else:  # video
                     debug_logger.log_info(f"[GENERATION] 开始视频生成流程...")
-                    async for chunk in self._handle_video_generation(
-                        token,
-                        project_id,
-                        model_config,
-                        prompt,
-                        images,
-                        stream,
-                        perf_trace=perf_trace,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                        request_log_state=request_log_state,
-                        pending_token_state=pending_token_state,
-                        video_media_id=video_media_id,
-                        source_videos=source_videos,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_video_generation(
+                            token,
+                            project_id,
+                            model_config,
+                            prompt,
+                            images,
+                            stream,
+                            perf_trace=perf_trace,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                            request_log_state=request_log_state,
+                            pending_token_state=pending_token_state,
+                            video_media_id=video_media_id,
+                            source_videos=source_videos,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
                     (time.time() - generation_pipeline_started_at) * 1000
                 )

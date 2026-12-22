@@ -876,8 +876,8 @@ class ImportTokensRequest(BaseModel):
 class DrainModeRequest(BaseModel):
     enabled: bool
     reason: Optional[str] = None
-    retry_after_seconds: int = 5
-    ttl_seconds: int = 600
+    retry_after_seconds: Optional[int] = 5
+    ttl_seconds: Optional[int] = 600
 
 
 class TokenRefreshConfigRequest(BaseModel):
