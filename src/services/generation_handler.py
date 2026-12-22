@@ -2696,7 +2696,8 @@ class GenerationHandler:
                     yield self._create_stream_chunk(
                         f"正在放大 {len(image_entries)} 张图片到 {resolution_name}...\n"
                     )
-                upscaled_urls: List[str] = []
+                final_urls: List[str] = []
+                fallback_indices: List[int] = []
                 for idx_img, (entry_media_id, entry_origin_url) in enumerate(
                     image_entries, start=1
                 ):
@@ -2735,6 +2736,12 @@ class GenerationHandler:
                             debug_logger.log_warning(
                                 f"[UPSAMPLE] 变体 #{idx_img} 放大失败，回退原图: {up_err}"
                             )
+                    if final_entry_url == entry_origin_url:
+                        fallback_indices.append(idx_img - 1)
+                        if stream:
+                            yield self._create_stream_chunk(
+                                f"第 {idx_img} 张图片放大失败，已返回原图。\n"
+                            )
                     if final_entry_url == entry_origin_url and config.cache_enabled:
                         try:
                             cached_filename = await self.file_cache.download_and_cache(
@@ -2745,27 +2752,38 @@ class GenerationHandler:
                             debug_logger.log_error(
                                 f"Failed to cache variant {idx_img}: {cache_err}"
                             )
-                    upscaled_urls.append(final_entry_url)
+                    final_urls.append(final_entry_url)
                 if image_trace is not None:
                     image_trace["upsample_ms"] = int(
                         (time.time() - upsample_started_at) * 1000
                     )
-                response_state["url"] = upscaled_urls[0]
-                response_state["urls"] = upscaled_urls
+                response_state["url"] = final_urls[0]
+                response_state["urls"] = final_urls
                 response_state["generated_assets"] = {
                     "type": "image",
                     "origin_image_url": image_url,
                     "origin_image_urls": origin_urls,
-                    "final_image_url": upscaled_urls[0],
-                    "final_image_urls": upscaled_urls,
-                    "upscaled_image": {
-                        "resolution": resolution_name,
-                        "urls": upscaled_urls,
-                    },
+                    "final_image_url": final_urls[0],
+                    "final_image_urls": final_urls,
                 }
+                if fallback_indices:
+                    response_state["generated_assets"]["upscaled_image"] = {
+                        "requested_resolution": resolution_name,
+                        "failed": True,
+                        "delivery_mode": (
+                            "origin_fallback" if len(fallback_indices) == len(final_urls)
+                            else "partial_fallback"
+                        ),
+                        "fallback_indices": fallback_indices,
+                    }
+                else:
+                    response_state["generated_assets"]["upscaled_image"] = {
+                        "resolution": resolution_name,
+                        "urls": final_urls,
+                    }
                 self._mark_generation_succeeded(generation_result)
                 markdown_output = "\n\n".join(
-                    f"![Generated Image]({u})" for u in upscaled_urls
+                    f"![Generated Image]({u})" for u in final_urls
                 )
                 if stream:
                     yield self._create_stream_chunk(
@@ -2773,7 +2791,7 @@ class GenerationHandler:
                     )
                 else:
                     yield self._create_completion_response(
-                        upscaled_urls, media_type="image"
+                        final_urls, media_type="image"
                     )
                 return
 

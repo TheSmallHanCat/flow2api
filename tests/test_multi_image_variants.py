@@ -5,6 +5,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from src.api import routes
 
 from src.api.routes import (
     _build_gemini_model_resource,
@@ -93,7 +97,9 @@ class MultiImageVariantsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extract_generation_extras(openai_req)["image_count"], 3)
 
         gemini_req = GeminiGenerateContentRequest(
-            contents=[GeminiContent(role="user", parts=[GeminiPart(text="draw a cat")])],
+            contents=[
+                GeminiContent(role="user", parts=[GeminiPart(text="draw a cat")])
+            ],
             generationConfig=GenerationConfigParam(candidateCount=4),
         )
         self.assertEqual(extract_generation_extras(gemini_req)["image_count"], 4)
@@ -114,7 +120,9 @@ class MultiImageVariantsTests(unittest.IsolatedAsyncioTestCase):
     def test_completion_response_single_and_multiple_images(self):
         handler = GenerationHandler.__new__(GenerationHandler)
         single = json.loads(
-            handler._create_completion_response("http://127.0.0.1:8000/tmp/a.jpg", "image")
+            handler._create_completion_response(
+                "http://127.0.0.1:8000/tmp/a.jpg", "image"
+            )
         )
         self.assertEqual(
             single["choices"][0]["message"]["content"],
@@ -142,9 +150,147 @@ class MultiImageVariantsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parts[0]["inlineData"]["mimeType"], "image/png")
         self.assertEqual(parts[1]["inlineData"]["data"], sample_b64)
 
+    async def test_candidate_and_image_counts_stream_and_json(self):
+        urls = ["data:image/png;base64,YQ==", "data:image/png;base64,Yg=="]
+        handler = GenerationHandler.__new__(GenerationHandler)
+
+        async def generate(*, stream, image_count, **kwargs):
+            self.assertEqual(image_count, 2)
+            if stream:
+                yield handler._create_stream_chunk("处理中")
+                yield handler._create_stream_chunk(
+                    "\n\n".join(f"![Generated Image]({url})" for url in urls),
+                    finish_reason="stop",
+                )
+            else:
+                yield handler._create_completion_response(urls)
+
+        handler.handle_generation = generate
+        model = "gemini-3.1-flash-image"
+        raw = SimpleNamespace(headers={"host": "localhost", "x-forwarded-proto": "http"})
+        with patch.object(routes, "generation_handler", handler):
+            for separate in (True, False):
+                config = {"imageConfig": {"numberOfImages": 2}}
+                body = ChatCompletionRequest(
+                    model=model,
+                    messages=[ChatMessage(role="user", content="cat")],
+                    **({"n": 2} if separate else {"generationConfig": config}),
+                )
+                response = await routes.create_chat_completion(body, raw)
+                result = json.loads(response.body)
+                self.assertEqual(result["urls"], urls)
+                body.stream = True
+                stream = await routes.create_chat_completion(body, raw)
+                events = [chunk[6:].strip() async for chunk in stream.body_iterator]
+                self.assertEqual(events[-1], "[DONE]")
+                self.assertEqual(len(json.loads(events[0])["choices"]), 1)
+                expected = [f"![Generated Image]({url})" for url in urls]
+                if not separate:
+                    expected = ["\n\n".join(expected)]
+                for data, field in [
+                    (result, "message"),
+                    (json.loads(events[-2]), "delta"),
+                ]:
+                    choices = data["choices"]
+                    self.assertEqual(
+                        [c["index"] for c in choices], list(range(len(expected)))
+                    )
+                    self.assertEqual([c[field]["content"] for c in choices], expected)
+                    self.assertTrue(all(c["finish_reason"] == "stop" for c in choices))
+
+                request = GeminiGenerateContentRequest(
+                    contents=[
+                        GeminiContent(role="user", parts=[GeminiPart(text="cat")])
+                    ],
+                    generationConfig={"candidateCount": 2} if separate else config,
+                )
+                response = await routes.generate_content(model, request, raw)
+                candidates = json.loads(response.body)["candidates"]
+                stream = await routes.stream_generate_content(model, request, raw)
+                events = [json.loads(chunk[6:]) async for chunk in stream.body_iterator]
+                self.assertEqual(events[-1]["candidates"], candidates)
+                self.assertEqual(
+                    [c["index"] for c in candidates], list(range(len(expected)))
+                )
+                self.assertTrue(all(c["finishReason"] == "STOP" for c in candidates))
+                parts = [
+                    [part["inlineData"]["data"] for part in c["content"]["parts"]]
+                    for c in candidates
+                ]
+                self.assertEqual(
+                    parts, [["YQ=="], ["Yg=="]] if separate else [["YQ==", "Yg=="]]
+                )
+
+    async def test_upscale_records_fallback_before_caching(self):
+        handler = GenerationHandler.__new__(GenerationHandler)
+        token = SimpleNamespace(
+            id=1, at="local", image_concurrency=1, user_paygate_tier="FREE"
+        )
+        media = [
+            {
+                "name": str(i),
+                "image": {"generatedImage": {"fifeUrl": f"https://example.org/{i}"}},
+            }
+            for i in range(2)
+        ]
+        handler.file_cache = SimpleNamespace(
+            download_and_cache=AsyncMock(return_value="origin.jpg")
+        )
+        handler.flow_client = SimpleNamespace(
+            generate_image=AsyncMock(return_value=({"media": media}, "session", {}))
+        )
+        model = {
+            "model_name": "BELUGA",
+            "aspect_ratio": "16:9",
+            "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
+        }
+        large = "https://example.org/large"
+        for results, fallback in [
+            ([large, large], []),
+            ([large, RuntimeError("unavailable")], [1]),
+            ([None, None], [0, 1]),
+        ]:
+            state = {"base_url": "http://localhost"}
+            handler.flow_client.upsample_image = AsyncMock(side_effect=results)
+            with patch(
+                "src.services.generation_handler.config",
+                cache_enabled=True,
+                cache_base_url="",
+            ):
+                chunks = [
+                    chunk
+                    async for chunk in handler._handle_image_generation(
+                        token,
+                        "project",
+                        model,
+                        "cat",
+                        None,
+                        False,
+                        response_state=state,
+                        image_count=2,
+                    )
+                ]
+            marker = state["generated_assets"]["upscaled_image"]
+            self.assertEqual(json.loads(chunks[-1])["urls"], state["urls"])
+            if fallback:
+                self.assertNotIn("resolution", marker)
+                self.assertTrue(marker["failed"])
+                self.assertEqual(marker["requested_resolution"], "4K")
+                self.assertEqual(marker["fallback_indices"], fallback)
+                self.assertEqual(
+                    marker["delivery_mode"],
+                    "partial_fallback" if len(fallback) == 1 else "origin_fallback",
+                )
+                self.assertEqual(state["urls"][-1], "http://localhost/tmp/origin.jpg")
+            else:
+                self.assertEqual(marker["resolution"], "4K")
+                self.assertEqual(marker["urls"], [large, large])
+
     async def test_file_cache_handles_data_uri_directly(self):
         sample_bytes = b"\x89PNG\r\n\x1a\nhello-cache"
-        data_uri = "data:image/png;base64," + base64.b64encode(sample_bytes).decode("ascii")
+        data_uri = "data:image/png;base64," + base64.b64encode(sample_bytes).decode(
+            "ascii"
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = FileCache(cache_dir=tmpdir, default_timeout=3600)
             filename = await cache.download_and_cache(data_uri, "image")

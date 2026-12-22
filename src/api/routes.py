@@ -205,6 +205,7 @@ class NormalizedGenerationRequest:
     segment_edits: Optional[List[Any]] = None
     aspect_ratio_override: Optional[str] = None
     image_count: Optional[int] = None
+    separate_image_choices: bool = False
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -639,6 +640,7 @@ async def _normalize_openai_request(
             segment_edits=extras.get("segment_edits"),
             aspect_ratio_override=extras.get("aspect_ratio"),
             image_count=extras.get("image_count"),
+            separate_image_choices=extras["separate_image_choices"],
         )
 
     if request.contents:
@@ -648,8 +650,9 @@ async def _normalize_openai_request(
         )
         normalized = await _normalize_gemini_request(request.model, gemini_request)
         normalized.messages = request.messages
-        if normalized.image_count is None and extras.get("image_count") is not None:
-            normalized.image_count = extras.get("image_count")
+        if extras.get("image_count") is not None:
+            normalized.image_count = extras["image_count"]
+            normalized.separate_image_choices = extras["separate_image_choices"]
         return normalized
 
     raise HTTPException(status_code=400, detail="Messages or contents cannot be empty")
@@ -693,6 +696,7 @@ async def _normalize_gemini_request(
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),
         image_count=extras.get("image_count"),
+        separate_image_choices=extras["separate_image_choices"],
     )
 
 
@@ -891,21 +895,48 @@ async def _build_gemini_parts_from_output(output: str) -> List[Dict[str, Any]]:
     return [{"text": output}]
 
 
+def _expand_image_choices(
+    payload: Dict[str, Any], normalized: NormalizedGenerationRequest
+) -> None:
+    """Keep native multi-image parts grouped unless independent candidates were requested."""
+    if not normalized.separate_image_choices or (
+        MODEL_CONFIG.get(normalized.model, {}).get("type") != "image"
+    ):
+        return
+    choices = payload.get("choices", [])
+    if len(choices) != 1 or choices[0].get("finish_reason") != "stop":
+        return
+    choice = choices[0]
+    key = "delta" if "delta" in choice else "message"
+    message = choice[key]
+    images = message["content"].split("\n\n")
+    if len(images) > 1 and all(MARKDOWN_IMAGE_RE.fullmatch(image) for image in images):
+        payload["choices"] = [
+            {**choice, "index": index, key: {"role": "assistant", "content": image}}
+            for index, image in enumerate(images)
+        ]
+
+
 async def _build_gemini_success_payload(
     payload: Dict[str, Any],
     response_model: str,
 ) -> Dict[str, Any]:
-    output = _extract_openai_message_content(payload)
+    choices = payload.get("choices") or [
+        {"message": {"content": payload.get("result", "")}}
+    ]
     return {
         "candidates": [
             {
                 "content": {
                     "role": "model",
-                    "parts": await _build_gemini_parts_from_output(output),
+                    "parts": await _build_gemini_parts_from_output(
+                        choice["message"]["content"]
+                    ),
                 },
                 "finishReason": "STOP",
-                "index": 0,
+                "index": choice.get("index", index),
             }
+            for index, choice in enumerate(choices)
         ],
         "modelVersion": response_model,
     }
@@ -926,35 +957,29 @@ async def _convert_openai_stream_chunk_to_gemini_event(
     payload: Dict[str, Any],
     response_model: str,
 ) -> Optional[str]:
-    choices = payload.get("choices", [])
-    if not choices:
+    candidates = []
+    for index, choice in enumerate(payload.get("choices", [])):
+        delta = choice.get("delta", {})
+        text = delta.get("reasoning_content") or delta.get("content") or ""
+        finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
+        candidate: Dict[str, Any] = {"index": choice.get("index", index)}
+        if text:
+            candidate["content"] = {
+                "role": "model",
+                "parts": await _build_gemini_parts_from_output(text),
+            }
+        if finish_reason:
+            candidate["finishReason"] = finish_reason
+        if text or finish_reason:
+            candidates.append(candidate)
+
+    if not candidates:
         return None
-
-    choice = choices[0]
-    delta = choice.get("delta", {})
-    text = delta.get("reasoning_content") or delta.get("content") or ""
-    finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
-
-    candidate: Dict[str, Any] = {"index": choice.get("index", 0)}
-    if text:
-        candidate["content"] = {
-            "role": "model",
-            "parts": await _build_gemini_parts_from_output(text),
-        }
-    if finish_reason:
-        candidate["finishReason"] = finish_reason
-
-    if len(candidate) == 1:
-        return None
-
-    chunk = {
-        "candidates": [candidate],
-        "modelVersion": response_model,
-    }
+    chunk = {"candidates": candidates, "modelVersion": response_model}
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
 
-async def _iterate_openai_stream(
+async def _iterate_generation_stream(
     normalized: NormalizedGenerationRequest,
     base_url_override: Optional[str] = None,
 ):
@@ -978,11 +1003,24 @@ async def _iterate_openai_stream(
         video_media_id=normalized.video_media_id,
         **extra_kwargs,
     ):
-        if chunk.startswith("data: "):
+        yield chunk
+
+
+def _parse_stream_payload(chunk: str, normalized: NormalizedGenerationRequest):
+    payload = _parse_handler_result(chunk.removeprefix("data: ").strip())
+    _expand_image_choices(payload, normalized)
+    return payload
+
+
+async def _iterate_openai_stream(
+    normalized: NormalizedGenerationRequest,
+    base_url_override: Optional[str] = None,
+):
+    async for chunk in _iterate_generation_stream(normalized, base_url_override):
+        if chunk.startswith("data: ") and not normalized.separate_image_choices:
             yield chunk
             continue
-
-        payload = _parse_handler_result(chunk)
+        payload = _parse_stream_payload(chunk, normalized)
         yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     yield "data: [DONE]\n\n"
@@ -993,56 +1031,17 @@ async def _iterate_gemini_stream(
     response_model: str,
     base_url_override: Optional[str] = None,
 ):
-    handler = _ensure_generation_handler()
-    extra_kwargs: Dict[str, Any] = {}
-    if normalized.thinking_level is not None:
-        extra_kwargs["thinking_level"] = normalized.thinking_level
-    if normalized.segment_edits is not None:
-        extra_kwargs["segment_edits"] = normalized.segment_edits
-    if normalized.aspect_ratio_override is not None:
-        extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
-    if normalized.image_count is not None:
-        extra_kwargs["image_count"] = normalized.image_count
-
-    async for chunk in handler.handle_generation(
-        model=normalized.model,
-        prompt=normalized.prompt,
-        images=normalized.images if normalized.images else None,
-        stream=True,
-        base_url_override=base_url_override,
-        video_media_id=normalized.video_media_id,
-        **extra_kwargs,
-    ):
-        if chunk.startswith("data: "):
-            payload_text = chunk[6:].strip()
-            if payload_text == "[DONE]":
-                continue
-            payload = _parse_handler_result(payload_text)
-            if "error" in payload:
-                yield (
-                    f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
-                )
-                return
-
-            event = await _convert_openai_stream_chunk_to_gemini_event(
-                payload,
-                response_model,
-            )
-            if event:
-                yield event
-            continue
-
-        payload = _parse_handler_result(chunk)
+    async for chunk in _iterate_generation_stream(normalized, base_url_override):
+        payload = _parse_stream_payload(chunk, normalized)
         if "error" in payload:
-            yield (
-                f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
+            error = _build_gemini_error_payload(
+                _get_error_status_code(payload),
+                payload["error"].get("message", "Generation failed"),
             )
+            yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
             return
 
-        event = await _convert_openai_stream_chunk_to_gemini_event(
-            payload,
-            response_model,
-        )
+        event = await _convert_openai_stream_chunk_to_gemini_event(payload, response_model)
         if event:
             yield event
 
@@ -1132,6 +1131,7 @@ async def create_chat_completion(
                 image_count=normalized.image_count,
             )
         )
+        _expand_image_choices(payload, normalized)
         return _build_openai_json_response(payload)
 
     except HTTPException:
@@ -1174,6 +1174,7 @@ async def generate_content(
         if "error" in payload:
             return _build_gemini_error_response_from_handler(payload)
 
+        _expand_image_choices(payload, normalized)
         return JSONResponse(
             content=await _build_gemini_success_payload(payload, normalized.model)
         )

@@ -740,7 +740,6 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
     thinking_level = None
     segment_edits = None
     response_mime_type = None
-    image_count = None
 
     def _parse_image_count(raw: Any) -> Optional[int]:
         if raw is None or isinstance(raw, bool):
@@ -772,32 +771,27 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
             ) or _read_value(cfg, "segmentEdits", "segment_edits")
             if isinstance(raw_edits, list) and raw_edits:
                 segment_edits = raw_edits
+
+    # Candidate counts select independent responses. Image counts select parts
+    # within one response. OpenAI n takes precedence over forwarded extensions.
+    configs = (gen_config, gen_config_raw, extra_top)
+    image_count = _parse_image_count(getattr(request, "n", None))
+    for cfg in configs:
         if image_count is None:
-            image_cfg = _read_value(cfg, "imageConfig", "image_config")
-            raw_count = (
+            image_count = _parse_image_count(
                 _read_value(cfg, "candidateCount", "candidate_count")
-                or _read_value(
+            )
+    separate_image_choices = image_count is not None and image_count > 1
+    for cfg in configs:
+        if image_count is None:
+            image_cfg = (
+                cfg if cfg is extra_top else _read_value(cfg, "imageConfig", "image_config")
+            )
+            image_count = _parse_image_count(
+                _read_value(
                     image_cfg, "numberOfImages", "number_of_images", "imageCount", "image_count", "count"
                 )
             )
-            image_count = _parse_image_count(raw_count)
-
-    if image_count is None:
-        raw_top_count = getattr(request, "n", None)
-        if raw_top_count is None:
-            for key in (
-                "n",
-                "candidateCount",
-                "candidate_count",
-                "imageCount",
-                "image_count",
-                "numberOfImages",
-                "count",
-            ):
-                if key in extra_top and extra_top[key] is not None:
-                    raw_top_count = extra_top[key]
-                    break
-        image_count = _parse_image_count(raw_top_count)
 
     if not thinking_level:
         raw_thinking = extra_top.get("thinkingLevel") or extra_top.get("thinking_level")
@@ -822,6 +816,7 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
         "segment_edits": segment_edits,
         "response_mime_type": response_mime_type,
         "image_count": image_count,
+        "separate_image_choices": separate_image_choices,
     }
 
 
