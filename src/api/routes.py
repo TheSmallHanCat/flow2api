@@ -1,8 +1,8 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 import asyncio
 import base64
 import json
@@ -50,6 +50,7 @@ from ..services.generation_handler import (
     source_video_validation_error,
 )
 from ..services.browser_captcha_extension import ExtensionCaptchaService
+from ..services.drain_manager import GenerationDrainingError, drain_manager
 
 router = APIRouter()
 
@@ -953,6 +954,83 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
     )
 
 
+def _build_openai_drain_response(exc: GenerationDrainingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "message": str(exc),
+                "type": "service_unavailable",
+                "code": "server_draining",
+            }
+        },
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+def _build_gemini_drain_response(exc: GenerationDrainingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content=_build_gemini_error_payload(503, str(exc)),
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+class _TrackedStreamIterator:
+    """Keep drain in-flight tracking active for the entire lifetime of an SSE stream."""
+
+    def __init__(self, inner: AsyncIterator[str], stack: AsyncExitStack):
+        self._inner = inner
+        self._stack = stack
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            return await self._inner.__anext__()
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            aclose_inner = getattr(self._inner, "aclose", None)
+            if callable(aclose_inner):
+                await aclose_inner()
+        finally:
+            await self._stack.aclose()
+
+
+class _TrackedStreamingResponse(StreamingResponse):
+    """StreamingResponse that guarantees drain tracking release on completion or disconnect."""
+
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        stack: AsyncExitStack,
+        **kwargs: Any,
+    ):
+        tracked = _TrackedStreamIterator(content, stack)
+        super().__init__(tracked, **kwargs)
+        self._tracked_iterator = tracked
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._tracked_iterator.aclose()
+
+
 def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
     choices = payload.get("choices", [])
     if not choices:
@@ -1274,7 +1352,10 @@ async def create_chat_completion(
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """OpenAI-compatible unified generation endpoint."""
+    stack = AsyncExitStack()
+    handed_off = False
     try:
+        await stack.enter_async_context(drain_manager.track_request())
         deprecated = _deprecated_model_response(request.model, gemini=False)
         if deprecated:
             return deprecated
@@ -1289,8 +1370,9 @@ async def create_chat_completion(
         request_base_url = _get_request_base_url(raw_request)
 
         if request.stream:
-            return StreamingResponse(
+            response = _TrackedStreamingResponse(
                 _iterate_openai_stream(normalized, request_base_url),
+                stack,
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1298,6 +1380,8 @@ async def create_chat_completion(
                     "X-Accel-Buffering": "no",
                 },
             )
+            handed_off = True
+            return response
 
         payload = _parse_handler_result(
             await _collect_non_stream_result(
@@ -1318,10 +1402,15 @@ async def create_chat_completion(
         _expand_image_choices(payload, normalized)
         return _build_openai_json_response(payload)
 
+    except GenerationDrainingError as exc:
+        return _build_openai_drain_response(exc)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        if not handed_off:
+            await stack.aclose()
 
 
 @router.post("/v1beta/models/{model}:generateContent")
@@ -1334,45 +1423,48 @@ async def generate_content(
 ):
     """Gemini official generateContent endpoint."""
     try:
-        deprecated = _deprecated_model_response(model, gemini=True)
-        if deprecated:
-            return deprecated
-        normalized = await _normalize_gemini_request(model, request)
-        if normalized.model != model:
-            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+        async with drain_manager.track_request():
+            deprecated = _deprecated_model_response(model, gemini=True)
             if deprecated:
                 return deprecated
-        if not normalized.prompt and not _allow_empty_prompt(normalized):
-            raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+            normalized = await _normalize_gemini_request(model, request)
+            if normalized.model != model:
+                deprecated = _deprecated_model_response(normalized.model, gemini=True)
+                if deprecated:
+                    return deprecated
+            if not normalized.prompt and not _allow_empty_prompt(normalized):
+                raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
-        request_base_url = _get_request_base_url(raw_request)
+            request_base_url = _get_request_base_url(raw_request)
 
-        payload = _enrich_payload_with_direct_url(
-            _parse_handler_result(
-                await _collect_non_stream_result(
-                    normalized.model,
-                    normalized.prompt,
-                    normalized.images,
-                    base_url_override=request_base_url,
-                    video_media_id=normalized.video_media_id,
-                    source_videos=normalized.source_videos,
-                    thinking_level=normalized.thinking_level,
-                    segment_edits=normalized.segment_edits,
-                    aspect_ratio_override=normalized.aspect_ratio_override,
-                    image_count=normalized.image_count,
-                    project_id_override=normalized.project_id,
-                    project_name_override=normalized.project_name,
+            payload = _enrich_payload_with_direct_url(
+                _parse_handler_result(
+                    await _collect_non_stream_result(
+                        normalized.model,
+                        normalized.prompt,
+                        normalized.images,
+                        base_url_override=request_base_url,
+                        video_media_id=normalized.video_media_id,
+                        source_videos=normalized.source_videos,
+                        thinking_level=normalized.thinking_level,
+                        segment_edits=normalized.segment_edits,
+                        aspect_ratio_override=normalized.aspect_ratio_override,
+                        image_count=normalized.image_count,
+                        project_id_override=normalized.project_id,
+                        project_name_override=normalized.project_name,
+                    )
                 )
             )
-        )
-        if "error" in payload:
-            return _build_gemini_error_response_from_handler(payload)
+            if "error" in payload:
+                return _build_gemini_error_response_from_handler(payload)
 
-        _expand_image_choices(payload, normalized)
-        return JSONResponse(
-            content=await _build_gemini_success_payload(payload, normalized.model)
-        )
+            _expand_image_choices(payload, normalized)
+            return JSONResponse(
+                content=await _build_gemini_success_payload(payload, normalized.model)
+            )
 
+    except GenerationDrainingError as exc:
+        return _build_gemini_drain_response(exc)
     except HTTPException as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -1395,7 +1487,10 @@ async def stream_generate_content(
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Gemini official streamGenerateContent endpoint."""
+    stack = AsyncExitStack()
+    handed_off = False
     try:
+        await stack.enter_async_context(drain_manager.track_request())
         deprecated = _deprecated_model_response(model, gemini=True)
         if deprecated:
             return deprecated
@@ -1409,8 +1504,9 @@ async def stream_generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
-        return StreamingResponse(
+        response = _TrackedStreamingResponse(
             _iterate_gemini_stream(normalized, normalized.model, request_base_url),
+            stack,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -1418,6 +1514,10 @@ async def stream_generate_content(
                 "X-Accel-Buffering": "no",
             },
         )
+        handed_off = True
+        return response
+    except GenerationDrainingError as exc:
+        return _build_gemini_drain_response(exc)
     except HTTPException as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -1428,6 +1528,9 @@ async def stream_generate_content(
             status_code=500,
             content=_build_gemini_error_payload(500, str(exc)),
         )
+    finally:
+        if not handed_off:
+            await stack.aclose()
 
 
 class FlowMediaToolRequest(BaseModel):
