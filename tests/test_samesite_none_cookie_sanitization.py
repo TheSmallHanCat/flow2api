@@ -1,9 +1,11 @@
 """Regression tests for stripping invalid non-secure SameSite=None cookies."""
 
 import json
+import typing
 import unittest
 
 from src.services.browser_cookie_utils import (
+    _is_secure_cookie_for_samesite_none,
     build_browser_cookie_targets,
     merge_browser_cookie_payloads,
     parse_browser_cookie_payload,
@@ -40,8 +42,8 @@ class SameSiteNoneCookieSanitizationTests(unittest.TestCase):
                     "sameSite": "None",
                 },
                 {
-                    "name": "INSECURE_HTTPS_URL",
-                    "value": "explicit-false",
+                    "name": "HTTPS_URL_SECURE_FALSE",
+                    "value": "https-overrides-false",
                     "url": "https://labs.google/",
                     "secure": False,
                     "sameSite": "None",
@@ -50,6 +52,13 @@ class SameSiteNoneCookieSanitizationTests(unittest.TestCase):
                     "name": "HTTP_URL",
                     "value": "http-val",
                     "url": "http://labs.google/",
+                    "sameSite": "None",
+                },
+                {
+                    "name": "HTTP_URL_SECURE_TRUE",
+                    "value": "http-overrides-true",
+                    "url": "http://labs.google/",
+                    "secure": True,
                     "sameSite": "None",
                 },
                 {
@@ -89,9 +98,10 @@ class SameSiteNoneCookieSanitizationTests(unittest.TestCase):
         self.assertNotIn("sameSite", parsed["SID"])
         self.assertNotIn("sameSite", parsed["HSID"])
         self.assertNotIn("sameSite", parsed["APISID"])
-        self.assertNotIn("sameSite", parsed["INSECURE_HTTPS_URL"])
         self.assertNotIn("sameSite", parsed["HTTP_URL"])
+        self.assertNotIn("sameSite", parsed["HTTP_URL_SECURE_TRUE"])
 
+        self.assertEqual(parsed["HTTPS_URL_SECURE_FALSE"]["sameSite"], "None")
         self.assertEqual(parsed["SEARCH_SAMESITE"]["sameSite"], "Strict")
         self.assertEqual(parsed["NID"]["sameSite"], "None")
         self.assertEqual(parsed["__Secure-3PSID"]["sameSite"], "None")
@@ -102,9 +112,16 @@ class SameSiteNoneCookieSanitizationTests(unittest.TestCase):
         self.assertNotIn("sameSite", targets["SID"])
         self.assertNotIn("sameSite", targets["HSID"])
         self.assertNotIn("sameSite", targets["APISID"])
-        self.assertNotIn("sameSite", targets["INSECURE_HTTPS_URL"])
+        self.assertNotIn("sameSite", targets["HTTP_URL"])
+        self.assertNotIn("sameSite", targets["HTTP_URL_SECURE_TRUE"])
+        self.assertEqual(targets["HTTPS_URL_SECURE_FALSE"]["sameSite"], "None")
         self.assertEqual(targets["NID"]["sameSite"], "None")
         self.assertEqual(targets["OSID"]["sameSite"], "None")
+
+    def test_is_secure_cookie_helper_type_hints_resolve(self):
+        hints = typing.get_type_hints(_is_secure_cookie_for_samesite_none)
+        self.assertIn("cookie", hints)
+        self.assertIs(hints["return"], bool)
 
     def test_merge_browser_cookie_payloads_does_not_preserve_invalid_samesite_none(self):
         existing = json.dumps(
