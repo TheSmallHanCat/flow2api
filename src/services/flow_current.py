@@ -872,7 +872,12 @@ class CurrentFlowClientMixin:
                     90,
                 ),
             )
-            return self._normalize_frontend_layers_response(payload)
+            return await self._resolve_frontend_layers_response(
+                payload,
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+            )
         finally:
             await self._notify_browser_captcha_request_finished(browser_id)
 
