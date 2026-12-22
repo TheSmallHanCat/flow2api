@@ -11,7 +11,10 @@ from ..core.models import Token, Project
 from ..core.account_tiers import preserve_confirmed_paygate_tier
 from ..core.logger import debug_logger
 from ..core.monitoring import record_token_refresh
-from .browser_cookie_utils import detect_dbsc_bound_session_cookies
+from .browser_cookie_utils import (
+    build_dbsc_cookie_digest,
+    detect_dbsc_bound_session_cookies,
+)
 from .flow_client import FlowClient
 from .proxy_manager import ProxyManager
 
@@ -31,6 +34,7 @@ class TokenManager:
         self._last_at_refresh_error: dict[int, str] = {}
         self._refresh_failure_streaks: dict[int, int] = {}
         self._refresh_failure_backoff_until: dict[int, float] = {}
+        self._dbsc_warned_digests: Dict[int, str] = {}
         self._protocol_refresher_task: Optional[asyncio.Task] = None
 
     async def _get_token_lock(
@@ -96,7 +100,16 @@ class TokenManager:
     ) -> List[str]:
         dbsc_cookies = detect_dbsc_bound_session_cookies(cookies)
         if not dbsc_cookies:
+            if token_id is not None:
+                self._dbsc_warned_digests.pop(int(token_id), None)
             return []
+        if token_id is not None:
+            digest = build_dbsc_cookie_digest(cookies)
+            key = int(token_id)
+            if digest and self._dbsc_warned_digests.get(key) == digest:
+                return dbsc_cookies
+            if digest:
+                self._dbsc_warned_digests[key] = digest
         target_parts: List[str] = []
         if token_id is not None:
             target_parts.append(f"Token {token_id}")
@@ -385,6 +398,7 @@ class TokenManager:
                 pass
         self._refresh_locks.pop(token_id, None)
         self._project_locks.pop(token_id, None)
+        self._dbsc_warned_digests.pop(int(token_id), None)
         self._clear_refresh_failure_backoff(token_id)
 
         if config.captcha_method == "personal" and project_ids:

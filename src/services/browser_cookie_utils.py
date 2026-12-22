@@ -548,8 +548,8 @@ def extract_session_token_from_cookie_payload(
     return ""
 
 
-def _collect_dbsc_cookie_names(
-    raw_cookie: Any, found: set[str], seen_containers: set[int]
+def _collect_dbsc_cookies(
+    raw_cookie: Any, found: Dict[str, set[str]], seen_containers: set[int]
 ) -> None:
     if raw_cookie is None:
         return
@@ -560,7 +560,7 @@ def _collect_dbsc_cookie_names(
             jar_id = id(nested_jar)
             if jar_id not in seen_containers:
                 seen_containers.add(jar_id)
-                _collect_dbsc_cookie_names(nested_jar, found, seen_containers)
+                _collect_dbsc_cookies(nested_jar, found, seen_containers)
             return
 
     if isinstance(raw_cookie, CookieJar):
@@ -570,12 +570,12 @@ def _collect_dbsc_cookie_names(
             name = str(getattr(cookie, "name", "") or "").strip()
             value = str(getattr(cookie, "value", "") or "").strip()
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
-                found.add(name)
+                found.setdefault(name, set()).add(value)
         return
 
     if isinstance(raw_cookie, Mapping):
         if isinstance(raw_cookie.get("cookies"), list):
-            _collect_dbsc_cookie_names(raw_cookie["cookies"], found, seen_containers)
+            _collect_dbsc_cookies(raw_cookie["cookies"], found, seen_containers)
             return
         if {"name", "value"}.issubset(raw_cookie):
             if is_partitioned_cookie(raw_cookie):
@@ -583,13 +583,13 @@ def _collect_dbsc_cookie_names(
             name = str(raw_cookie.get("name") or "").strip()
             value = str(raw_cookie.get("value") or "").strip()
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
-                found.add(name)
+                found.setdefault(name, set()).add(value)
             return
         for raw_name, raw_value in raw_cookie.items():
             name = str(raw_name or "").strip()
             value = str(raw_value or "").strip() if raw_value is not None else ""
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
-                found.add(name)
+                found.setdefault(name, set()).add(value)
         return
 
     if isinstance(raw_cookie, (bytes, bytearray)):
@@ -605,13 +605,13 @@ def _collect_dbsc_cookie_names(
             except Exception:
                 parsed = None
             if isinstance(parsed, (list, dict)):
-                _collect_dbsc_cookie_names(parsed, found, seen_containers)
+                _collect_dbsc_cookies(parsed, found, seen_containers)
                 return
         for cookie in parse_browser_cookie_payload(stripped):
             name = str(cookie.get("name") or "").strip()
             value = str(cookie.get("value") or "").strip()
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
-                found.add(name)
+                found.setdefault(name, set()).add(value)
         return
 
     if isinstance(raw_cookie, Iterable):
@@ -636,7 +636,7 @@ def _collect_dbsc_cookie_names(
             else:
                 continue
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
-                found.add(name)
+                found.setdefault(name, set()).add(value)
 
 
 def detect_dbsc_bound_session_cookies(raw_cookie: Any) -> List[str]:
@@ -650,9 +650,24 @@ def detect_dbsc_bound_session_cookies(raw_cookie: Any) -> List[str]:
     """
     if raw_cookie is None:
         return []
-    found: set[str] = set()
-    _collect_dbsc_cookie_names(raw_cookie, found, {id(raw_cookie)})
+    found: Dict[str, set[str]] = {}
+    _collect_dbsc_cookies(raw_cookie, found, {id(raw_cookie)})
     return sorted(found)
+
+
+def build_dbsc_cookie_digest(raw_cookie: Any) -> str:
+    """Return a SHA-256 hex digest of sorted non-empty DBSC cookie names and values."""
+    if raw_cookie is None:
+        return ""
+    found: Dict[str, set[str]] = {}
+    _collect_dbsc_cookies(raw_cookie, found, {id(raw_cookie)})
+    if not found:
+        return ""
+    canonical = [
+        (name, sorted(values)) for name, values in sorted(found.items())
+    ]
+    payload = json.dumps(canonical, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def build_cookie_signature(

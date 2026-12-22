@@ -1088,6 +1088,44 @@ class TokenManagerDbscWarningTests(unittest.IsolatedAsyncioTestCase):
         for secret in ALL_SECRETS:
             self.assertNotIn(secret, "\n".join(warnings))
 
+    async def test_dbsc_warning_dedupes_identical_cookies_and_re_warns_on_change(self):
+        dbsc_cookies = json.dumps(_make_cookie_list(include_dbsc=True))
+        clean_cookies = json.dumps(_make_cookie_list(include_dbsc=False))
+        updated_dbsc_cookies = json.dumps(
+            [
+                (
+                    {**c, "value": "rotated-rts-value"}
+                    if c["name"] == "__Secure-1PSIDRTS"
+                    else c
+                )
+                for c in _make_cookie_list(include_dbsc=True)
+            ]
+        )
+        with patch("src.services.token_manager.debug_logger.log_warning") as log_warning:
+            self.manager._warn_if_dbsc_cookies(
+                dbsc_cookies, context="COOKIE_PERSIST", token_id=7, email=EMAIL
+            )
+            self.manager._warn_if_dbsc_cookies(
+                dbsc_cookies, context="COOKIE_PERSIST", token_id=7, email=EMAIL
+            )
+            self.assertEqual(log_warning.call_count, 1)
+
+            # Replacing with clean cookies clears the cached digest.
+            self.manager._warn_if_dbsc_cookies(
+                clean_cookies, context="COOKIE_PERSIST", token_id=7, email=EMAIL
+            )
+            self.assertEqual(log_warning.call_count, 1)
+
+            # Re-introducing DBSC cookies or rotating their value logs again.
+            self.manager._warn_if_dbsc_cookies(
+                dbsc_cookies, context="COOKIE_PERSIST", token_id=7, email=EMAIL
+            )
+            self.assertEqual(log_warning.call_count, 2)
+            self.manager._warn_if_dbsc_cookies(
+                updated_dbsc_cookies, context="COOKIE_PERSIST", token_id=7, email=EMAIL
+            )
+            self.assertEqual(log_warning.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
