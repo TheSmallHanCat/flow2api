@@ -1,5 +1,7 @@
 {
   "zh-CN": {
+    "上传 Omni 源视频...\n": "上传 Omni 源视频...\n",
+    "提交 Omni 视频编辑任务...\n": "提交 Omni 视频编辑任务...\n",
     "Flow2API 模型测试": "Flow2API 模型测试",
     "🧪 Flow2API 模型测试": "🧪 Flow2API 模型测试",
     "选择模型，输入提示词，测试生成效果": "选择模型，输入提示词，测试生成效果",
@@ -90,6 +92,8 @@
     "⚠️ 缓存失败: {0}，返回内联图片...\n": "⚠️ 缓存失败: {0}，返回内联图片...\n"
   },
   "en": {
+    "上传 Omni 源视频...\n": "Uploading Omni source video...\n",
+    "提交 Omni 视频编辑任务...\n": "Submitting Omni video edit request...\n",
     "Flow2API 模型测试": "Flow2API Model Tester",
     "🧪 Flow2API 模型测试": "🧪 Flow2API Model Tester",
     "选择模型，输入提示词，测试生成效果": "Choose a model, enter a prompt, and test generation",

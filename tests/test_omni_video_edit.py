@@ -3,14 +3,21 @@
 Request shapes follow flow.google.com's own web client (Dec 2026): uploading a
 5.01 s clip and generating with it as an "ingredient" sends rpc jIps6 with
 videoModelKey macaron_cookie_edit. These tests exercise the real builders and
-parsers directly; nothing is mocked.
+parsers directly with simulated network calls.
 """
 
 import base64
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+from src.api import routes
+from src.core.auth import verify_api_key_flexible
+from src.core.i18n import I18nMiddleware
 
 from src.api.routes import (
     _extract_prompt_and_images_from_gemini_contents,
@@ -19,7 +26,7 @@ from src.api.routes import (
 )
 from src.core.models import GeminiContent
 from src.services.flow_client import FlowClient
-from src.services.generation_handler import MODEL_CONFIG
+from src.services.generation_handler import MODEL_CONFIG, GenerationHandler
 
 
 PROJECT_ID = "01234567-89ab-cdef-0123-456789abcdef"
@@ -168,7 +175,107 @@ VIDEO_PART = {"inlineData": {"mimeType": "video/mp4", "data": base64.b64encode(b
 IMAGE_PART = {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"png-bytes").decode()}}
 
 
+class OfflineUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_finalize_and_wait_for_processed_duration(self):
+        client = FlowClient(proxy_manager=None)
+        upload_url = "https://flow.google.com/upload/offline"
+
+        async def request(**kwargs):
+            if kwargs["headers"]["X-Goog-Upload-Command"] == "start":
+                self.assertTrue(kwargs["url"].endswith("/" + PROJECT_ID))
+                kwargs["response_headers_out"]["x-goog-upload-url"] = upload_url
+                return ""
+            self.assertEqual(kwargs["url"], upload_url)
+            self.assertEqual(kwargs["raw_body"], b"clip")
+            return json.dumps({"mediaId": VIDEO_ID})
+
+        client._make_text_request = AsyncMock(side_effect=request)
+        client._current_rpc = AsyncMock(return_value=[
+            VIDEO_ID, PROJECT_ID, WORKFLOW_ID, None, None, [None] * 8 + [[3]],
+            None, [None, [720, 1280, [5, 10000000]]],
+        ])
+        result = await client.upload_video("local", b"clip", project_id=PROJECT_ID, google_cookies="[]")
+        self.assertEqual(result["durationSeconds"], 5.01)
+        self.assertEqual(client._make_text_request.await_count, 2)
+        self.assertEqual(client._current_rpc.await_args.kwargs["project_id"], PROJECT_ID)
+
+
 class GeminiSourceVideoRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_edit_dispatches_uploaded_video_and_images_to_the_selected_project(self):
+        request = routes.GeminiGenerateContentRequest(
+            contents=[_gemini_content({"text": PROMPT}, VIDEO_PART, IMAGE_PART)],
+            generationConfig={"projectId": PROJECT_ID},
+        )
+        normalized = await routes._normalize_gemini_request("omni-1.2-flash", request)
+        client = SimpleNamespace(
+            upload_video=AsyncMock(return_value={"mediaId": VIDEO_ID, "durationSeconds": 5.01}),
+            upload_image=AsyncMock(return_value=IMAGE_ID),
+            generate_video_edit=AsyncMock(return_value={
+                "direct_media": True, "video_url": "https://example.invalid/result.mp4",
+            }),
+        )
+        handler = GenerationHandler(
+            flow_client=client,
+            token_manager=SimpleNamespace(record_usage=AsyncMock(), record_success=AsyncMock()),
+            load_balancer=Mock(),
+            db=None, concurrency_manager=None, proxy_manager=None,
+        )
+        handler._update_request_log_progress = AsyncMock()
+        handler._log_request = AsyncMock()
+        result = handler._create_generation_result()
+        chunks = [chunk async for chunk in handler._handle_video_generation(
+            token=SimpleNamespace(id=1, at="local", user_paygate_tier="PAYGATE_TIER_TWO", video_concurrency=1),
+            project_id=normalized.project_id,
+            model_config=MODEL_CONFIG[normalized.model],
+            prompt=normalized.prompt,
+            images=normalized.images,
+            source_videos=normalized.source_videos,
+            stream=False,
+            generation_result=result,
+            request_log_state={},
+        )]
+        self.assertTrue(result["success"], chunks)
+        self.assertEqual(client.upload_video.await_args.args[1], b"mp4-bytes")
+        self.assertEqual(client.upload_image.await_args.args[1], b"png-bytes")
+        for upload in (client.upload_image, client.upload_video):
+            self.assertEqual(upload.await_args.kwargs["project_id"], PROJECT_ID)
+        client.generate_video_edit.assert_awaited_once()
+        edit = client.generate_video_edit.await_args.kwargs
+        self.assertEqual(edit["project_id"], PROJECT_ID)
+        self.assertEqual(edit["video_media_id"], VIDEO_ID)
+        self.assertEqual(edit["video_duration_seconds"], 5.01)
+        self.assertEqual(edit["reference_media_ids"], [IMAGE_ID])
+
+    def test_invalid_edit_input_is_rejected_before_generation(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.add_middleware(I18nMiddleware)
+        app.dependency_overrides[verify_api_key_flexible] = lambda: "local"
+        model = "omni-1.2-flash"
+        cases = [
+            (model, {"inlineData": {"mimeType": "video/mp4", "data": value}})
+            for value in ("", "!", "a", "YQ==!")
+        ]
+        cases.append(("omni-1.2-flash-8s-landscape-360p", VIDEO_PART))
+        handler = Mock()
+        with patch.object(routes, "generation_handler", handler), TestClient(app) as client:
+            for name, part in cases:
+                for method in ("generateContent", "streamGenerateContent"):
+                    with self.subTest(model=name, part=part, method=method):
+                        response = client.post(
+                            f"/v1beta/models/{name}:{method}",
+                            json={"contents": [{"parts": [{"text": PROMPT}, part]}]},
+                        )
+                        self.assertEqual(response.status_code, 400)
+            for language, expected in (("zh-CN", "源视频的 Base64 编码无效。"), ("en", "Invalid Base64 video data")):
+                response = client.post(
+                    f"/v1beta/models/{model}:generateContent",
+                    json={"contents": [{"parts": [{"text": PROMPT}, cases[1][1]]}]},
+                    headers={"Accept-Language": language},
+                )
+                self.assertEqual(response.json()["error"]["message"], expected)
+            handler.handle_generation.assert_not_called()
+
     async def test_video_parts_become_source_videos_not_images(self):
         contents = [_gemini_content({"text": PROMPT}, VIDEO_PART, IMAGE_PART)]
 

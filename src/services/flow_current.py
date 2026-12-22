@@ -14,7 +14,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from ..core.account_tiers import paygate_tier_from_flow_number
 from ..core.logger import debug_logger
 from .browser_cookie_utils import validate_flow_cookie_storage
 from .flow_cookies import FlowCookieJar
@@ -28,34 +27,6 @@ FLOW_VIDEO_UPLOAD_POLL_INTERVAL_SECONDS = 2.0
 # 视频提交被 PUBLIC_ERROR_UNUSUAL_ACTIVITY 拒绝时，同账号最多再重试的次数；
 # 之后交给上层切换账号（同账号同 IP 立刻重试大概率仍被风控）。
 UNUSUAL_ACTIVITY_SAME_TOKEN_RETRIES = 1
-
-def _flow_number(value: Any) -> Optional[int]:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return int(value)
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
-
-
-def parse_flow_credits_reply(reply: Any) -> Dict[str, Any]:
-    """Read credits and account tier from Flow's nzlxg reply.
-
-    The reply is a list whose first field is the credit balance and whose
-    second is the account's PaygateTier number, for example
-    [9965, 8, 9, 3, None, 9965, [1799472973, 737000000]] for an Ultra
-    (PAYGATE_TIER_TIER1P5) account with 9,965 credits.
-    """
-    values = reply if isinstance(reply, list) else []
-    credits = _flow_number(values[0]) if values else None
-    credits = credits if credits is not None else 0
-    tier_number = _flow_number(values[1]) if len(values) > 1 else None
-    return {
-        "credits": credits,
-        "userPaygateTier": paygate_tier_from_flow_number(tier_number, credits),
-    }
-
 
 def _safe_updated_flow_cookies(owner, original) -> str:
     """读取 Cookie 最新快照，缺失实现时安全降级。
@@ -71,6 +42,12 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return getter(original)
     except Exception:
         return str(original or "").strip()
+
+
+class ImageResultError(RuntimeError):
+    """Flow accepted the image request, but its result could not be processed."""
+
+    outcome_unknown = True
 
 
 class CurrentFlowClientMixin:
@@ -261,7 +238,22 @@ class CurrentFlowClientMixin:
             google_cookies=google_cookies,
             token_id=token_id,
         )
-        return {**parse_flow_credits_reply(payload), "frontendRpc": "nzlxg"}
+        values = payload if isinstance(payload, list) else []
+        credits = next(
+            (
+                int(value)
+                for value in values
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            ),
+            0,
+        )
+        return {
+            "credits": credits,
+            "userPaygateTier": (
+                "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
+            ),
+            "frontendRpc": "nzlxg",
+        }
 
     async def get_media(
         self,
@@ -586,73 +578,6 @@ class CurrentFlowClientMixin:
         )
         return uploaded
 
-    @staticmethod
-    def _frontend_image_media_ids(payload: Any) -> List[str]:
-        items = (
-            payload[0]
-            if isinstance(payload, list) and payload and isinstance(payload[0], list)
-            else []
-        )
-        return [
-            str(item[0]).strip()
-            for item in items
-            if isinstance(item, list) and item and str(item[0] or "").strip()
-        ]
-
-    async def _signed_frontend_image_media(
-        self,
-        media_id: str,
-        *,
-        google_cookies: Optional[str],
-        token_id: Optional[int],
-        project_id: Optional[str],
-    ) -> Optional[Dict[str, Any]]:
-        resolved = await self.get_media(
-            self.FRONTEND_ACCESS_TOKEN,
-            media_id,
-            google_cookies=google_cookies,
-            token_id=token_id,
-            project_id=project_id,
-        )
-        image_url = self._find_flow_content_url(resolved, "image")
-        if not image_url:
-            return None
-        return {"name": media_id, "image": {"generatedImage": {"fifeUrl": image_url}}}
-
-    async def _resolve_frontend_image_generation_result(
-        self,
-        payload: Any,
-        *,
-        google_cookies: Optional[str] = None,
-        token_id: Optional[int] = None,
-        project_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Normalize an ogiZ0b reply, fetching signed links it no longer carries.
-
-        Since mid-December 2026 the reply points at lh3.googleusercontent.com/asb/,
-        which answers 403 to every client outside the Flow page. The media record
-        (as29s) still returns the signed flow-content.google link.
-        """
-        try:
-            return self._normalize_frontend_image_generation_response(payload)
-        except RuntimeError:
-            media_ids = self._frontend_image_media_ids(payload)
-            if not media_ids:
-                raise
-        resolved = [
-            await self._signed_frontend_image_media(
-                media_id,
-                google_cookies=google_cookies,
-                token_id=token_id,
-                project_id=project_id,
-            )
-            for media_id in media_ids
-        ]
-        media = [item for item in resolved if item]
-        if not media:
-            raise RuntimeError("Flow frontend image RPC returned no downloadable media")
-        return {"media": media, "frontendRpc": "ogiZ0b"}
-
     async def generate_image(
         self,
         at: str,
@@ -668,6 +593,7 @@ class CurrentFlowClientMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
+        image_count: int = 1,
     ) -> tuple[dict, str, Dict[str, Any]]:
         # Older internal callers may still use the retired Nano Banana 2 key.
         # Update it before submission; never retry an unavailable current model
@@ -724,6 +650,7 @@ class CurrentFlowClientMixin:
                         thinking_level=thinking_level,
                         segment_edits=segment_edits,
                         image_resolution=image_resolution,
+                        image_count=image_count,
                     ),
                     google_cookies=google_cookies,
                     token_id=token_id,
@@ -733,9 +660,9 @@ class CurrentFlowClientMixin:
                     ),
                 )
                 submission_accepted = True
-                result = await self._resolve_frontend_image_generation_result(
+                result = await self._resolve_frontend_image_generation_response(
                     payload,
-                    google_cookies=google_cookies,
+                    google_cookies=cookie_storage,
                     token_id=token_id,
                     project_id=project_id,
                 )
@@ -750,10 +677,11 @@ class CurrentFlowClientMixin:
                 attempt["error"] = str(error)[:240]
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
-                if (
-                    submission_accepted
-                    or bool(getattr(error, "outcome_unknown", False))
-                    or bool(getattr(error, "submission_uncertain", False))
+                if submission_accepted:
+                    # Propagate acceptance to the handler's native 2K fallback too.
+                    raise ImageResultError(str(error)) from error
+                if getattr(error, "outcome_unknown", False) or getattr(
+                    error, "submission_uncertain", False
                 ):
                     raise
                 retry_handler = getattr(

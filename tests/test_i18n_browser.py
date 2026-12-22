@@ -265,6 +265,58 @@ def test_management_switch_preserves_forms_and_log_payload(browser_page):
     assert "hidden" not in page.locator("#panelLogs").get_attribute("class").split()
 
 
+def test_embedded_tester_language_preserves_request_and_results(browser_page):
+    page, base = browser_page
+    page.route(
+        "**/v1/models",
+        lambda route: route.fulfill(
+            json={"data": [{"id": "nano-banana-3", "description": "Nano Banana 3"}]}
+        ),
+    )
+    pending = []
+    page.route("**/v1beta/models/**", lambda route: pending.append(route))
+    open_page(page, base + "/manage")
+    page.locator("#tabTest").click()
+    language = page.locator("[data-language-select]")
+    status = page.locator("#testStatusBadge")
+    log = page.locator("#testOutputLog")
+    search = page.locator("#testModelSearch")
+    expect = playwright_api.expect
+    expect(page.locator("#testSelectedModelDesc")).to_have_text("Nano Banana 3")
+    expect(status).to_have_text("Idle")
+    search.fill("no-match")
+    expect(page.locator("#testModelList")).to_have_text("No matching models")
+    language.select_option("zh-CN")
+    expect(page.locator("#testModelList")).to_have_text("没有匹配的模型")
+    expect(status).to_have_text("等待中")
+    search.fill("")
+    page.locator("#testPrompt").fill("蓝色茶壶")
+    page.locator("#testApiKey").fill("local-only")
+    page.locator("#testImageCount").select_option("2")
+    with page.expect_request("**/v1beta/models/**"):
+        page.locator("#btnRunTestGenerate").click()
+    expect(status).to_have_text("生成中...")
+    language.select_option("en")
+    expect(status).to_have_text("Generating...")
+    expect(page.locator("#testImageCount option:checked")).to_have_text("2 images")
+    expect(page.locator("#testPrompt")).to_have_value("蓝色茶壶")
+    expect(page.locator("#btnRunTestGenerate")).to_be_disabled()
+    assert len(pending) == 1
+    assert pending[0].request.post_data_json["generationConfig"]["candidateCount"] == 2
+    pending[0].fulfill(json={"candidates": [
+        {"content": {"parts": [{"text": text}]}} for text in ("结果 A", "结果 B")
+    ]})
+    expect(status).to_contain_text("Done")
+    expect(log).to_contain_text("结果 B")
+    before = log.text_content()
+    language.select_option("zh-CN")
+    expect(status).to_contain_text("完成")
+    expect(page.locator("#testSelectedModelDesc")).to_have_text("Nano Banana 3")
+    expect(page.locator("#testOutputResult pre")).to_have_text(["结果 A", "结果 B"])
+    assert log.text_content() == before
+    assert len(pending) == 1
+
+
 def test_log_status_colors_do_not_depend_on_language(browser_page):
     page, base = browser_page
     records = [
