@@ -8,7 +8,7 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Iterable, Union
 from pathlib import Path
 from .account_tiers import (
     PAYGATE_TIER_TIER1P5,
@@ -1200,6 +1200,17 @@ class Database:
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS uploaded_image_cache (
+                    token_id INTEGER NOT NULL,
+                    project_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    media_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (token_id, project_id, sha256)
+                )
+            """)
+
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
             await db.execute(
@@ -1209,7 +1220,6 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at_media_id "
                 "ON video_media_origins(updated_at, media_id)"
             )
-
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS media_origins (
                     media_id TEXT PRIMARY KEY,
@@ -1222,6 +1232,10 @@ class Database:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_media_origins_created_at "
                 "ON media_origins(created_at)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_uploaded_image_cache_updated_at "
+                "ON uploaded_image_cache(updated_at, token_id, project_id, sha256)"
             )
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute(
@@ -1679,6 +1693,9 @@ class Database:
             await db.execute("DELETE FROM tasks WHERE token_id = ?", (token_id,))
             await db.execute("DELETE FROM token_stats WHERE token_id = ?", (token_id,))
             await db.execute("DELETE FROM projects WHERE token_id = ?", (token_id,))
+            await db.execute(
+                "DELETE FROM uploaded_image_cache WHERE token_id = ?", (token_id,)
+            )
             await db.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
             await db.commit()
 
@@ -1753,6 +1770,9 @@ class Database:
     async def delete_project(self, project_id: str):
         """Delete project"""
         async with self._connect(write=True) as db:
+            await db.execute(
+                "DELETE FROM uploaded_image_cache WHERE project_id = ?", (project_id,)
+            )
             await db.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
             await db.commit()
 
@@ -1954,6 +1974,194 @@ class Database:
                 return None
             token_id = int(row[0]) if row[0] is not None else None
             return (token_id, project_id)
+
+    # Uploaded reference image cache (token_id, project_id, sha256) -> media_id
+    async def get_uploaded_image_cache(
+        self,
+        token_id: int,
+        project_id: str,
+        sha256: str,
+        *,
+        max_age_seconds: Optional[int] = 1800,
+    ) -> Optional[str]:
+        """Look up cached media_id for (token_id, project_id, sha256) if unexpired."""
+        if token_id is None:
+            return None
+        normalized_project_id = str(project_id or "").strip()
+        normalized_sha256 = str(sha256 or "").strip().lower()
+        if not normalized_project_id or not normalized_sha256:
+            return None
+        if max_age_seconds is not None and max_age_seconds <= 0:
+            return None
+
+        normalized_token_id = int(token_id)
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """
+                SELECT media_id, updated_at
+                FROM uploaded_image_cache
+                WHERE token_id = ? AND project_id = ? AND sha256 = ?
+                """,
+                (normalized_token_id, normalized_project_id, normalized_sha256),
+            )
+            row = await cursor.fetchone()
+
+        if not row:
+            return None
+        media_id = str(row[0] or "").strip()
+        if not media_id:
+            return None
+        updated_at = float(row[1]) if row[1] is not None else 0.0
+        if max_age_seconds is not None and (time.time() - updated_at) > float(
+            max_age_seconds
+        ):
+            return None
+        return media_id
+
+    async def upsert_uploaded_image_cache(
+        self,
+        token_id: int,
+        project_id: str,
+        sha256: str,
+        media_id: str,
+        *,
+        max_entries: Optional[int] = None,
+    ) -> None:
+        """Persist (token_id, project_id, sha256) -> media_id and prune oldest rows."""
+        if max_entries is None:
+            try:
+                max_entries = max(
+                    1000,
+                    int(
+                        os.environ.get("FLOW2API_UPLOAD_CACHE_MAX_ENTRIES", "20000")
+                        or 20000
+                    ),
+                )
+            except Exception:
+                max_entries = 20000
+        if token_id is None:
+            return
+        normalized_project_id = str(project_id or "").strip()
+        normalized_sha256 = str(sha256 or "").strip().lower()
+        normalized_media_id = str(media_id or "").strip()
+        if not normalized_project_id or not normalized_sha256 or not normalized_media_id:
+            return
+
+        normalized_token_id = int(token_id)
+        now = time.time()
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO uploaded_image_cache (
+                    token_id, project_id, sha256, media_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(token_id, project_id, sha256) DO UPDATE SET
+                    media_id = excluded.media_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    normalized_token_id,
+                    normalized_project_id,
+                    normalized_sha256,
+                    normalized_media_id,
+                    now,
+                ),
+            )
+            if max_entries and max_entries > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM uploaded_image_cache")
+                row = await cursor.fetchone()
+                total_rows = int(row[0]) if row else 0
+                if total_rows > max_entries:
+                    await db.execute(
+                        """
+                        DELETE FROM uploaded_image_cache
+                        WHERE rowid IN (
+                            SELECT rowid
+                            FROM uploaded_image_cache
+                            ORDER BY updated_at ASC, token_id ASC, project_id ASC, sha256 ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (total_rows - max_entries,),
+                    )
+            await db.commit()
+
+    async def delete_uploaded_image_cache(
+        self,
+        token_id: int,
+        project_id: str,
+        sha256s: Union[str, Iterable[str]],
+    ) -> int:
+        """Delete cached media_id entries for stale-cache invalidation."""
+        if token_id is None:
+            return 0
+        normalized_project_id = str(project_id or "").strip()
+        raw_items = (sha256s,) if isinstance(sha256s, str) else (sha256s or ())
+        hashes = list(
+            dict.fromkeys(
+                str(item or "").strip().lower()
+                for item in raw_items
+                if str(item or "").strip()
+            )
+        )
+        if not normalized_project_id or not hashes:
+            return 0
+
+        normalized_token_id = int(token_id)
+        deleted = 0
+        async with self._connect(write=True) as db:
+            chunk_size = 500
+            for offset in range(0, len(hashes), chunk_size):
+                chunk = hashes[offset : offset + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = await db.execute(
+                    f"""
+                    DELETE FROM uploaded_image_cache
+                    WHERE token_id = ? AND project_id = ? AND sha256 IN ({placeholders})
+                    """,
+                    (normalized_token_id, normalized_project_id, *chunk),
+                )
+                deleted += max(0, int(cursor.rowcount or 0))
+            await db.commit()
+        return deleted
+
+    async def prune_uploaded_image_cache(
+        self,
+        *,
+        max_age_seconds: Optional[int] = None,
+        max_entries: Optional[int] = None,
+    ) -> int:
+        """Remove expired and/or excess oldest entries from uploaded_image_cache."""
+        deleted = 0
+        async with self._connect(write=True) as db:
+            if max_age_seconds is not None and max_age_seconds >= 0:
+                cutoff = time.time() - float(max_age_seconds)
+                cursor = await db.execute(
+                    "DELETE FROM uploaded_image_cache WHERE updated_at < ?",
+                    (cutoff,),
+                )
+                deleted += max(0, int(cursor.rowcount or 0))
+            if max_entries is not None and max_entries >= 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM uploaded_image_cache")
+                row = await cursor.fetchone()
+                total_rows = int(row[0]) if row else 0
+                if total_rows > max_entries:
+                    cursor = await db.execute(
+                        """
+                        DELETE FROM uploaded_image_cache
+                        WHERE rowid IN (
+                            SELECT rowid
+                            FROM uploaded_image_cache
+                            ORDER BY updated_at ASC, token_id ASC, project_id ASC, sha256 ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (total_rows - max_entries,),
+                    )
+                    deleted += max(0, int(cursor.rowcount or 0))
+            await db.commit()
+        return deleted
 
     # Token stats operations (kept for compatibility, now delegates to specific methods)
     async def increment_token_stats(self, token_id: int, stat_type: str):
