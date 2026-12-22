@@ -1554,7 +1554,15 @@ class _FlowClientBase(FlowFrontendMixin):
 
     # ========== 媒体获取 (使用AT) ==========
 
-    async def get_media(self, at: str, media_name: str) -> dict:
+    async def get_media(
+        self,
+        at: str,
+        media_name: str,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+        operation_id: Optional[str] = None,
+    ) -> dict:
         """获取媒体内容 (视频返回base64编码数据)
 
         Google 的 batchCheckAsyncVideoGenerationStatus 接口在视频生成成功后
@@ -2001,8 +2009,11 @@ class _FlowClientBase(FlowFrontendMixin):
                         project_id=project_id,
                         cookie_storage=frontend_cookie_storage,
                     )
-                    result = self._normalize_frontend_image_generation_response(
-                        frontend_payload
+                    result = await self._resolve_frontend_image_generation_response(
+                        frontend_payload,
+                        google_cookies=frontend_cookie_storage,
+                        token_id=token_id,
+                        project_id=project_id,
                     )
                 else:
                     result = await self._make_image_generation_request(
@@ -2029,6 +2040,8 @@ class _FlowClientBase(FlowFrontendMixin):
                 )
                 perf_trace["generation_attempts"].append(attempt_trace)
                 if frontend_cookie_storage:
+                    if self._is_frontend_auth_error(e):
+                        raise
                     debug_logger.log_warning(
                         "[IMAGE] Flow frontend RPC failed; falling back to the legacy "
                         f"generation endpoint: {e}"

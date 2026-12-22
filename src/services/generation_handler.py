@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple
@@ -22,6 +23,7 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
+from .flow_current import ImageResultError
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -1643,6 +1645,85 @@ class GenerationHandler:
             flow_client=flow_client,
         )
 
+    @staticmethod
+    def _extract_video_media_id_from_url(video_url: Optional[str]) -> str:
+        match = re.search(r"/video/([0-9a-fA-F-]{36})", video_url or "")
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _cache_video_media_origin(
+        media_id: str, token_id: Optional[int], project_id: str
+    ) -> None:
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+        _VIDEO_MEDIA_ORIGINS.pop(normalized_media_id, None)
+        while len(_VIDEO_MEDIA_ORIGINS) >= _VIDEO_MEDIA_ORIGINS_MAX:
+            oldest_key = next(iter(_VIDEO_MEDIA_ORIGINS))
+            _VIDEO_MEDIA_ORIGINS.pop(oldest_key, None)
+        _VIDEO_MEDIA_ORIGINS[normalized_media_id] = (token_id, normalized_project_id)
+
+    async def _get_video_media_origin(
+        self, media_id: Optional[str]
+    ) -> Optional[Tuple[Optional[int], str]]:
+        normalized_media_id = str(media_id or "").strip()
+        if not normalized_media_id:
+            return None
+
+        cached = _VIDEO_MEDIA_ORIGINS.get(normalized_media_id)
+        if cached is not None:
+            return cached
+
+        db = getattr(self, "db", None)
+        getter = getattr(db, "get_video_media_origin", None)
+        if not callable(getter):
+            return None
+
+        try:
+            origin = await getter(normalized_media_id)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[VIDEO_ORIGIN] Failed to load origin for {normalized_media_id}: {exc}"
+            )
+            return None
+
+        if origin is not None:
+            self._cache_video_media_origin(normalized_media_id, origin[0], origin[1])
+        return origin
+
+    async def _record_video_media_origin(
+        self,
+        media_id: Optional[str],
+        token_id: Optional[int],
+        project_id: Optional[str],
+    ) -> None:
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+
+        self._cache_video_media_origin(
+            normalized_media_id, token_id, normalized_project_id
+        )
+
+        db = getattr(self, "db", None)
+        upserter = getattr(db, "upsert_video_media_origin", None)
+        if not callable(upserter):
+            return
+
+        try:
+            await upserter(
+                normalized_media_id,
+                token_id,
+                normalized_project_id,
+                max_entries=_VIDEO_MEDIA_ORIGINS_MAX,
+            )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[VIDEO_ORIGIN] Failed to persist origin for {normalized_media_id}: {exc}"
+            )
+
     def _create_generation_result(self) -> Dict[str, Any]:
         """????????????????"""
         return dict(success=False, error_message=None, error_emitted=False)
@@ -1715,13 +1796,9 @@ class GenerationHandler:
                 or ""
             )
 
-        import re as _re
-
-        uuid_match = _re.search(r"/video/([0-9a-f-]{36})", video_url or "")
         video_media_id = (
-            uuid_match.group(1)
-            if uuid_match
-            else str(media_generation_id or media_lookup_id or "")
+            self._extract_video_media_id_from_url(video_url)
+            or str(media_generation_id or media_lookup_id or "")
         )
 
         return {
@@ -1812,6 +1889,8 @@ class GenerationHandler:
         segment_edits: Optional[List[Any]] = None,
         aspect_ratio_override: Optional[str] = None,
         image_count: Optional[int] = None,
+        project_id_override: Optional[str] = None,
+        project_name_override: Optional[str] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -1870,6 +1949,36 @@ class GenerationHandler:
             f"[GENERATION] 开始生成 - 模型: {model}, 类型: {generation_type}, Prompt: {prompt[:50]}..."
         )
 
+        extend_origin = (
+            await self._get_video_media_origin(video_media_id)
+            if video_media_id and video_type_for_op == "extend"
+            else None
+        )
+        required_token_id = None
+        if project_id_override or project_name_override:
+            try:
+                project = await self.token_manager.find_generation_project(
+                    project_id_override, project_name_override
+                )
+            except ValueError as exc:
+                yield self._create_error_response(str(exc), status_code=400)
+                return
+            if project:
+                project_id_override = project.project_id
+                required_token_id = project.token_id
+            if extend_origin:
+                origin_token_id, origin_project_id = extend_origin
+                if project_id_override != origin_project_id or (
+                    origin_token_id is not None
+                    and required_token_id is not None
+                    and required_token_id != origin_token_id
+                ):
+                    yield self._create_error_response(
+                        "指定项目与续写视频的来源项目或账号不一致", status_code=400
+                    )
+                    return
+                required_token_id = required_token_id or origin_token_id
+
         # 向用户展示开始信息
         if stream:
             yield self._create_stream_chunk(
@@ -1912,6 +2021,7 @@ class GenerationHandler:
             if generation_type != "video":
                 token = await self.load_balancer.select_token(
                     for_image_generation=True,
+                    required_token_id=required_token_id,
                     model=model,
                     reserve=False,
                     enforce_concurrency_filter=False,
@@ -1919,13 +2029,9 @@ class GenerationHandler:
                     exclude_token_ids=failed_token_ids,
                 )
             else:
-                extend_origin = (
-                    _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
-                    if video_media_id and model_config.get("video_type") == "extend"
-                    else None
-                )
                 token = await self.load_balancer.select_token(
                     for_video_generation=True,
+                    required_token_id=required_token_id,
                     model=model,
                     reserve=False,
                     enforce_concurrency_filter=False,
@@ -1938,8 +2044,8 @@ class GenerationHandler:
             )
 
             if not token:
-                error_msg = None
-                if self.load_balancer and hasattr(
+                error_msg = "指定项目所属账号不可用" if required_token_id is not None else None
+                if not error_msg and self.load_balancer and hasattr(
                     self.load_balancer, "get_unavailable_reason"
                 ):
                     error_msg = await self.load_balancer.get_unavailable_reason(
@@ -2033,11 +2139,24 @@ class GenerationHandler:
                     return
 
                 ensure_project_started_at = time.time()
-                project_id = await self.token_manager.ensure_project_exists(token.id)
-                if video_media_id and model_config.get("video_type") == "extend":
-                    extend_origin = _VIDEO_MEDIA_ORIGINS.get(str(video_media_id))
-                    if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):
-                        project_id = extend_origin[1] or project_id
+                if project_id_override or project_name_override:
+                    project_id, _, _ = await self.token_manager.resolve_or_create_project(
+                        token.id,
+                        project_id=project_id_override,
+                        project_name=project_name_override,
+                    )
+                    required_token_id = token.id
+                else:
+                    project_id = await self.token_manager.ensure_project_exists(token.id)
+                if extend_origin:
+                    origin_token_id, origin_project_id = extend_origin
+                    if origin_token_id is None or origin_token_id == token.id:
+                        project_id = origin_project_id or project_id
+                    else:
+                        debug_logger.log_warning(
+                            f"[VIDEO_ORIGIN] Extend media {video_media_id} belongs to token {origin_token_id}, "
+                            f"which is unavailable; falling back to token {token.id} with project {project_id}"
+                        )
                 perf_trace["ensure_project_ms"] = int(
                     (time.time() - ensure_project_started_at) * 1000
                 )
@@ -2293,7 +2412,8 @@ class GenerationHandler:
                         {"token_id": token.id, "error": str(e)[:200]}
                     )
                     if (
-                        token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
+                        required_token_id is None
+                        and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
                         and risk_failures < MAX_RISK_FAILOVER_ATTEMPTS
                     ):
                         debug_logger.log_warning(
@@ -2395,6 +2515,9 @@ class GenerationHandler:
         reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
+        if isinstance(error, ImageResultError):
+            return False
+
         error_text = str(error or "").strip().lower()
         if not error_text:
             return True
@@ -3586,6 +3709,17 @@ class GenerationHandler:
 
             direct_video_url = str(result.get("video_url") or "").strip()
             if result.get("direct_media") and direct_video_url:
+                direct_media_id = (
+                    str(result.get("media_id") or "").strip()
+                    or str(result.get("mediaGenerationId") or "").strip()
+                    or self._extract_video_media_id_from_url(direct_video_url)
+                )
+                if direct_media_id:
+                    await self._record_video_media_origin(
+                        direct_media_id,
+                        getattr(token, "id", None),
+                        project_id,
+                    )
                 await self.token_manager.record_usage(token.id, is_video=True)
                 await self.token_manager.record_success(token.id)
                 if getattr(self, "load_balancer", None):
@@ -3973,6 +4107,13 @@ class GenerationHandler:
                     metadata = resolved_video["metadata"]
                     video_info = resolved_video["video_info"]
 
+                    if video_media_id:
+                        await self._record_video_media_origin(
+                            video_media_id,
+                            getattr(token, "id", None),
+                            project_id,
+                        )
+
                     if not video_url:
                         media_name_for_fetch = operation.get("mediaName") or operation[
                             "operation"
@@ -4144,13 +4285,6 @@ class GenerationHandler:
                     )
 
                     # 存储URL用于日志记录
-                    if video_media_id:
-                        if len(_VIDEO_MEDIA_ORIGINS) >= _VIDEO_MEDIA_ORIGINS_MAX:
-                            _VIDEO_MEDIA_ORIGINS.clear()
-                        _VIDEO_MEDIA_ORIGINS[str(video_media_id)] = (
-                            getattr(token, "id", None),
-                            project_id,
-                        )
                     response_state["url"] = local_url
                     response_state["generated_assets"] = {
                         "type": "video",

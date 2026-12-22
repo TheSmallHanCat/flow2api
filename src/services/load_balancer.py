@@ -273,6 +273,7 @@ class LoadBalancer:
         track_pending: bool = False,
         exclude_token_ids: Optional[Iterable[int]] = None,
         preferred_token_id: Optional[int] = None,
+        required_token_id: Optional[int] = None,
     ) -> Optional[Token]:
         """
         Select a token using load-aware balancing
@@ -290,6 +291,7 @@ class LoadBalancer:
                 Whether to count the selected token as a queued request immediately.
                 This smooths burst distribution before the hard concurrency slot is acquired.
             exclude_token_ids: Tokens to skip (e.g. ones that already failed this request).
+            required_token_id: Only consider the account that owns the selected project.
 
         Returns:
             Selected token or None if no available tokens
@@ -315,6 +317,8 @@ class LoadBalancer:
         scope = self._scope(for_image_generation, for_video_generation)
 
         for token in active_tokens:
+            if required_token_id is not None and token.id != required_token_id:
+                continue
             if token.id in excluded:
                 filtered_reasons[token.id] = "本次请求已失败过"
                 continue

@@ -35,6 +35,12 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return str(original or "").strip()
 
 
+class ImageResultError(RuntimeError):
+    """Flow accepted the image request, but its result could not be processed."""
+
+    outcome_unknown = True
+
+
 class CurrentFlowClientMixin:
     FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
     CURRENT_IMAGE_MODELS = frozenset(
@@ -463,7 +469,12 @@ class CurrentFlowClientMixin:
                     ),
                 )
                 submission_accepted = True
-                result = self._normalize_frontend_image_generation_response(payload)
+                result = await self._resolve_frontend_image_generation_response(
+                    payload,
+                    google_cookies=cookie_storage,
+                    token_id=token_id,
+                    project_id=project_id,
+                )
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
@@ -475,10 +486,11 @@ class CurrentFlowClientMixin:
                 attempt["error"] = str(error)[:240]
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
-                if (
-                    submission_accepted
-                    or bool(getattr(error, "outcome_unknown", False))
-                    or bool(getattr(error, "submission_uncertain", False))
+                if submission_accepted:
+                    # Propagate acceptance to the handler's native 2K fallback too.
+                    raise ImageResultError(str(error)) from error
+                if getattr(error, "outcome_unknown", False) or getattr(
+                    error, "submission_uncertain", False
                 ):
                     raise
                 retry_handler = getattr(

@@ -196,6 +196,7 @@ class MultiImageVariantsTests(unittest.IsolatedAsyncioTestCase):
 
         async def generate(*, stream, image_count, **kwargs):
             self.assertEqual(image_count, 2)
+            self.assertEqual(kwargs["project_id_override"], "campaign")
             if stream:
                 yield handler._create_stream_chunk("处理中")
                 yield handler._create_stream_chunk(
@@ -213,6 +214,7 @@ class MultiImageVariantsTests(unittest.IsolatedAsyncioTestCase):
                 config = {"imageConfig": {"numberOfImages": 2}}
                 body = ChatCompletionRequest(
                     model=model,
+                    project_id="campaign",
                     messages=[ChatMessage(role="user", content="cat")],
                     **({"n": 2} if separate else {"generationConfig": config}),
                 )
@@ -242,7 +244,7 @@ class MultiImageVariantsTests(unittest.IsolatedAsyncioTestCase):
                     contents=[
                         GeminiContent(role="user", parts=[GeminiPart(text="cat")])
                     ],
-                    generationConfig={"candidateCount": 2} if separate else config,
+                    generationConfig={"projectId": "campaign", **({"candidateCount": 2} if separate else config)},
                 )
                 response = await routes.generate_content(model, request, raw)
                 candidates = json.loads(response.body)["candidates"]
