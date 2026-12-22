@@ -1428,15 +1428,19 @@ class TokenManager:
     ) -> Optional[Project]:
         """Resolve an existing project before choosing its account."""
         if project_id:
-            project = await self.db.get_project_by_id(project_id)
-            if project and not project.is_active:
-                raise ValueError("指定项目已停用")
-            return project
+            matches = await self.db.list_active_projects(project_id=project_id)
+            if not matches:
+                raise ValueError("指定项目不存在或已停用")
+            return Project(**matches[0])
         if project_name:
-            matches = await self.db.get_active_projects_by_name(project_name)
+            target = project_name.strip().lower()
+            matches = [
+                row for row in await self.db.list_active_projects()
+                if row["project_name"].strip().lower() == target
+            ]
             if len(matches) > 1:
                 raise ValueError("存在多个同名项目，请指定 project_id")
-            return matches[0] if matches else None
+            return Project(**matches[0]) if matches else None
         return None
 
     async def resolve_or_create_project(
@@ -1466,8 +1470,8 @@ class TokenManager:
         )
         async with project_lock:
             token = await self.db.get_token(token_id)
-            if not token:
-                raise ValueError("Token not found")
+            if not token or not token.is_active:
+                raise ValueError("指定账号不存在或已停用")
 
             projects = [
                 project
@@ -1476,25 +1480,15 @@ class TokenManager:
             ]
 
             if clean_id:
-                existing = next(
-                    (p for p in projects if p.project_id == clean_id), None
-                )
-                resolved_name = (
-                    existing.project_name if existing else (clean_name or clean_id)
-                )
+                existing = next((p for p in projects if p.project_id == clean_id), None)
                 if existing is None:
-                    new_proj = Project(
-                        project_id=clean_id,
-                        token_id=token_id,
-                        project_name=resolved_name,
-                    )
-                    await self.db.add_project(new_proj)
+                    raise ValueError("指定项目不存在、已停用或不属于当前账号")
                 await self.db.update_token(
                     token_id,
                     current_project_id=clean_id,
-                    current_project_name=resolved_name,
+                    current_project_name=existing.project_name,
                 )
-                return clean_id, resolved_name, False
+                return clean_id, existing.project_name, False
 
             if reuse_if_exists:
                 target_lower = clean_name.lower()
@@ -1532,7 +1526,7 @@ class TokenManager:
                 current_project_name=clean_name,
             )
             debug_logger.log_info(
-                f"[PROJECT] Created named project for token {token_id}: {clean_name} ({new_project_id})"
+                f"[PROJECT] Created named project for token {token_id}"
             )
             return new_project_id, clean_name, True
 
@@ -1540,35 +1534,7 @@ class TokenManager:
         self, token_id: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """List active Flow projects across all tokens or a specific token."""
-        tokens = (
-            [await self.db.get_token(token_id)]
-            if token_id is not None
-            else await self.db.get_all_tokens()
-        )
-        results: List[Dict[str, Any]] = []
-        for token in tokens:
-            if not token:
-                continue
-            projects = self._sort_projects(
-                [
-                    p
-                    for p in await self.db.get_projects_by_token(token.id)
-                    if p.is_active
-                ]
-            )
-            for p in projects:
-                results.append(
-                    {
-                        "project_id": p.project_id,
-                        "project_name": p.project_name,
-                        "token_id": token.id,
-                        "token_email": getattr(token, "email", None) or "",
-                        "is_current": (
-                            getattr(token, "current_project_id", None) == p.project_id
-                        ),
-                    }
-                )
-        return results
+        return await self.db.list_active_projects(token_id)
 
     async def record_usage(self, token_id: int, is_video: bool = False):
         """Record token usage"""

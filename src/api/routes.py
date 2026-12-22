@@ -1505,6 +1505,12 @@ async def create_flow_project(
         if not token:
             raise HTTPException(status_code=503, detail="No active Flow tokens available")
         token_id = token.id
+    else:
+        token = await handler.token_manager.get_token(token_id)
+        if token is None:
+            raise HTTPException(status_code=404, detail="Flow account not found")
+        if not token.is_active:
+            raise HTTPException(status_code=409, detail="Flow account is inactive")
     project_id, project_name, created = await handler.token_manager.resolve_or_create_project(
         token_id,
         project_name=name,
