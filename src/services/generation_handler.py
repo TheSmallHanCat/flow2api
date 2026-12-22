@@ -2550,6 +2550,13 @@ class GenerationHandler:
                         )
 
                 # 先将最终失败状态落库，再返回错误响应，避免日志停在 102。
+                is_content_policy_error = self._is_content_policy_error(e)
+                final_status_code = 400 if is_content_policy_error else 500
+                final_error_code = (
+                    "content_policy_violation"
+                    if is_content_policy_error
+                    else "generation_failed"
+                )
                 duration = time.time() - start_time
                 record_generation_result(generation_type or "unknown", "failed", duration)
                 perf_trace["status"] = "failed"
@@ -2563,7 +2570,7 @@ class GenerationHandler:
                     request_operation if generation_type else "generate_unknown",
                     request_payload if "request_payload" in locals() else {"model": model},
                     {"error": error_msg, "performance": perf_trace},
-                    500,
+                    final_status_code,
                     duration,
                     log_id=request_log_state.get("id"),
                     status_text="failed",
@@ -2571,7 +2578,11 @@ class GenerationHandler:
                 )
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                yield self._create_error_response(error_msg, status_code=500)
+                yield self._create_error_response(
+                    error_msg,
+                    status_code=final_status_code,
+                    error_code=final_error_code,
+                )
             finally:
                 if token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
                     try:
@@ -2622,6 +2633,24 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
+    @staticmethod
+    def _is_content_policy_error(error: Any) -> bool:
+        """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
+        text = str(error or "").lower()
+        return any(
+            marker in text
+            for marker in (
+                "public_error_unsafe_generation",
+                "public_error_prominent_people_filter_failed",
+                "public_error_minor_detected",
+                "public_error_child_safety",
+                "public_error_sexual_content",
+                "public_error_violence",
+                "public_error_hate_speech",
+                "content_policy_violation",
+            )
+        )
+
     def _should_count_token_error(self, error: Any) -> bool:
         """判断失败是否应计入 token 连续错误。
 
@@ -2629,6 +2658,8 @@ class GenerationHandler:
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
         if isinstance(error, (ImageResultError, TimeoutError, ConnectionError)):
+            return False
+        if self._is_content_policy_error(error):
             return False
 
         error_text = str(error or "").strip().lower()
@@ -4621,7 +4652,13 @@ class GenerationHandler:
 
         return json.dumps(response, ensure_ascii=False)
 
-    def _create_error_response(self, error_message: str, status_code: int = 500) -> str:
+    def _create_error_response(
+        self,
+        error_message: str,
+        status_code: int = 500,
+        *,
+        error_code: Optional[str] = None,
+    ) -> str:
         """创建错误响应"""
         import json
 
@@ -4631,7 +4668,7 @@ class GenerationHandler:
                 "type": "server_error"
                 if status_code >= 500
                 else "invalid_request_error",
-                "code": "generation_failed",
+                "code": str(error_code or "generation_failed"),
                 "status_code": status_code,
             }
         }
