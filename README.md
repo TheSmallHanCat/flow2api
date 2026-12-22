@@ -9,6 +9,8 @@
 
 **一个功能完整的 OpenAI 兼容 API 服务，为 Flow 提供统一的接口**
 
+**简体中文** | [English](README_EN.md)
+
 </div>
 
 ## ❤️赞助商
