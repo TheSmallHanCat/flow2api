@@ -50,6 +50,52 @@ class ImageResultError(RuntimeError):
     outcome_unknown = True
 
 
+FLOW_PAYGATE_TIER_BY_NUMBER: Dict[int, str] = {
+    1: "PAYGATE_TIER_ONE",
+    2: "PAYGATE_TIER_TWO",
+    3: "PAYGATE_TIER_NOT_PAID",
+    8: "PAYGATE_TIER_TIER1P5",
+}
+
+
+def _extract_nzlxg_paygate_tier(values: Any, credits: int) -> str:
+    """Decode nzlxg PaygateTier enum from values[1] when present, falling back to credits."""
+    if isinstance(values, list) and len(values) > 1:
+        raw_tier = values[1]
+        if isinstance(raw_tier, int) and not isinstance(raw_tier, bool):
+            mapped = FLOW_PAYGATE_TIER_BY_NUMBER.get(raw_tier)
+            if mapped:
+                return mapped
+        elif isinstance(raw_tier, str) and raw_tier.strip().upper().startswith(
+            "PAYGATE_TIER_"
+        ):
+            return raw_tier.strip().upper()
+    return "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
+
+
+def _extract_nzlxg_next_refresh_at(values: Any) -> Optional[int]:
+    """Extract next credit refresh Unix timestamp from nzlxg payload slot [6] when present."""
+    if not isinstance(values, list) or len(values) <= 6:
+        return None
+    slot = values[6]
+    if (
+        isinstance(slot, list)
+        and slot
+        and isinstance(slot[0], (int, float))
+        and not isinstance(slot[0], bool)
+    ):
+        ts = int(slot[0])
+        if ts > 1_000_000_000:
+            return ts
+    if (
+        isinstance(slot, (int, float))
+        and not isinstance(slot, bool)
+        and int(slot) > 1_000_000_000
+    ):
+        return int(slot)
+    return None
+
+
 class CurrentFlowClientMixin:
     FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
     CURRENT_IMAGE_MODELS = frozenset(
@@ -247,9 +293,8 @@ class CurrentFlowClientMixin:
         )
         return {
             "credits": credits,
-            "userPaygateTier": (
-                "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
-            ),
+            "userPaygateTier": _extract_nzlxg_paygate_tier(values, credits),
+            "nextRefreshAt": _extract_nzlxg_next_refresh_at(values),
             "frontendRpc": "nzlxg",
         }
 
