@@ -265,6 +265,58 @@ def test_management_switch_preserves_forms_and_log_payload(browser_page):
     assert "hidden" not in page.locator("#panelLogs").get_attribute("class").split()
 
 
+def test_embedded_tester_language_preserves_request_and_results(browser_page):
+    page, base = browser_page
+    page.route(
+        "**/v1/models",
+        lambda route: route.fulfill(
+            json={"data": [{"id": "nano-banana-3", "description": "Nano Banana 3"}]}
+        ),
+    )
+    pending = []
+    page.route("**/v1beta/models/**", lambda route: pending.append(route))
+    open_page(page, base + "/manage")
+    page.locator("#tabTest").click()
+    language = page.locator("[data-language-select]")
+    status = page.locator("#testStatusBadge")
+    log = page.locator("#testOutputLog")
+    search = page.locator("#testModelSearch")
+    expect = playwright_api.expect
+    expect(page.locator("#testSelectedModelDesc")).to_have_text("Nano Banana 3")
+    expect(status).to_have_text("Idle")
+    search.fill("no-match")
+    expect(page.locator("#testModelList")).to_have_text("No matching models")
+    language.select_option("zh-CN")
+    expect(page.locator("#testModelList")).to_have_text("没有匹配的模型")
+    expect(status).to_have_text("等待中")
+    search.fill("")
+    page.locator("#testPrompt").fill("蓝色茶壶")
+    page.locator("#testApiKey").fill("local-only")
+    page.locator("#testImageCount").select_option("2")
+    with page.expect_request("**/v1beta/models/**"):
+        page.locator("#btnRunTestGenerate").click()
+    expect(status).to_have_text("生成中...")
+    language.select_option("en")
+    expect(status).to_have_text("Generating...")
+    expect(page.locator("#testImageCount option:checked")).to_have_text("2 images")
+    expect(page.locator("#testPrompt")).to_have_value("蓝色茶壶")
+    expect(page.locator("#btnRunTestGenerate")).to_be_disabled()
+    assert len(pending) == 1
+    assert pending[0].request.post_data_json["generationConfig"]["candidateCount"] == 2
+    pending[0].fulfill(json={"candidates": [
+        {"content": {"parts": [{"text": text}]}} for text in ("结果 A", "结果 B")
+    ]})
+    expect(status).to_contain_text("Done")
+    expect(log).to_contain_text("结果 B")
+    before = log.text_content()
+    language.select_option("zh-CN")
+    expect(status).to_contain_text("完成")
+    expect(page.locator("#testSelectedModelDesc")).to_have_text("Nano Banana 3")
+    expect(page.locator("#testOutputResult pre")).to_have_text(["结果 A", "结果 B"])
+    assert log.text_content() == before
+    assert len(pending) == 1
+
+
 def test_log_status_colors_do_not_depend_on_language(browser_page):
     page, base = browser_page
     records = [
@@ -603,18 +655,30 @@ def test_extension_language_preserves_settings_and_translates_status(browser_pag
     assert page.locator("#routeKey").input_value() == "保存"
 
 
-def test_upscaled_video_models_keep_reference_uploads(browser_page):
+@pytest.fixture
+def upsample_page(browser_page):
     page, base = browser_page
-    open_page(page, base + "/test")
-    image = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNekAAAAASUVORK5CYII="
-    )
-    for model, limit in [
+    cases = [
         ("veo_3_1_i2v_s_4k", "(1-2 images)"),
         ("veo_3_1_i2v_s_1080p", "(1-2 images)"),
         ("veo_3_1_r2v_fast_landscape_ultra_4k", "(0-3 images)"),
         ("veo_3_1_r2v_fast_landscape_ultra_1080p", "(0-3 images)"),
-    ]:
+    ]
+    page.route("**/v1/models", lambda route: route.fulfill(json={
+        "data": [{"id": model} for model, _ in cases]
+    }))
+    open_page(page, base + "/test")
+    page.locator("#apiKey").fill("local-only")
+    page.locator("#apiKey").press("Tab")
+    return page, cases
+
+
+def test_upscaled_video_models_keep_reference_uploads(upsample_page):
+    page, cases = upsample_page
+    image = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNekAAAAASUVORK5CYII="
+    )
+    for model, limit in cases:
         page.locator(f'.model-item[data-model="{model}"]').click()
         playwright_api.expect(page.locator("#imageUploadGroup")).to_be_visible()
         playwright_api.expect(page.locator("#imageLimit")).to_have_text(limit)
@@ -624,9 +688,8 @@ def test_upscaled_video_models_keep_reference_uploads(browser_page):
         playwright_api.expect(page.locator(".image-preview-item")).to_have_count(1)
 
 
-def test_upsample_heading_keeps_both_translations(browser_page):
-    page, base = browser_page
-    open_page(page, base + "/test")
+def test_upsample_heading_keeps_both_translations(upsample_page):
+    page, _ = upsample_page
     heading = page.locator('.section-title[data-category="视频放大 (Upsample)"]')
     playwright_api.expect(heading).to_contain_text("Video upscaling (Upsample)")
     page.locator("[data-language-select]").select_option("zh-CN")
@@ -755,10 +818,46 @@ def test_model_tester_displays_all_published_models(browser_page):
         ),
     )
     open_page(page, base + "/test")
-    page.locator("#apiKey").fill("local-test-key")
-    page.locator("#apiKey").press("Tab")
     items = page.locator(".model-item")
+    expected_ids = sorted(model["id"] for model in models)
     playwright_api.expect(items).to_have_count(len(models))
-    assert sorted(
-        items.evaluate_all("items => items.map(item => item.dataset.model)")
-    ) == sorted(model["id"] for model in models)
+    assert sorted(items.evaluate_all("items => items.map(item => item.dataset.model)")) == expected_ids
+    page.locator("#apiKey").fill("local-test-key")
+    with page.expect_response("**/v1/models"):
+        page.locator("#apiKey").press("Tab")
+    page.wait_for_load_state("networkidle")
+    assert sorted(items.evaluate_all("items => items.map(item => item.dataset.model)")) == expected_ids
+
+
+def test_flow_tool_fallback_accepts_an_image_without_prompt(browser_page):
+    page, base = browser_page
+    requests = []
+
+    def generate(route):
+        requests.append(route.request.post_data_json)
+        route.fulfill(content_type="text/event-stream", body="data: [DONE]\n\n")
+
+    page.route("**/v1/models", lambda route: route.fulfill(status=503))
+    page.route("**/v1/chat/completions", generate)
+    open_page(page, base + "/test")
+    page.locator("#apiKey").fill("local-only")
+    with page.expect_response("**/v1/models"):
+        page.locator("#apiKey").press("Tab")
+    page.wait_for_load_state("networkidle")
+    for name in ("gemini-flow-layers", "gemini-flow-segments"):
+        page.locator(f'.model-item[data-model="{name}"]').click(timeout=3000)
+        playwright_api.expect(page.locator("#imageUploadGroup")).to_be_visible()
+        page.locator("#promptInput").fill("")
+        page.locator("#imageFileInput").set_input_files({
+            "name": "source.png", "mimeType": "image/png",
+            "buffer": base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNekAAAAASUVORK5CYII="
+            ),
+        })
+        playwright_api.expect(page.locator(".image-preview-item")).to_have_count(1)
+        with page.expect_response("**/v1/chat/completions", timeout=3000):
+            page.locator("#btnGenerate").click()
+        playwright_api.expect(page.locator("#btnGenerate")).to_be_enabled()
+        assert requests[-1]["model"] == name
+        assert requests[-1]["messages"][0]["content"][-1]["type"] == "image_url"
+    assert len(requests) == 2

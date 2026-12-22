@@ -323,6 +323,13 @@ class FileCache:
         Returns:
             Local cache filename
         """
+        if str(url or "").startswith("data:"):
+            header, _, b64_payload = str(url).partition(",")
+            if ";base64" in header.lower() and b64_payload:
+                if media_type == "video":
+                    return await self.cache_base64_video(b64_payload)
+                return await self.cache_base64_image(b64_payload)
+
         filename = self._generate_cache_filename(url, media_type)
         file_path = self.cache_dir / filename
         download_lock = self._download_locks.setdefault(filename, asyncio.Lock())

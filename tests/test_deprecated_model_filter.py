@@ -190,6 +190,27 @@ class DeprecatedModelFilterTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertNotIn(retired, alias_ids)
 
+    def test_retired_models_reject_before_loading_reference_images(self):
+        handler, *_ = _make_stub_handler()
+        client = self._build_test_client(handler)
+        image = "https://example.invalid/reference.png"
+        gemini = {"contents": [{"parts": [{"fileData": {
+            "mimeType": "image/png", "fileUri": image,
+        }}]}]}
+        with patch.object(api_routes, "retrieve_image_data", return_value=None) as load:
+            for path, payload in (
+                ("/v1/chat/completions", {
+                    "model": "veo-3.1-fast",
+                    "messages": [{"role": "user", "content": "ocean"}],
+                    "image": image,
+                }),
+                ("/v1beta/models/veo-3.1-fast:generateContent", gemini),
+                ("/v1beta/models/veo-3.1-fast:streamGenerateContent", gemini),
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(client.post(path, json=payload).status_code, 410)
+            load.assert_not_awaited()
+
     def test_openai_chat_completions_returns_http_410_for_deprecated_model_stream_and_non_stream(self):
         handler, load_balancer, token_manager, _ = _make_stub_handler()
         client = self._build_test_client(handler)
