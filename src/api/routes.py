@@ -1383,6 +1383,8 @@ class FlowSvgGenerateRequest(BaseModel):
     mediaId: Optional[str] = None
     image: Optional[str] = None
     referenceMediaIds: Optional[List[str]] = None
+    embed: bool = False
+    download_local: bool = False
 
 
 class FlowUpsampleRequest(BaseModel):
@@ -1567,6 +1569,7 @@ async def flow_decompose_image_layers(
 @router.post("/v1/flow/images/svg")
 async def flow_generate_svg(
     request: FlowSvgGenerateRequest,
+    http_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Run Flow NY6MHc layered SVG generation."""
@@ -1580,7 +1583,7 @@ async def flow_generate_svg(
         require_media=False,
     )
     try:
-        return await handler.flow_client.generate_svg_layers(
+        result = await handler.flow_client.generate_svg_layers(
             token.at,
             project_id,
             request.prompt,
@@ -1590,6 +1593,45 @@ async def flow_generate_svg(
             token_id=token.id,
             google_cookies=getattr(token, "google_cookies", None),
         )
+        if request.embed or request.download_local:
+            from ..services.svg_export import postprocess_svg_result
+
+            for lyr in result.get("layers") or []:
+                if isinstance(lyr, dict) and not lyr.get("url") and lyr.get("mediaId"):
+                    try:
+                        mi = await handler.flow_client.get_media(
+                            token.at,
+                            lyr["mediaId"],
+                            google_cookies=getattr(token, "google_cookies", None),
+                            token_id=token.id,
+                            project_id=project_id,
+                        )
+                        url = str(
+                            ((mi.get("image") or {}).get("generatedImage") or {}).get(
+                                "fifeUrl"
+                            )
+                            or ""
+                        ).strip()
+                        if url:
+                            lyr["url"] = url
+                    except Exception:
+                        pass
+
+            file_cache = getattr(handler, "file_cache", None)
+            cache_dir = getattr(file_cache, "cache_dir", None) if file_cache else None
+            base_url = (
+                str(getattr(config, "cache_base_url", "") or "").strip().rstrip("/")
+                or str(http_request.base_url).rstrip("/")
+            )
+            result = await postprocess_svg_result(
+                result,
+                embed=request.embed,
+                download_local=request.download_local,
+                downloader=retrieve_image_data,
+                cache_dir=cache_dir,
+                base_url=base_url,
+            )
+        return result
     except HTTPException:
         raise
     except Exception as exc:
