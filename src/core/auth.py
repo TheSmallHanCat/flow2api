@@ -31,8 +31,12 @@ class AuthManager:
     def verify_admin(username: str, password: str) -> bool:
         """Verify admin credentials using constant-time comparison."""
         # Compare with current config (which may be from database or config file)
-        user_ok = _constant_time_equals(username, config.admin_username)
-        pass_ok = _constant_time_equals(password, config.admin_password)
+        expected_user = config.admin_username
+        expected_pass = config.admin_password
+        if not username or not password or not expected_user or not expected_pass:
+            return False
+        user_ok = _constant_time_equals(username, expected_user)
+        pass_ok = _constant_time_equals(password, expected_pass)
         return user_ok and pass_ok
 
     @staticmethod

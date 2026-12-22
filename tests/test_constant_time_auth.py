@@ -47,6 +47,36 @@ class TestConstantTimeAuth(unittest.TestCase):
             self.assertTrue(auth.AuthManager.verify_admin("관리자", "비밀번호🔑"))
             self.assertFalse(auth.AuthManager.verify_admin("관리자", "비밀번호"))
 
+    def test_verify_admin_rejects_empty_provided_or_expected_credentials(self):
+        with patch.object(
+            auth, "config", SimpleNamespace(admin_username="admin", admin_password="secret")
+        ):
+            self.assertFalse(auth.AuthManager.verify_admin("", "secret"))
+            self.assertFalse(auth.AuthManager.verify_admin("admin", ""))
+            self.assertFalse(auth.AuthManager.verify_admin("", ""))
+            self.assertFalse(auth.AuthManager.verify_admin(None, "secret"))  # type: ignore[arg-type]
+            self.assertFalse(auth.AuthManager.verify_admin("admin", None))  # type: ignore[arg-type]
+
+        with patch.object(
+            auth, "config", SimpleNamespace(admin_username="admin", admin_password="")
+        ):
+            self.assertFalse(auth.AuthManager.verify_admin("admin", ""))
+
+        with patch.object(
+            auth, "config", SimpleNamespace(admin_username="", admin_password="secret")
+        ):
+            self.assertFalse(auth.AuthManager.verify_admin("", "secret"))
+
+        with patch.object(
+            auth, "config", SimpleNamespace(admin_username="", admin_password="")
+        ):
+            self.assertFalse(auth.AuthManager.verify_admin("", ""))
+
+        with patch.object(
+            auth, "config", SimpleNamespace(admin_username=None, admin_password=None)
+        ):
+            self.assertFalse(auth.AuthManager.verify_admin("admin", "secret"))
+
 
 if __name__ == "__main__":
     unittest.main()
