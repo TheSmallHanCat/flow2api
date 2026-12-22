@@ -1492,7 +1492,16 @@ async def create_flow_project(
     handler = _ensure_generation_handler()
     token_id = request.token_id
     if token_id is None:
-        token = await handler.load_balancer.select_token(for_image_generation=True)
+        existing = None
+        if request.reuse_if_exists:
+            try:
+                existing = await handler.token_manager.find_generation_project(None, name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = await handler.load_balancer.select_token(
+            for_image_generation=True,
+            required_token_id=existing.token_id if existing else None,
+        )
         if not token:
             raise HTTPException(status_code=503, detail="No active Flow tokens available")
         token_id = token.id

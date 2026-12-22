@@ -1617,6 +1617,18 @@ class Database:
                 return Project(**dict(row))
             return None
 
+    async def get_active_projects_by_name(self, name: str) -> List[Project]:
+        """Match names using the same Unicode normalization as project reuse."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("SELECT * FROM projects WHERE is_active = 1")
+            target = name.strip().lower()
+            return [
+                Project(**dict(row))
+                async for row in cursor
+                if row["project_name"].strip().lower() == target
+            ]
+
     async def get_projects_by_token(self, token_id: int) -> List[Project]:
         """Get all projects for a token"""
         async with self._connect() as db:

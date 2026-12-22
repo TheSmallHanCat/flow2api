@@ -1423,6 +1423,22 @@ class TokenManager:
             except Exception as e:
                 raise ValueError(f"Failed to prepare project pool: {str(e)}")
 
+    async def find_generation_project(
+        self, project_id: Optional[str], project_name: Optional[str]
+    ) -> Optional[Project]:
+        """Resolve an existing project before choosing its account."""
+        if project_id:
+            project = await self.db.get_project_by_id(project_id)
+            if project and not project.is_active:
+                raise ValueError("指定项目已停用")
+            return project
+        if project_name:
+            matches = await self.db.get_active_projects_by_name(project_name)
+            if len(matches) > 1:
+                raise ValueError("存在多个同名项目，请指定 project_id")
+            return matches[0] if matches else None
+        return None
+
     async def resolve_or_create_project(
         self,
         token_id: int,
@@ -1472,10 +1488,7 @@ class TokenManager:
                         token_id=token_id,
                         project_name=resolved_name,
                     )
-                    try:
-                        await self.db.add_project(new_proj)
-                    except Exception:
-                        pass
+                    await self.db.add_project(new_proj)
                 await self.db.update_token(
                     token_id,
                     current_project_id=clean_id,

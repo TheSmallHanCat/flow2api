@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from src.core.model_resolver import extract_generation_extras
 from src.core.models import (
@@ -37,6 +37,45 @@ class ProjectSelectionTests(unittest.IsolatedAsyncioTestCase):
         extras2 = extract_generation_extras(openai_req)
         self.assertIsNone(extras2["project_id"])
         self.assertEqual(extras2["project_name"], "My Campaign")
+
+    async def test_create_reuses_project_on_its_own_account(self):
+        from src.api import routes
+
+        owner = SimpleNamespace(id=7)
+        manager = SimpleNamespace(
+            find_generation_project=AsyncMock(return_value=SimpleNamespace(token_id=7)),
+            resolve_or_create_project=AsyncMock(return_value=("existing", "Brand", False)),
+        )
+        balancer = SimpleNamespace(select_token=AsyncMock(return_value=owner))
+        handler = SimpleNamespace(token_manager=manager, load_balancer=balancer)
+        with patch.object(routes, "_ensure_generation_handler", return_value=handler):
+            result = await routes.create_flow_project(routes.FlowProjectCreateRequest(name="Brand"))
+        balancer.select_token.assert_awaited_once_with(
+            for_image_generation=True, required_token_id=7
+        )
+        self.assertEqual(result["token_id"], 7)
+        self.assertFalse(result["created"])
+
+    async def test_failed_project_insert_does_not_change_current_project(self):
+        db = SimpleNamespace(
+            get_token=AsyncMock(return_value=SimpleNamespace(id=7)),
+            get_projects_by_token=AsyncMock(return_value=[]),
+            add_project=AsyncMock(side_effect=RuntimeError("write failed")),
+            update_token=AsyncMock(),
+        )
+        manager = TokenManager(db=db, flow_client=None)
+        with self.assertRaisesRegex(RuntimeError, "write failed"):
+            await manager.resolve_or_create_project(7, project_id="external")
+        db.update_token.assert_not_awaited()
+
+    async def test_ambiguous_project_name_requires_id(self):
+        db = SimpleNamespace(get_active_projects_by_name=AsyncMock(return_value=[
+            Project(project_id=pid, token_id=owner, project_name="Campaign")
+            for pid, owner in (("a", 1), ("b", 2))
+        ]))
+        manager = TokenManager(db=db, flow_client=None)
+        with self.assertRaisesRegex(ValueError, "project_id"):
+            await manager.find_generation_project(None, "campaign")
 
     async def test_resolve_or_create_project_reuses_and_creates_named_projects(self):
         existing_project = Project(
