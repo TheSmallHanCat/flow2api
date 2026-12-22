@@ -1,5 +1,10 @@
 {
   "zh-CN": {
+    "源视频的 Base64 编码无效。": "源视频的 Base64 编码无效。",
+    "源视频不能为空。": "源视频不能为空。",
+    "仅 Omni 模型支持源视频。": "仅 Omni 模型支持源视频。",
+    "Omni 视频编辑不支持 360p 输出。": "Omni 视频编辑不支持 360p 输出。",
+    "Omni 视频编辑仅支持 1 个源视频，当前提供了 {count} 个。": "Omni 视频编辑仅支持 1 个源视频，当前提供了 {count} 个。",
     "旧版本的邮箱不匹配报错直接丢弃，不再回显给前端。": "旧版本的邮箱不匹配报错直接丢弃，不再回显给前端。",
     "从响应体里提取用户可读的错误摘要。": "从响应体里提取用户可读的错误摘要。",
     "根据 UA 补全常见的 sec-ch-* 头。": "根据 UA 补全常见的 sec-ch-* 头。",
@@ -203,6 +208,11 @@
     "Failed to add token: {error}": "添加 Token 失败: {error}"
   },
   "en": {
+    "源视频的 Base64 编码无效。": "Invalid Base64 video data",
+    "源视频不能为空。": "Source video cannot be empty",
+    "仅 Omni 模型支持源视频。": "Only Omni models accept a source video.",
+    "Omni 视频编辑不支持 360p 输出。": "Omni video editing does not support 360p output",
+    "Omni 视频编辑仅支持 1 个源视频，当前提供了 {count} 个。": "Omni video editing accepts one source video. Received {count}.",
     "旧版本的邮箱不匹配报错直接丢弃，不再回显给前端。": "Discard legacy email-mismatch errors instead of returning them to the frontend.",
     "从响应体里提取用户可读的错误摘要。": "Extract a user-readable error summary from the response body.",
     "根据 UA 补全常见的 sec-ch-* 头。": "Populate common sec-ch-* headers based on the user agent.",

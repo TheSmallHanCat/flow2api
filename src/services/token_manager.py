@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, List
 from ..core.database import Database
 from ..core.config import config
 from ..core.models import Token, Project
+from ..core.account_tiers import preserve_confirmed_paygate_tier
 from ..core.logger import debug_logger
 from ..core.monitoring import record_token_refresh
 from .flow_client import FlowClient
@@ -660,6 +661,24 @@ class TokenManager:
 
         # 检查token是否因429被禁用，如果是且未过期，则清空429状态
         token = await self.db.get_token(token_id)
+        identity_changed = False
+        if token:
+            email_changed = (
+                "email" in update_fields
+                and not self._is_placeholder_email(token.email)
+                and update_fields["email"] != str(token.email or "").strip().lower()
+            )
+            login_account_changed = (
+                "login_account" in update_fields
+                and not self._is_placeholder_email(token.login_account)
+                and update_fields["login_account"].strip().lower()
+                != str(token.login_account or "").strip().lower()
+            )
+            identity_changed = email_changed or login_account_changed
+            if identity_changed:
+                update_fields["user_paygate_tier"] = None
+                update_fields["credits"] = 0
+
         if auto_enable_on_update and credential_updated and token and not token.is_active:
             debug_logger.log_info(
                 f"[UPDATE_TOKEN] Token {token_id} 已更新凭证，自动恢复为启用状态"
@@ -688,7 +707,7 @@ class TokenManager:
                 update_fields["banned_at"] = None
 
         if update_fields:
-            if credential_updated:
+            if credential_updated or identity_changed:
                 self._clear_at_validation_cache(token_id)
             if google_cookies is not None:
                 self._clear_refresh_failure_backoff(token_id)
@@ -751,6 +770,24 @@ class TokenManager:
             return True
         return self._should_refresh_at(token)
 
+    async def _update_token_credits_and_tier(
+        self,
+        token: Token,
+        *,
+        credits: int,
+        incoming_tier: Optional[str],
+    ) -> bool:
+        """Persist credits/tier atomically with cookie+identity CAS and DB-level tier preservation."""
+        return await self.db.update_token_if_cookie_matches(
+            token.id,
+            getattr(token, "google_cookies", None) or "",
+            credits=credits,
+            user_paygate_tier=incoming_tier,
+            preserve_confirmed_paygate_tier=True,
+            expected_email=getattr(token, "email", None),
+            expected_login_account=getattr(token, "login_account", None),
+        )
+
     async def ensure_valid_token(self, token: Optional[Token]) -> Optional[Token]:
         """确保 token 的 AT 可用，并在必要时返回刷新后的最新对象。"""
         if not token:
@@ -764,11 +801,16 @@ class TokenManager:
         if not needs_refresh:
             try:
                 credits_result = await self._get_credits_for_token(token, token.at)
-                await self.db.update_token(
-                    token.id,
+                updated = await self._update_token_credits_and_tier(
+                    token,
                     credits=credits_result.get("credits", 0),
-                    user_paygate_tier=credits_result.get("userPaygateTier"),
+                    incoming_tier=credits_result.get("userPaygateTier"),
                 )
+                if not updated:
+                    debug_logger.log_warning(
+                        f"[AT_CHECK] Token {token.id}: 余额/等级回写因并发凭证或账号变更被跳过 (CAS mismatch)"
+                    )
+                    return await self.db.get_token(token.id) or token
                 await self.persist_rotated_cookies(token)
                 self._mark_at_valid(token.id)
                 return await self.db.get_token(token.id) or token
@@ -964,6 +1006,7 @@ class TokenManager:
                         f"[AT_REFRESH] Token {token_id}: AT 验证时发生非认证错误: {error_msg}"
                     )
 
+            credits_persisted = credits_result is not None
             if rotated_cookies:
                 from .browser_cookie_utils import validate_flow_cookie_storage
 
@@ -980,21 +1023,40 @@ class TokenManager:
                 validated = credits_result if credits_result is not None else result
                 if "credits" in validated:
                     updates["credits"] = validated["credits"]
+                preserve_tier_in_db = False
                 if "userPaygateTier" in validated:
                     updates["user_paygate_tier"] = validated["userPaygateTier"]
+                    preserve_tier_in_db = True
                 saved = await self.db.update_token_if_cookie_matches(
-                    token_id, token.google_cookies, **updates
+                    token_id,
+                    token.google_cookies,
+                    preserve_confirmed_paygate_tier=preserve_tier_in_db,
+                    expected_email=getattr(token, "email", None),
+                    expected_login_account=getattr(token, "login_account", None),
+                    **updates,
                 )
                 if not saved:
                     raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
             elif credits_result is not None:
-                await self.db.update_token(
-                    token_id,
-                    credits=credits_result.get("credits", 0),
-                    user_paygate_tier=credits_result.get("userPaygateTier"),
-                )
+                if token is not None:
+                    updated = await self._update_token_credits_and_tier(
+                        token,
+                        credits=credits_result.get("credits", 0),
+                        incoming_tier=credits_result.get("userPaygateTier"),
+                    )
+                    if not updated:
+                        credits_persisted = False
+                        debug_logger.log_warning(
+                            f"[AT_REFRESH] Token {token_id}: 余额/等级回写因并发凭证或账号变更被跳过 (CAS mismatch)"
+                        )
+                else:
+                    await self.db.update_token(
+                        token_id,
+                        credits=credits_result.get("credits", 0),
+                        user_paygate_tier=credits_result.get("userPaygateTier"),
+                    )
 
-            if credits_result is not None:
+            if credits_persisted:
                 self._mark_at_valid(token_id)
                 debug_logger.log_info(
                     f"[AT_REFRESH] Token {token_id}: AT 验证成功（余额: {credits_result.get('credits', 0)}）"
@@ -1138,6 +1200,17 @@ class TokenManager:
             raise ValueError("Flow 页面未返回已登录账号，请重新同步 Google Cookies")
         # Cookie 对应的真实账号与本地记录不一致时，以 Flow 页面为准自动更正邮箱。
         identity_changed = observed_email != expected_email
+        existing_real_identities = {
+            ident.casefold()
+            for ident in (
+                str(token.login_account or "").strip(),
+                str(token.email or "").strip(),
+            )
+            if ident and not self._is_placeholder_email(ident)
+        }
+        account_switched = bool(
+            existing_real_identities and observed_email not in existing_real_identities
+        )
         if identity_changed:
             conflict = await self.db.get_token_by_email(observed_raw)
             if conflict is not None and conflict.id != token_id:
@@ -1168,8 +1241,18 @@ class TokenManager:
         }
         if "credits" in session:
             updates["credits"] = session["credits"]
-        if "userPaygateTier" in session:
+        elif account_switched:
+            updates["credits"] = 0
+        preserve_tier_in_db = False
+        if account_switched:
+            updates["user_paygate_tier"] = (
+                preserve_confirmed_paygate_tier(None, session["userPaygateTier"])
+                if "userPaygateTier" in session
+                else None
+            )
+        elif "userPaygateTier" in session:
             updates["user_paygate_tier"] = session["userPaygateTier"]
+            preserve_tier_in_db = True
         if identity_changed:
             updates["email"] = observed_raw
             updates["login_account"] = observed_raw
@@ -1182,7 +1265,12 @@ class TokenManager:
             ):
                 updates["name"] = observed_raw.split("@")[0]
         saved = await self.db.update_token_if_cookie_matches(
-            token_id, token.google_cookies, **updates
+            token_id,
+            token.google_cookies,
+            preserve_confirmed_paygate_tier=preserve_tier_in_db,
+            expected_email=getattr(token, "email", None),
+            expected_login_account=getattr(token, "login_account", None),
+            **updates,
         )
         if not saved:
             raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
@@ -1423,6 +1511,119 @@ class TokenManager:
             except Exception as e:
                 raise ValueError(f"Failed to prepare project pool: {str(e)}")
 
+    async def find_generation_project(
+        self, project_id: Optional[str], project_name: Optional[str]
+    ) -> Optional[Project]:
+        """Resolve an existing project before choosing its account."""
+        if project_id:
+            matches = await self.db.list_active_projects(project_id=project_id)
+            if not matches:
+                raise ValueError("指定项目不存在或已停用")
+            return Project(**matches[0])
+        if project_name:
+            target = project_name.strip().lower()
+            matches = [
+                row for row in await self.db.list_active_projects()
+                if row["project_name"].strip().lower() == target
+            ]
+            if len(matches) > 1:
+                raise ValueError("存在多个同名项目，请指定 project_id")
+            return Project(**matches[0]) if matches else None
+        return None
+
+    async def resolve_or_create_project(
+        self,
+        token_id: int,
+        *,
+        project_id: Optional[str] = None,
+        project_name: Optional[str] = None,
+        reuse_if_exists: bool = True,
+    ) -> tuple[str, str, bool]:
+        """Resolve an explicit project_id or find/create a named Flow project for a token.
+
+        Returns:
+            (project_id, project_name, created)
+        """
+        clean_id = str(project_id or "").strip()
+        clean_name = str(project_name or "").strip()
+        if not clean_id and not clean_name:
+            resolved_id = await self.ensure_project_exists(token_id)
+            token = await self.db.get_token(token_id)
+            return resolved_id, (getattr(token, "current_project_name", None) or ""), False
+
+        project_lock = await self._get_token_lock(
+            self._project_locks,
+            self._project_lock_guard,
+            token_id,
+        )
+        async with project_lock:
+            token = await self.db.get_token(token_id)
+            if not token or not token.is_active:
+                raise ValueError("指定账号不存在或已停用")
+
+            projects = [
+                project
+                for project in await self.db.get_projects_by_token(token_id)
+                if project.is_active
+            ]
+
+            if clean_id:
+                existing = next((p for p in projects if p.project_id == clean_id), None)
+                if existing is None:
+                    raise ValueError("指定项目不存在、已停用或不属于当前账号")
+                await self.db.update_token(
+                    token_id,
+                    current_project_id=clean_id,
+                    current_project_name=existing.project_name,
+                )
+                return clean_id, existing.project_name, False
+
+            if reuse_if_exists:
+                target_lower = clean_name.lower()
+                matched = next(
+                    (
+                        p
+                        for p in projects
+                        if str(p.project_name or "").strip().lower() == target_lower
+                    ),
+                    None,
+                )
+                if matched:
+                    await self.db.update_token(
+                        token_id,
+                        current_project_id=matched.project_id,
+                        current_project_name=matched.project_name,
+                    )
+                    return matched.project_id, matched.project_name, False
+
+            new_project_id = await self.flow_client.create_project(
+                token.st,
+                clean_name,
+                google_cookies=token.google_cookies,
+            )
+            project = Project(
+                project_id=new_project_id,
+                token_id=token_id,
+                project_name=clean_name,
+            )
+            project.id = await self.db.add_project(project)
+            await self.persist_rotated_cookies(token)
+            await self.db.update_token(
+                token_id,
+                current_project_id=new_project_id,
+                current_project_name=clean_name,
+            )
+            debug_logger.log_info(
+                f"[PROJECT] Created named project for token {token_id}"
+            )
+            return new_project_id, clean_name, True
+
+    async def list_token_projects(
+        self, token_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """List active Flow projects across all tokens or a specific token."""
+        return await self.db.list_active_projects(token_id)
+
     async def record_usage(self, token_id: int, is_video: bool = False):
         """Record token usage"""
         await self.db.update_token(token_id, use_count=1, last_used_at=datetime.now())
@@ -1531,14 +1732,16 @@ class TokenManager:
 
     # ========== 余额刷新 ==========
 
-    async def refresh_credits(self, token_id: int, *, raise_on_error: bool = False) -> int:
+    async def refresh_credits(
+        self, token_id: int, *, raise_on_error: bool = False
+    ) -> Optional[int]:
         """刷新Token余额
 
         Args:
             raise_on_error: 刷新失败时抛出异常，避免将失败误认为真实零余额。
 
         Returns:
-            credits
+            credits (or latest DB credits / None if CAS skipped due to concurrent swap)
         """
         token = await self.db.get_token(token_id)
         if not token:
@@ -1562,12 +1765,18 @@ class TokenManager:
             credits = result.get("credits", 0)
             user_paygate_tier = result.get("userPaygateTier")
 
-            # 更新数据库
-            await self.db.update_token(
-                token_id,
+            # 更新数据库（带 cookie+账号 CAS 保护，防止并发换号期间旧请求回写）
+            updated = await self._update_token_credits_and_tier(
+                token,
                 credits=credits,
-                user_paygate_tier=user_paygate_tier,
+                incoming_tier=user_paygate_tier,
             )
+            if not updated:
+                debug_logger.log_warning(
+                    f"[CREDITS_REFRESH] Token {token_id}: 余额/等级回写因并发凭证或账号变更被跳过 (CAS mismatch)"
+                )
+                latest_token = await self.db.get_token(token_id)
+                return latest_token.credits if latest_token is not None else None
             await self.persist_rotated_cookies(token)
 
             return credits

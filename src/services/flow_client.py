@@ -10,7 +10,7 @@ import base64
 import gzip
 import ssl
 import re
-from typing import Dict, Any, Optional, List, Tuple, Union, Callable, Awaitable
+from typing import Dict, Any, Optional, List, Union, Callable, Awaitable
 from urllib.parse import quote, urljoin, urlparse
 import urllib.error
 import urllib.request
@@ -35,69 +35,6 @@ try:
     import httpx
 except ImportError:
     httpx = None
-
-
-TIMEOUT_ERROR_MARKERS: Tuple[str, ...] = (
-    "timed out",
-    "timeout",
-    "curl: (28)",
-    "connection timed out",
-    "operation timed out",
-)
-
-PROXY_CONNECTION_ERROR_MARKERS: Tuple[str, ...] = (
-    "failed to connect to 127.0.0.1 port",
-    "failed to connect to localhost port",
-    "proxyerror",
-    "proxy error",
-    "failed to connect to proxy",
-    "couldn't connect to server",
-    "could not resolve proxy",
-    "proxy handshake",
-    "connect tunnel failed",
-    "tunnel connection failed",
-    "curl: (5)",
-    "curl: (7)",
-    "curl: (97)",
-)
-
-RETRYABLE_NETWORK_ERROR_MARKERS: Tuple[str, ...] = (
-    "curl: (6)",
-    "curl: (28)",
-    "curl: (35)",
-    "curl: (52)",
-    "curl: (56)",
-    "curl: (60)",
-    "could not resolve host",
-    "ssl_error_syscall",
-    "tls connect error",
-    "ssl connect error",
-    "connection reset",
-    "connection aborted",
-    "connection was reset",
-    "connection timed out",
-    "timed out",
-    "timeout",
-    "unexpected eof",
-    "empty reply from server",
-    "recv failure",
-    "send failure",
-    "connection refused",
-    "network is unreachable",
-    "remote host closed connection",
-)
-
-TRANSPORT_FAULT_MARKERS: Tuple[str, ...] = tuple(
-    dict.fromkeys(
-        (
-            *PROXY_CONNECTION_ERROR_MARKERS,
-            *RETRYABLE_NETWORK_ERROR_MARKERS,
-            *TIMEOUT_ERROR_MARKERS,
-            "could not connect",
-            "failed to connect",
-        )
-    )
-)
 
 
 def _safe_updated_flow_cookies(owner, original) -> str:
@@ -765,8 +702,13 @@ class _FlowClientBase(FlowFrontendMixin):
         redact_sensitive_logs: bool = False,
         impersonate: str = "chrome",
         cookie_jar: Optional[CookieJar] = None,
+        response_headers_out: Optional[Dict[str, str]] = None,
     ) -> str:
-        """执行原始文本请求（如 SSE），返回响应文本。"""
+        """执行原始文本请求（如 SSE），返回响应文本。
+
+        response_headers_out: when given, receives the response headers with
+        lower-cased names (resumable uploads read X-Goog-Upload-URL from it).
+        """
         fingerprint = self._request_fingerprint_ctx.get()
 
         proxy_url = None
@@ -955,6 +897,11 @@ class _FlowClientBase(FlowFrontendMixin):
                     if updater is not None:
                         updater(cookie_jar, response)
 
+                if response_headers_out is not None:
+                    response_headers_out.update(
+                        {str(k).lower(): str(v) for k, v in response.headers.items()}
+                    )
+
                 duration_ms = (time.time() - start_time) * 1000
                 response_text = response.text
 
@@ -1107,22 +1054,64 @@ class _FlowClientBase(FlowFrontendMixin):
         except Exception as exc:
             raise Exception(f"Invalid JSON response: {body_text[:200]}") from exc
 
-    def _is_timeout_error(self, error: Union[Exception, str, None]) -> bool:
+    def _is_timeout_error(self, error: Exception) -> bool:
         """判断是否为网络超时，便于快速失败重试。"""
-        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
-            return True
-        error_lower = str(error or "").lower()
-        return any(keyword in error_lower for keyword in TIMEOUT_ERROR_MARKERS)
+        error_lower = str(error).lower()
+        return any(
+            keyword in error_lower
+            for keyword in [
+            "timed out",
+            "timeout",
+            "curl: (28)",
+            "connection timed out",
+            "operation timed out",
+            ]
+        )
 
-    def _is_proxy_connection_error(self, error: Union[Exception, str, None]) -> bool:
+    def _is_proxy_connection_error(self, error: Exception) -> bool:
         """识别本地/上游代理不可用导致的连接失败。"""
-        error_lower = str(error or "").lower()
-        return any(keyword in error_lower for keyword in PROXY_CONNECTION_ERROR_MARKERS)
+        error_lower = str(error).lower()
+        return any(
+            keyword in error_lower
+            for keyword in [
+            "failed to connect to 127.0.0.1 port",
+            "failed to connect to localhost port",
+            "proxyerror",
+            "proxy error",
+            "failed to connect to proxy",
+            "couldn't connect to server",
+            "curl: (7)",
+            ]
+        )
 
     def _is_retryable_network_error(self, error_str: str) -> bool:
         """识别可重试的 TLS/连接类网络错误。"""
         error_lower = (error_str or "").lower()
-        return any(keyword in error_lower for keyword in RETRYABLE_NETWORK_ERROR_MARKERS)
+        return any(
+            keyword in error_lower
+            for keyword in [
+            "curl: (35)",
+            "curl: (52)",
+            "curl: (56)",
+            "ssl_error_syscall",
+            "tls connect error",
+            "ssl connect error",
+            "connection reset",
+            "connection aborted",
+            "connection was reset",
+            "connection timed out",
+            "curl: (28)",
+            "timed out",
+            "timeout",
+            "unexpected eof",
+            "empty reply from server",
+            "recv failure",
+            "send failure",
+            "connection refused",
+            "network is unreachable",
+            "remote host closed connection",
+            ]
+        )
 
     def _get_control_plane_timeout(self) -> int:
         """控制轻量控制面请求的超时，避免认证/项目接口长时间挂起。"""
@@ -1575,7 +1564,15 @@ class _FlowClientBase(FlowFrontendMixin):
 
     # ========== 媒体获取 (使用AT) ==========
 
-    async def get_media(self, at: str, media_name: str) -> dict:
+    async def get_media(
+        self,
+        at: str,
+        media_name: str,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+        operation_id: Optional[str] = None,
+    ) -> dict:
         """获取媒体内容 (视频返回base64编码数据)
 
         Google 的 batchCheckAsyncVideoGenerationStatus 接口在视频生成成功后
@@ -1861,6 +1858,7 @@ class _FlowClientBase(FlowFrontendMixin):
         token_image_concurrency: Optional[int] = None,
         progress_callback: Optional[Callable[[str, int], Awaitable[None]]] = None,
         google_cookies: Optional[str] = None,
+        image_count: int = 1,
     ) -> tuple[dict, str, Dict[str, Any]]:
         """生成图片(同步返回)
 
@@ -1982,21 +1980,25 @@ class _FlowClientBase(FlowFrontendMixin):
                 "tool": "PINHOLE",
             }
 
+            count = self._normalize_image_count(image_count)
             # 新版图片接口使用结构化提示词 + new media 开关
-            request_data = {
-                "clientContext": client_context,
-                "seed": random.randint(1, 999999),
-                "imageModelName": model_name,
-                "imageAspectRatio": aspect_ratio,
-                "structuredPrompt": {"parts": [{"text": prompt}]},
-                "imageInputs": image_inputs or [],
-            }
+            requests_payload = [
+                {
+                    "clientContext": client_context,
+                    "seed": random.randint(1, 999999),
+                    "imageModelName": model_name,
+                    "imageAspectRatio": aspect_ratio,
+                    "structuredPrompt": {"parts": [{"text": prompt}]},
+                    "imageInputs": image_inputs or [],
+                }
+                for _ in range(count)
+            ]
 
             json_data = {
                 "clientContext": client_context,
                 "mediaGenerationContext": {"batchId": str(uuid.uuid4())},
                 "useNewMedia": True,
-                "requests": [request_data],
+                "requests": requests_payload,
             }
 
             try:
@@ -2010,14 +2012,18 @@ class _FlowClientBase(FlowFrontendMixin):
                             aspect_ratio=aspect_ratio,
                             recaptcha_token=recaptcha_token,
                             session_id=str(uuid.uuid4()).upper(),
+                            image_count=count,
                         ),
                         cookie_header="",
                         timeout=max(config.flow_image_request_timeout, 90),
                         project_id=project_id,
                         cookie_storage=frontend_cookie_storage,
                     )
-                    result = self._normalize_frontend_image_generation_response(
-                        frontend_payload
+                    result = await self._resolve_frontend_image_generation_response(
+                        frontend_payload,
+                        google_cookies=frontend_cookie_storage,
+                        token_id=token_id,
+                        project_id=project_id,
                     )
                 else:
                     result = await self._make_image_generation_request(
@@ -2044,6 +2050,8 @@ class _FlowClientBase(FlowFrontendMixin):
                 )
                 perf_trace["generation_attempts"].append(attempt_trace)
                 if frontend_cookie_storage:
+                    if self._is_frontend_auth_error(e):
+                        raise
                     debug_logger.log_warning(
                         "[IMAGE] Flow frontend RPC failed; falling back to the legacy "
                         f"generation endpoint: {e}"

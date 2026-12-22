@@ -5,10 +5,17 @@ import aiosqlite
 import json
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
+from .account_tiers import (
+    PAYGATE_TIER_TIER1P5,
+    PAYGATE_TIER_TWO,
+    canonicalize_paygate_tier,
+    get_paygate_tier_rank,
+)
 from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type
 from .models import (
     Token,
@@ -26,6 +33,8 @@ from .models import (
     CallLogicConfig,
     TokenRefreshConfig,
 )
+
+_UNSET = object()
 
 
 class Database:
@@ -1182,8 +1191,24 @@ class Database:
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS video_media_origins (
+                    media_id TEXT PRIMARY KEY,
+                    token_id INTEGER,
+                    project_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+            """)
+
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
+            await db.execute(
+                "DROP INDEX IF EXISTS idx_video_media_origins_updated_at"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at_media_id "
+                "ON video_media_origins(updated_at, media_id)"
+            )
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_project_id ON projects(project_id)"
@@ -1552,10 +1577,47 @@ class Database:
                 await db.execute(query, params)
                 await db.commit()
 
+    @staticmethod
+    def _build_preserve_paygate_tier_assignment(
+        incoming_tier: Optional[str],
+    ) -> Tuple[str, List[Any]]:
+        """Build an atomic SQL assignment preserving confirmed high tiers in DB."""
+        incoming_value = canonicalize_paygate_tier(incoming_tier)
+        incoming_rank = (
+            get_paygate_tier_rank(incoming_value) if incoming_value is not None else -1
+        )
+        higher_confirmed_tiers = [
+            tier
+            for tier in (PAYGATE_TIER_TIER1P5, PAYGATE_TIER_TWO)
+            if get_paygate_tier_rank(tier) > incoming_rank
+        ]
+        if not higher_confirmed_tiers:
+            return "user_paygate_tier = ?", [incoming_value]
+
+        when_clauses: List[str] = []
+        params: List[Any] = []
+        for tier in higher_confirmed_tiers:
+            when_clauses.append(
+                "WHEN UPPER(TRIM(COALESCE(user_paygate_tier, ''))) = ? THEN ?"
+            )
+            params.extend([tier, tier])
+        params.append(incoming_value)
+        return (
+            f"user_paygate_tier = CASE {' '.join(when_clauses)} ELSE ? END",
+            params,
+        )
+
     async def update_token_if_cookie_matches(
-        self, token_id: int, expected_cookies: str, **kwargs
+        self,
+        token_id: int,
+        expected_cookies: str,
+        *,
+        preserve_confirmed_paygate_tier: bool = False,
+        expected_email: Any = _UNSET,
+        expected_login_account: Any = _UNSET,
+        **kwargs,
     ) -> bool:
-        """Save a refresh without overwriting a newer account Cookie push."""
+        """Save a refresh without overwriting a newer account Cookie push or identity change."""
         allowed = {
             "google_cookies", "st", "at", "at_expires", "credits",
             "user_paygate_tier", "last_st_refresh_at", "last_st_refresh_result",
@@ -1564,10 +1626,31 @@ class Database:
         if not kwargs or not set(kwargs).issubset(allowed):
             raise ValueError("Invalid cookie refresh fields")
         async with self._connect(write=True) as db:
-            assignments = ", ".join(f"{key} = ?" for key in kwargs)
+            assignments: List[str] = []
+            params: List[Any] = []
+            for key, value in kwargs.items():
+                if key == "user_paygate_tier" and preserve_confirmed_paygate_tier:
+                    clause, clause_params = self._build_preserve_paygate_tier_assignment(
+                        value
+                    )
+                    assignments.append(clause)
+                    params.extend(clause_params)
+                else:
+                    assignments.append(f"{key} = ?")
+                    params.append(value)
+
+            where_clauses = ["id = ?", "COALESCE(google_cookies, '') = ?"]
+            where_params: List[Any] = [token_id, expected_cookies or ""]
+            if expected_email is not _UNSET:
+                where_clauses.append("LOWER(TRIM(COALESCE(email, ''))) = ?")
+                where_params.append(str(expected_email or "").strip().lower())
+            if expected_login_account is not _UNSET:
+                where_clauses.append("LOWER(TRIM(COALESCE(login_account, ''))) = ?")
+                where_params.append(str(expected_login_account or "").strip().lower())
+
             cursor = await db.execute(
-                f"UPDATE tokens SET {assignments} WHERE id = ? AND COALESCE(google_cookies, '') = ?",
-                [*kwargs.values(), token_id, expected_cookies or ""],
+                f"UPDATE tokens SET {', '.join(assignments)} WHERE {' AND '.join(where_clauses)}",
+                [*params, *where_params],
             )
             await db.commit()
             return cursor.rowcount > 0
@@ -1616,6 +1699,31 @@ class Database:
             if row:
                 return Project(**dict(row))
             return None
+
+    async def list_active_projects(
+        self, token_id: Optional[int] = None, *, project_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        query = """
+            SELECT p.project_id, p.project_name, p.token_id,
+                   p.project_id = t.current_project_id AS is_current
+            FROM projects p JOIN tokens t ON t.id = p.token_id
+            WHERE p.is_active = 1 AND t.is_active = 1
+        """
+        params = []
+        if token_id is not None:
+            query += " AND p.token_id = ?"
+            params.append(token_id)
+        if project_id is not None:
+            query += " AND p.project_id = ?"
+            params.append(project_id)
+        query += " ORDER BY t.created_at DESC, t.id, p.id"
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(query, params)
+            return [
+                {**dict(row), "is_current": bool(row["is_current"])}
+                async for row in cursor
+            ]
 
     async def get_projects_by_token(self, token_id: int) -> List[Project]:
         """Get all projects for a token"""
@@ -1691,6 +1799,74 @@ class Database:
                 query = f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?"
                 await db.execute(query, params)
                 await db.commit()
+
+    # Video media origin persistence (keeps video_media_id -> (token_id, project_id) across restarts)
+    async def upsert_video_media_origin(
+        self,
+        media_id: str,
+        token_id: Optional[int],
+        project_id: str,
+        max_entries: int = 5000,
+    ) -> None:
+        """Persist origin (token_id, project_id) for a generated video media ID."""
+        normalized_media_id = str(media_id or "").strip()
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_media_id or not normalized_project_id:
+            return
+
+        now = time.time()
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO video_media_origins (media_id, token_id, project_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    token_id = excluded.token_id,
+                    project_id = excluded.project_id,
+                    updated_at = excluded.updated_at
+                """,
+                (normalized_media_id, token_id, normalized_project_id, now),
+            )
+            if max_entries and max_entries > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM video_media_origins")
+                row = await cursor.fetchone()
+                total_rows = int(row[0]) if row else 0
+                if total_rows > max_entries:
+                    await db.execute(
+                        """
+                        DELETE FROM video_media_origins
+                        WHERE media_id IN (
+                            SELECT media_id
+                            FROM video_media_origins
+                            ORDER BY updated_at ASC, media_id ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (total_rows - max_entries,),
+                    )
+            await db.commit()
+
+    async def get_video_media_origin(
+        self, media_id: str
+    ) -> Optional[Tuple[Optional[int], str]]:
+        """Look up persisted (token_id, project_id) for a video media ID."""
+        normalized_media_id = str(media_id or "").strip()
+        if not normalized_media_id:
+            return None
+
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT token_id, project_id FROM video_media_origins WHERE media_id = ?",
+                (normalized_media_id,),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            project_id = str(row[1] or "").strip()
+            if not project_id:
+                return None
+            token_id = int(row[0]) if row[0] is not None else None
+            return (token_id, project_id)
 
     # Token stats operations (kept for compatibility, now delegates to specific methods)
     async def increment_token_stats(self, token_id: int, stat_type: str):

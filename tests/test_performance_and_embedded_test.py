@@ -115,8 +115,8 @@ class CatalogI18nAndFileCachePerfTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r3.status_code, 200)
-        self.assertEqual(len(r1.json()["data"]), 15)
-        self.assertEqual(len(r2.json()["models"]), 15)
+        self.assertEqual(len(r1.json()["data"]), 10)
+        self.assertEqual(len(r2.json()["models"]), 10)
         self.assertEqual(len(r1.json()["data"]), len(routes._get_openai_model_catalog()))
         self.assertEqual(len(r2.json()["models"]), len(routes._get_gemini_model_catalog()))
 
@@ -282,6 +282,48 @@ class EmbeddedTestUiTests(unittest.TestCase):
         self.assertIn("非 JSON 响应", manage_html)
         self.assertIn("normalizeTestBaseUrl", manage_html)
         self.assertIn("videoMediaId", manage_html)
+
+    def test_test_html_model_categories_i18n_and_fallback_models(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        test_html = (root / "static" / "test.html").read_text(encoding="utf-8")
+        locales = json.loads(
+            (root / "static" / "locales" / "test.json").read_text(encoding="utf-8")
+        )
+
+        categories_match = re.search(
+            r"const MODEL_CATEGORIES\s*=\s*\{(?P<body>.*?)\n\};",
+            test_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(categories_match)
+        categories_body = categories_match.group("body")
+        category_keys = re.findall(
+            r'^\s*"([^"]+)"\s*:',
+            categories_body,
+            re.MULTILINE,
+        )
+        self.assertTrue(category_keys)
+        for lang in ("zh-CN", "en"):
+            for key in category_keys:
+                self.assertIn(
+                    key,
+                    locales[lang],
+                    f"Missing {lang} translation for MODEL_CATEGORIES key: {key}",
+                )
+
+        # NB3 sidebar filter must stay scoped to nano-banana-3 (not all nano-banana-* aliases)
+        self.assertNotIn('startsWith("nano-banana-")', categories_body)
+        self.assertIn('"nano-banana-3"', categories_body)
+
+        fallback_match = re.search(
+            r"const FALLBACK_MODELS\s*=\s*\{(?P<body>.*?)\n\};",
+            test_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fallback_match)
+        self.assertIn('"nano-banana-3":', fallback_match.group("body"))
 
 
 class RegressionBugAuditTests(unittest.IsolatedAsyncioTestCase):

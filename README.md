@@ -29,8 +29,8 @@
 
 ## ✨ 核心特性
 
-- 🎨 **全规格图像生成** - 支持全部 **14 种宽高比** 与 **1K / 原生 2K（失败或 Free 自动回退 `SPrCad`） / 4K / 8K（`LcEY2c` 异步放大）**，支持多轮连续对话生图/改图
-- 🧠 **Thinking 与交互式局部编辑** - 支持 `BELUGA_THINKING_{LOW,MED,HIGH}`、`thinkingConfig.thinkingLevel` 与 6 类 `SegmentEdit`（`prompt` / `remove` / `isolate` / `preserve` / `color` / `move`）
+- 🎨 **全规格图像生成** - 支持全部 **14 种宽高比** 与 **1K / 原生 2K（Nano Banana 3，失败或 Free 自动回退 `SPrCad`） / 4K / 8K（`LcEY2c` 异步放大）**，支持多轮连续对话生图/改图
+- 🧠 **Thinking 与交互式局部编辑** - 支持 Nano Banana 3 Thinking 变体（`BELUGA_THINKING_MED` + thinking 枚举）、`thinkingConfig.thinkingLevel` 与 6 类 `SegmentEdit`（`prompt` / `remove` / `isolate` / `preserve` / `color` / `move`）
 - 🧩 **Flow 高级图像工具** - 支持对象分割（`CsdYNb`）、图像拆图层（`b7qELb`）及分层 SVG 生成/读取（`NY6MHc` / `IeYTke`）
 - 🎬 **视频生成与原生续写** - 支持 Veo 3.1（T2V / I2V / 首尾帧 / R2V 多参考图 / Extend）与 Omni 1.2 Flash（3–15 秒文生/图生 + 3–10 秒原生音画续写并自动绑定源账号与 `project_id`）
 - 🔌 **双协议对外兼容** - 主推官方 **Gemini `generateContent` / `streamGenerateContent`** 标准格式（含 `responseMimeType: "image/svg+xml"`），同时兼容 **OpenAI `/v1/chat/completions`** 与 `/v1/flow/images/*` REST 接口
@@ -84,28 +84,27 @@ python main.py
 
 | 模型族 / 别名 | 上游映射 | 能力与分级要求 |
 |---|---|---|
-| `gemini-3.1-flash-image-{ratio}[-2k\|-4k\|-8k]`<br>别名：`gemini-3.1-flash-image` / `nano-banana-2.1` / `nano-banana-3` | `BELUGA` | Nano Banana 2.1（1K/2K: Free；4K: Pro；8K: Ultra `TIER1P5`） |
+| `gemini-3.1-flash-image-{ratio}[-2k\|-4k\|-8k]`<br>别名：`gemini-3.1-flash-image` / `nano-banana-2.1` | `BELUGA` | Nano Banana 2.1（1K/2K: Free；4K: Pro；8K: Ultra `TIER1P5`） |
 | `gemini-3.1-flash-lite-image-{ratio}[-2k\|-4k\|-8k]`<br>别名：`gemini-3.1-flash-lite-image` / `nano-banana-2-lite` | `HARBOR_SEAL` | Nano Banana 2 Lite（分级同上） |
-| `gemini-3.1-flash-image-thinking-{low,medium,high}-{ratio}[-2k\|-4k\|-8k]` | `BELUGA_THINKING_{LOW,MED,HIGH}` | Thinking 思考档位变体（分级同上） |
+| `gemini-3.1-flash-image-thinking-{low,medium,high}-{ratio}[-2k\|-4k\|-8k]`<br>别名：`nano-banana-3`（默认 `thinking-medium`，可按 `thinkingLevel` 切换档位） | `BELUGA_THINKING_MED` + thinking 枚举 | Nano Banana 3 Thinking 思考档位变体（分级同上；Plus+ 支持原生 2K） |
 | `gemini-3.0-pro-image-{ratio}[-2k\|-4k\|-8k]`（隐藏）/ 别名 `nano-banana-pro` | `GEM_PIX_2` | Nano Banana Pro 旧名兼容 |
 | `gemini-flow-svg`（或传 `responseMimeType: "image/svg+xml"`） | `NY6MHc` | 分层 SVG 生成（需 Plus `PAYGATE_TIER_ONE`+） |
 | `gemini-flow-layers` / `gemini-flow-segments` | `b7qELb` / `CsdYNb` | 图像拆图层（Plus+）/ 对象分割（Free+） |
 
 - **14 种宽高比**：`1:1` (`square`)、`9:16` (`portrait`)、`16:9` (`landscape`)、`3:4` (`three-four`)、`4:3` (`four-three`)、`2:3` (`two-three`)、`3:2` (`three-two`)、`4:5` (`four-five`)、`5:4` (`five-four`)、`21:9` (`ultrawide`)、`1:4` (`one-four`)、`4:1` (`four-one`)、`1:8` (`one-eight`)、`8:1` (`eight-one`)。
-- **2K / 4K / 8K 策略**：`-2k` 在 Plus+ 且无 `segmentEdits` 时优先走 `ogiZ0b` 原生 2K，失败或 Free 账号自动回退 `SPrCad` 2K；`-4k` 走 `SPrCad`；`-8k` 走 `LcEY2c` 异步放大 + `as29s` 轮询（需 Ultra `PAYGATE_TIER_TIER1P5`）。
+- **2K / 4K / 8K 策略**：Nano Banana 3（`thinking-{low,medium,high}` / `nano-banana-3`）的 `-2k` 在 Plus+ 且无 `segmentEdits` 时优先走 `ogiZ0b` 原生 2K，失败或 Free 账号自动回退 `SPrCad` 2K；其他图像模型（`BELUGA` / `HARBOR_SEAL` / `GEM_PIX_2`）的 `-2k` 直接走 `SPrCad` 放大；`-4k` 走 `SPrCad`；`-8k` 走 `LcEY2c` 异步放大 + `as29s` 轮询（需 Ultra `PAYGATE_TIER_TIER1P5`）。
 
 ### 视频生成
 
 | 模型名称 | 上游模型族 | 能力说明 |
 |---|---|---|
-| `veo-3.1-{lite,fast,quality}` / `veo-3.1-{lite,fast,quality}-{4,6,8}s-{landscape,portrait}` | Veo 3.1 | 文生视频（默认 8 秒横屏） |
-| `veo-3.1-{lite,fast,quality}-i2v-{4,6}s-{landscape,portrait}` | Veo 3.1 | 首帧 / 首尾帧视频 |
-| `veo-3.1-{lite,fast}-r2v-8s-{landscape,portrait}` | Veo 3.1 | 多参考图视频（最多 3 张） |
-| `veo-3.1-{lite,fast,quality}-extend-8s-{landscape,portrait}` | Veo 3.1 | 视频续写 |
 | `omni-1.2-flash` / `omni-1.2-flash-{3..15}s-{landscape,portrait}[-360p]` | Omni 1.2 Flash (`macaron_cookie`) | 文生 / 参考图视频（0–3 张图自动切换；3–10s 免费可用，11–15s 需 Plus+，详见 [Flow 官方支持范围](https://support.google.com/flow/answer/16352836?hl=en)）；默认 720p，`-360p` 或 `imageSize: "360p"` 输出 360p |
-| `omni-1.2-flash-extend-{3..10}s-{landscape,portrait}[-360p]` | Omni 1.2 Flash (`macaron_cookie_extend`) | 原生音画续写（返回累计成片，自动绑定源账号与 `project_id`）；默认 720p，可选 360p |
+| `omni-1.2-flash-extend` / `omni-1.2-flash-extend-{3..10}s-{landscape,portrait}[-360p]` | Omni 1.2 Flash (`macaron_cookie_extend`) | 原生音画续写（返回累计成片，自动绑定源账号与 `project_id`）；默认 720p，可选 360p |
+| `veo-3.1-lite` / `veo-3.1-lite-{4,6,8}s-{landscape,portrait}` | Veo 3.1 Lite | 文生视频（默认 8 秒横屏） |
+| `veo-3.1-lite-i2v-{4,6}s-{landscape,portrait}` | Veo 3.1 Lite | 首帧 / 首尾帧视频 |
+| `veo-3.1-lite-r2v-8s-{landscape,portrait}` | Veo 3.1 Lite | 多参考图视频（最多 3 张） |
 
-> 旧版下划线视频模型名（如 `veo_3_1_t2v_*`、`veo_3_1_i2v_*`、`veo_3_1_r2v_*`、`*_1080p`、`*_4k`）及已下线过渡模型仍保留隐式兼容（不在 `/v1/models` 公开列表展示）。
+> **已下线视频模型**：Google Flow 已下线 `veo-3.1-fast`、`veo-3.1-quality`、`veo-3.1-{lite,fast,quality}-extend` 与 `omni-1.1-flash`（以及对应旧版下划线 / 1080p / 4K 变体）。这些模型已从 `/v1/models`、`/v1beta/models` 与 `/v1/models/aliases` 移除；直接调用将返回 HTTP `410`（`DEPRECATED_MODEL_KEY`），提示改用 `omni-1.2-flash` 或 `omni-1.2-flash-extend`。旧版 Veo 3.1 Lite 下划线名（如 `veo_3_1_t2v_lite_*`、`veo_3_1_i2v_lite_*`、`veo_3_1_interpolation_lite_*`）仍保留隐式兼容（不在公开列表展示）。
 
 ## 📡 API 使用示例
 
