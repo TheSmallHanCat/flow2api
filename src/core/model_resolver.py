@@ -742,13 +742,11 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
     response_mime_type = None
 
     def _parse_image_count(raw: Any) -> Optional[int]:
-        if raw is None or isinstance(raw, bool):
+        if raw is None:
             return None
-        try:
-            parsed = int(raw)
-        except (TypeError, ValueError):
-            return None
-        return max(1, min(4, parsed))
+        if type(raw) is not int or not 1 <= raw <= 4:
+            raise ValueError("Image count must be an integer from 1 to 4")
+        return raw
 
     for cfg in (gen_config, gen_config_raw):
         if cfg is None:

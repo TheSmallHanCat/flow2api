@@ -1,6 +1,6 @@
 """Data models for Flow2API"""
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictInt
 from typing import Optional, List, Union, Any, Literal
 from datetime import datetime
 
@@ -278,7 +278,7 @@ class GenerationConfigParam(BaseModel):
     responseMimeType: Optional[str] = None  # e.g. "image/svg+xml"
     imageConfig: Optional[ImageConfig] = None
     thinkingConfig: Optional[ThinkingConfig] = None
-    candidateCount: Optional[int] = None  # 1..4 image variants
+    candidateCount: Optional[StrictInt] = None  # 1..4 image variants
 
     model_config = ConfigDict(extra="allow")
 
@@ -332,7 +332,7 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
-    n: Optional[int] = None  # 1..4 image variants
+    n: Optional[StrictInt] = None  # 1..4 image variants
     # Flow2API specific parameters
     image: Optional[str] = None  # Base64 encoded image (deprecated, use messages)
     video: Optional[str] = None  # Base64 encoded video (deprecated)

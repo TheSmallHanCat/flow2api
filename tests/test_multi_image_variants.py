@@ -8,8 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from src.api import routes
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from src.api import routes
+from src.core.auth import verify_api_key_flexible
 from src.api.routes import (
     _build_gemini_model_resource,
     _build_gemini_parts_from_output,
@@ -104,18 +107,55 @@ class MultiImageVariantsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(extract_generation_extras(gemini_req)["image_count"], 4)
 
-        clamped_req = ChatCompletionRequest(
-            model="gemini-3.1-flash-image",
-            messages=[ChatMessage(role="user", content="draw a cat")],
-            n=9,
-        )
-        self.assertEqual(extract_generation_extras(clamped_req)["image_count"], 4)
-
         default_req = ChatCompletionRequest(
             model="gemini-3.1-flash-image",
             messages=[ChatMessage(role="user", content="draw a cat")],
         )
         self.assertIsNone(extract_generation_extras(default_req)["image_count"])
+
+    def test_invalid_counts_are_rejected_before_generation(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[verify_api_key_flexible] = lambda: "local"
+        openai = {"model": "gemini-3.1-flash-image", "messages": [{"role": "user", "content": "cat"}]}
+        gemini = {"contents": [{"parts": [{"text": "cat"}]}]}
+        with patch.object(routes, "_ensure_generation_handler") as get_handler, TestClient(app) as client:
+            for count in (0, -1, 5, 1.5, True):
+                for path, body in (
+                    ("/v1/chat/completions", {**openai, "n": count}),
+                    ("/v1/chat/completions", {**openai, "image_count": count, "stream": True}),
+                    ("/v1beta/models/gemini-3.1-flash-image:generateContent",
+                     {**gemini, "generationConfig": {"candidateCount": count}}),
+                    ("/v1beta/models/gemini-3.1-flash-image:streamGenerateContent",
+                     {**gemini, "generationConfig": {"imageConfig": {"numberOfImages": count}}}),
+                ):
+                    with self.subTest(count=count, path=path):
+                        response = client.post(path, json=body)
+                        self.assertIn(response.status_code, (400, 422))
+            get_handler.assert_not_called()
+
+    async def test_uncached_inline_images_never_enter_request_log(self):
+        handler = GenerationHandler.__new__(GenerationHandler)
+        handler.db = SimpleNamespace(update_request_log=AsyncMock())
+        inline = "data:image/jpeg;base64," + "A" * 65536
+        remote = "https://example.org/image.png"
+        urls = [inline, remote]
+        response = {
+            "url": inline,
+            "generated_assets": {
+                "type": "image", "final_image_url": inline, "final_image_urls": urls,
+                "upscaled_image": {"resolution": "4K", "urls": urls},
+            },
+        }
+        await handler._log_request(1, "generate_image", {}, response, 200, 1.0, log_id=2)
+        saved = handler.db.update_request_log.await_args.kwargs["response_body"]
+        self.assertNotIn("data:image/", saved)
+        self.assertLess(len(saved), 512)
+        assets = json.loads(saved)["generated_assets"]
+        self.assertEqual(assets["final_image_urls"], [None, remote])
+        self.assertEqual(assets["upscaled_image"]["urls"], [None, remote])
+        self.assertEqual(response["url"], inline)
+        self.assertEqual(urls[0], inline)
 
     def test_completion_response_single_and_multiple_images(self):
         handler = GenerationHandler.__new__(GenerationHandler)

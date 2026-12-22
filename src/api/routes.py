@@ -613,10 +613,17 @@ def _get_request_base_url(request: Request) -> Optional[str]:
     return f"{proto}://{host}"
 
 
+def _request_generation_extras(request: Any) -> Dict[str, Any]:
+    try:
+        return extract_generation_extras(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 async def _normalize_openai_request(
     request: ChatCompletionRequest,
 ) -> NormalizedGenerationRequest:
-    extras = extract_generation_extras(request)
+    extras = _request_generation_extras(request)
     if request.messages:
         (
             prompt,
@@ -662,12 +669,12 @@ async def _normalize_gemini_request(
     model: str,
     request: GeminiGenerateContentRequest,
 ) -> NormalizedGenerationRequest:
+    extras = _request_generation_extras(request)
     prompt, images = await _extract_prompt_and_images_from_gemini_contents(
         request.contents
     )
     video_media_id = _extract_gemini_video_media_id(request, request.contents)
     resolved_model = _resolve_request_model(model, request, images=images)
-    extras = extract_generation_extras(request)
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
     model_config = MODEL_CONFIG.get(resolved_model)
     media_model = bool(

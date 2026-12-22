@@ -4411,6 +4411,17 @@ class GenerationHandler:
         except Exception as e:
             debug_logger.log_error(f"Failed to update request log progress: {e}")
 
+    @staticmethod
+    def _image_log_value(value: Any) -> Any:
+        """Omit inline image bytes without mutating client data or shifting variant indices."""
+        if isinstance(value, str) and value.startswith("data:image/"):
+            return None
+        if isinstance(value, list):
+            return [GenerationHandler._image_log_value(item) for item in value]
+        if isinstance(value, dict):
+            return {key: GenerationHandler._image_log_value(item) for key, item in value.items()}
+        return value
+
     async def _log_request(
         self,
         token_id: Optional[int],
@@ -4440,6 +4451,11 @@ class GenerationHandler:
             effective_progress = max(0, min(100, int(effective_progress)))
 
             request_body = json.dumps(request_data, ensure_ascii=False)
+            if operation == "generate_image":
+                response_data = response_data.copy()
+                for key in ("url", "generated_assets"):
+                    if key in response_data:
+                        response_data[key] = self._image_log_value(response_data[key])
             response_body = json.dumps(response_data, ensure_ascii=False)
 
             if log_id:
