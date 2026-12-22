@@ -6,7 +6,9 @@ the retired Labs tRPC and AI Sandbox REST endpoints.
 """
 
 import asyncio
+import asyncio
 import base64
+from collections import OrderedDict
 import json
 import re
 import time
@@ -261,19 +263,49 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         project_id: Optional[str] = None,
         operation_id: Optional[str] = None,
+        *,
+        max_attempts: int = 3,
+        retry_delays: tuple = (1.5, 3.0),
     ) -> dict:
         normalized_name = self._normalize_media_name(media_name)
         normalized_operation = self._normalize_media_name(operation_id or "")
-        payload = await self._current_rpc(
-            rpc_id="as29s",
-            argument=[normalized_operation or normalized_name],
-            google_cookies=google_cookies,
-            token_id=token_id,
-            project_id=project_id,
-            source_path=(
-                f"/project/{project_id}/edit/{normalized_name}" if project_id else None
-            ),
-        )
+        attempts = max(1, int(max_attempts))
+        payload = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                payload = await self._current_rpc(
+                    rpc_id="as29s",
+                    argument=[normalized_operation or normalized_name],
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                    source_path=(
+                        f"/project/{project_id}/edit/{normalized_name}"
+                        if project_id
+                        else None
+                    ),
+                )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if self._is_frontend_auth_error(exc):
+                    raise
+                msg = str(exc).upper()
+                is_transient_not_found = (
+                    "NOT_FOUND" in msg or "CODE=[5]" in msg or "CODE=5" in msg
+                )
+                if not is_transient_not_found or attempt + 1 >= attempts:
+                    raise
+                delay = (
+                    float(retry_delays[min(attempt, len(retry_delays) - 1)])
+                    if retry_delays
+                    else 1.0
+                )
+                await asyncio.sleep(max(0.0, delay))
+        if last_exc is not None:
+            raise last_exc
         media_url = self._find_media_url(payload)
         project_id = (
             str(payload[1] or "")
@@ -813,6 +845,195 @@ class CurrentFlowClientMixin:
             return self._find_media_url(payload) or self._find_encoded_media(payload)
         finally:
             await self._notify_browser_captcha_request_finished(browser_id)
+
+    def _ensure_media_origin_cache(self) -> None:
+        if not hasattr(self, "_media_origin_lru"):
+            self._media_origin_lru: OrderedDict[str, dict] = OrderedDict()
+
+    async def record_media_origin(
+        self,
+        media_id: Optional[str],
+        token_id: Optional[int],
+        project_id: Optional[str] = None,
+        source: str = "unknown",
+    ) -> None:
+        """Record Flow media_id ownership in both an in-memory LRU and SQLite."""
+        cleaned = self._normalize_media_name(media_id or "")
+        if not cleaned or token_id is None:
+            return
+        self._ensure_media_origin_cache()
+        entry = {
+            "media_id": cleaned,
+            "token_id": int(token_id),
+            "project_id": str(project_id or "").strip() or None,
+            "source": str(source or "unknown"),
+            "created_at": int(time.time()),
+        }
+        self._media_origin_lru[cleaned] = entry
+        self._media_origin_lru.move_to_end(cleaned)
+        while len(self._media_origin_lru) > 2048:
+            self._media_origin_lru.popitem(last=False)
+        db = getattr(self, "db", None)
+        if db is not None and hasattr(db, "save_media_origin"):
+            try:
+                await db.save_media_origin(
+                    cleaned, int(token_id), entry["project_id"], source=source
+                )
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[MEDIA_ORIGIN] save failed for {cleaned}: {exc}"
+                )
+
+    async def lookup_media_origin(self, media_id: Optional[str]) -> Optional[dict]:
+        """Look up owning token_id and project_id for a Flow media_id."""
+        cleaned = self._normalize_media_name(media_id or "")
+        if not cleaned:
+            return None
+        self._ensure_media_origin_cache()
+        cached = self._media_origin_lru.get(cleaned)
+        if cached is not None:
+            self._media_origin_lru.move_to_end(cleaned)
+            return dict(cached)
+        db = getattr(self, "db", None)
+        if db is not None and hasattr(db, "get_media_origin"):
+            try:
+                row = await db.get_media_origin(cleaned)
+                if row:
+                    self._media_origin_lru[cleaned] = dict(row)
+                    self._media_origin_lru.move_to_end(cleaned)
+                    while len(self._media_origin_lru) > 2048:
+                        self._media_origin_lru.popitem(last=False)
+                    return dict(row)
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[MEDIA_ORIGIN] lookup failed for {cleaned}: {exc}"
+                )
+        return None
+
+    async def crop_image(
+        self,
+        at: str,
+        project_id: str,
+        media_id: str,
+        top: float,
+        left: float,
+        bottom: float,
+        right: float,
+        *,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run Flow sAVZzc normalized image crop with bounds [top, left, bottom, right] in [0, 1]."""
+        t, l_v, b, r_v = float(top), float(left), float(bottom), float(right)
+        if not (0.0 <= t < b <= 1.0 and 0.0 <= l_v < r_v <= 1.0):
+            raise ValueError(
+                "Invalid crop bounds: require 0 <= top < bottom <= 1 and 0 <= left < right <= 1"
+            )
+        normalized_media = self._normalize_media_name(media_id)
+        payload = await self._current_rpc(
+            rpc_id="sAVZzc",
+            argument=[
+                1,
+                normalized_media,
+                None,
+                [t, l_v, b, r_v],
+                None,
+                None,
+                str(uuid.uuid4()),
+            ],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+            timeout=max(
+                int(self._get_runtime_config().flow_image_request_timeout or 90), 60
+            ),
+        )
+        new_media_id = ""
+        if isinstance(payload, list) and payload:
+            first = payload[0]
+            if isinstance(first, list) and first and isinstance(first[0], str):
+                new_media_id = self._normalize_media_name(first[0])
+        if not new_media_id:
+            new_media_id = self._find_uuid_value(
+                payload, excluded={normalized_media, str(project_id or "").strip()}
+            )
+        if not new_media_id:
+            raise RuntimeError("Flow sAVZzc crop response missing new mediaId")
+
+        resolved_url = ""
+        try:
+            media_info = await self.get_media(
+                self.FRONTEND_ACCESS_TOKEN,
+                new_media_id,
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+            )
+            resolved_url = str(
+                ((media_info.get("image") or {}).get("generatedImage") or {}).get(
+                    "fifeUrl"
+                )
+                or ""
+            ).strip()
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[FLOW_CURRENT] sAVZzc as29s lookup failed for {new_media_id}: {exc}"
+            )
+        if token_id is not None:
+            await self.record_media_origin(
+                new_media_id, token_id, project_id, source="crop"
+            )
+        return {
+            "mediaId": new_media_id,
+            "sourceMediaId": normalized_media,
+            "url": resolved_url or None,
+            "bounds": {"top": t, "left": l_v, "bottom": b, "right": r_v},
+            "frontendRpc": "sAVZzc+as29s" if resolved_url else "sAVZzc",
+        }
+
+    async def download_lh3_with_cookies(
+        self,
+        url: str,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Optional[bytes]:
+        """Download a cookie-gated lh3.googleusercontent.com image at full resolution (=s0)."""
+        from curl_cffi.requests import AsyncSession
+
+        cleaned_url = str(url or "").strip()
+        if not cleaned_url:
+            return None
+        if "lh3.googleusercontent.com" in cleaned_url.lower():
+            cleaned_url = re.sub(r"=[ws]\d+[^/?#]*$", "=s0", cleaned_url)
+            if "=" not in cleaned_url.rsplit("/", 1)[-1]:
+                cleaned_url = cleaned_url + "=s0"
+        cookie_header = await self._resolve_flow_frontend_cookie_header(
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+        proxy_url = None
+        pm = getattr(self, "proxy_manager", None)
+        if pm is not None and hasattr(pm, "get_proxy_url"):
+            try:
+                proxy_url = await pm.get_proxy_url()
+            except Exception:
+                proxy_url = None
+        headers = {
+            "Cookie": cookie_header,
+            "Referer": "https://flow.google.com/",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        async with AsyncSession(impersonate="chrome120", verify=False) as session:
+            resp = await session.get(
+                cleaned_url,
+                headers=headers,
+                proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None,
+                timeout=60,
+            )
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+        return None
 
     async def segment_image(
         self,
