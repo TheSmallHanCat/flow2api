@@ -1,6 +1,7 @@
 from http.cookiejar import Cookie, CookieJar
 import json
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +14,7 @@ from src.core.database import Database
 from src.core.models import Token
 from src.services.browser_cookie_utils import (
     DBSC_BOUND_SESSION_COOKIE_NAMES,
+    build_dbsc_cookie_digest,
     detect_dbsc_bound_session_cookies,
 )
 from src.services.protocol_login import ProtocolLogin, _cookie_jar
@@ -405,6 +407,116 @@ class DetectDbscCookieUtilsTests(unittest.TestCase):
             ["__Secure-1PSIDRTS"],
         )
 
+    def test_expired_dbsc_cookie_tombstones_are_ignored(self):
+        past_ts = int(time.time()) - 3600
+        future_ts = int(time.time()) + 3600
+
+        # JSON cookie list with expired expires / expirationDate tombstones
+        expired_list = [
+            {
+                "name": "__Secure-1PSIDRTS",
+                "value": SECRET_1PSIDRTS,
+                "domain": ".google.com",
+                "expires": past_ts,
+            },
+            {
+                "name": "__Secure-3PSIDRTS",
+                "value": SECRET_3PSIDRTS,
+                "domain": ".google.com",
+                "expirationDate": past_ts,
+            },
+        ]
+        self.assertEqual(detect_dbsc_bound_session_cookies(json.dumps(expired_list)), [])
+        self.assertEqual(build_dbsc_cookie_digest(json.dumps(expired_list)), "")
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies({"cookies": expired_list}), []
+        )
+        self.assertEqual(detect_dbsc_bound_session_cookies(expired_list[0]), [])
+
+        # Mixed expired + active DBSC cookie keeps only active one
+        mixed = [
+            expired_list[0],
+            {
+                "name": "__Secure-3PSIDRTS",
+                "value": SECRET_3PSIDRTS,
+                "domain": ".google.com",
+                "expirationDate": future_ts,
+            },
+        ]
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(json.dumps(mixed)),
+            ["__Secure-3PSIDRTS"],
+        )
+        self.assertTrue(bool(build_dbsc_cookie_digest(json.dumps(mixed))))
+
+        # Session cookie mappings with expires=0 or -1 still count as active (matching _cookie_mapping_matches_url)
+        session_mappings = [
+            {
+                "name": "__Secure-1PSIDRTS",
+                "value": SECRET_1PSIDRTS,
+                "domain": ".google.com",
+                "expires": -1,
+            },
+            {
+                "name": "__Secure-3PSIDRTS",
+                "value": SECRET_3PSIDRTS,
+                "domain": ".google.com",
+                "expirationDate": 0,
+            },
+        ]
+        self.assertEqual(
+            detect_dbsc_bound_session_cookies(session_mappings),
+            ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"],
+        )
+
+        # CookieJar containing expired Cookie tombstones (epoch 0 and past timestamp)
+        jar = CookieJar()
+        for cname, cval, cexp in (
+            ("__Secure-1PSIDRTS", SECRET_1PSIDRTS, 0),
+            ("__Secure-3PSIDRTS", SECRET_3PSIDRTS, past_ts),
+        ):
+            jar.set_cookie(
+                Cookie(
+                    version=0,
+                    name=cname,
+                    value=cval,
+                    port=None,
+                    port_specified=False,
+                    domain=".google.com",
+                    domain_specified=True,
+                    domain_initial_dot=True,
+                    path="/",
+                    path_specified=True,
+                    secure=True,
+                    expires=cexp,
+                    discard=False,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+            )
+        self.assertEqual(detect_dbsc_bound_session_cookies(jar), [])
+        self.assertEqual(build_dbsc_cookie_digest(jar), "")
+        self.assertEqual(detect_dbsc_bound_session_cookies(list(jar)), [])
+
+        # Generic iterable with expired object
+        expired_iter = (
+            item
+            for item in (
+                types.SimpleNamespace(
+                    name="__Secure-1PSIDRTS",
+                    value=SECRET_1PSIDRTS,
+                    expires=past_ts,
+                ),
+                types.SimpleNamespace(
+                    name="__Secure-3PSIDRTS",
+                    value=SECRET_3PSIDRTS,
+                    expirationDate=past_ts,
+                ),
+            )
+        )
+        self.assertEqual(detect_dbsc_bound_session_cookies(expired_iter), [])
+
 
 class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
     async def _run_login(
@@ -414,6 +526,8 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         post_response=None,
         post_side_effect=None,
         get_cookies: str,
+        post_session_cookies: str = "",
+        emit_dbsc_warning: bool = True,
     ):
         get_response = types.SimpleNamespace(
             text=PAGE,
@@ -425,17 +539,27 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         session.__aenter__.return_value = session
         session.curl_options = {}
+        session.cookies = Cookies(_cookie_jar(input_cookies))
         if post_side_effect is not None:
             session.post = AsyncMock(side_effect=post_side_effect)
         else:
-            session.post = AsyncMock(return_value=post_response)
+            async def _post(*args, **kwargs):
+                if post_session_cookies:
+                    session.cookies = Cookies(_cookie_jar(post_session_cookies))
+                return post_response
+
+            session.post = AsyncMock(side_effect=_post)
         session.get = AsyncMock(return_value=get_response)
 
         with (
             patch("src.services.protocol_login.AsyncSession", return_value=session),
             patch("src.services.protocol_login.debug_logger.log_warning") as log_warning,
         ):
-            result = await ProtocolLogin().login(input_cookies, email=EMAIL)
+            result = await ProtocolLogin().login(
+                input_cookies,
+                email=EMAIL,
+                emit_dbsc_warning=emit_dbsc_warning,
+            )
         warnings = [call.args[0] for call in log_warning.call_args_list]
         return result, warnings
 
@@ -652,7 +776,7 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("__Secure-1PSIDRTS", warnings_post[0])
         self._assert_no_secrets_logged(warnings_post, result=result_post)
 
-    async def test_warns_when_rotate_updates_sidcc_without_rotating_psidts_via_get_infos(
+    async def test_projects_get_rotation_without_rotate_cookielist_does_not_false_positive(
         self,
     ):
         before = json.dumps(
@@ -663,7 +787,7 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
                 psidcc=SECRET_1PSIDCC_OLD,
             )
         )
-        after = json.dumps(
+        after_projects = json.dumps(
             _make_cookie_list(
                 include_dbsc=False,
                 psidts=SECRET_1PSIDTS_OLD,
@@ -671,22 +795,74 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
                 psidcc=SECRET_1PSIDCC_OLD,
             )
         )
-        # RotateCookies mock returns 200 without infos; session.get provides COOKIELIST
+        # RotateCookies returns 200 without COOKIELIST and leaves session.cookies unchanged;
+        # only the subsequent GET /projects rotates SIDCC. Must NOT false-positive.
         post_resp = types.SimpleNamespace(status_code=200)
         result, warnings = await self._run_login(
             input_cookies=before,
             post_response=post_resp,
-            get_cookies=after,
+            get_cookies=after_projects,
+        )
+        self.assertTrue(result["success"])
+        self.assertNotIn("dbsc_warning", result)
+        self.assertEqual(warnings, [])
+
+    async def test_warns_when_rotate_without_cookielist_updates_session_cookies_jar(
+        self,
+    ):
+        before = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after_rotate = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        # RotateCookies returns 200 without COOKIELIST, but updates session.cookies immediately
+        # after POST (before /projects GET).
+        post_resp = types.SimpleNamespace(status_code=200)
+        result, warnings = await self._run_login(
+            input_cookies=before,
+            post_response=post_resp,
+            post_session_cookies=after_rotate,
+            get_cookies=after_rotate,
         )
         self.assertTrue(result["success"])
         self.assertIn("dbsc_warning", result)
-        self.assertTrue(
-            any(
-                "__Secure-1PSIDTS" in msg and "SIDCC" in msg and "DBSC" in msg
-                for msg in warnings
-            )
-        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("__Secure-1PSIDTS", warnings[0])
+        self.assertIn("SIDCC", warnings[0])
+        self.assertIn("DBSC", warnings[0])
         self._assert_no_secrets_logged(warnings, result=result)
+
+    async def test_emit_dbsc_warning_false_suppresses_protocol_login_log_but_returns_fields(
+        self,
+    ):
+        raw = json.dumps(_make_cookie_list(include_dbsc=True))
+        post_resp = types.SimpleNamespace(
+            status_code=200,
+            infos={CurlInfo.COOKIELIST: _jar_to_curl_lines(raw)},
+        )
+        result, warnings = await self._run_login(
+            input_cookies=raw,
+            post_response=post_resp,
+            get_cookies=raw,
+            emit_dbsc_warning=False,
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(
+            result["dbsc_cookies"], ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"]
+        )
+        self.assertIn("dbsc_warning", result)
+        self.assertEqual(warnings, [])
 
     async def test_no_warning_when_rotate_rotates_psidts_normally(self):
         before = json.dumps(
@@ -1125,6 +1301,185 @@ class TokenManagerDbscWarningTests(unittest.IsolatedAsyncioTestCase):
                 updated_dbsc_cookies, context="COOKIE_PERSIST", token_id=7, email=EMAIL
             )
             self.assertEqual(log_warning.call_count, 3)
+
+    async def test_protocol_refresh_dedupes_dbsc_and_heuristic_warnings_without_protocol_login_spam(
+        self,
+    ):
+        dbsc_cookies = json.dumps(_make_cookie_list(include_dbsc=True))
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-init",
+                at="flow-frontend-cookie",
+                email=EMAIL,
+                google_cookies=dbsc_cookies,
+                login_account=EMAIL,
+            )
+        )
+
+        def _make_session(post_cookies: str, get_cookies: str):
+            session = MagicMock()
+            session.__aenter__.return_value = session
+            session.curl_options = {}
+            session.cookies = Cookies(_cookie_jar(post_cookies))
+            session.post = AsyncMock(
+                return_value=types.SimpleNamespace(
+                    status_code=200,
+                    infos={CurlInfo.COOKIELIST: _jar_to_curl_lines(post_cookies)},
+                )
+            )
+            session.get = AsyncMock(
+                return_value=types.SimpleNamespace(
+                    text=PAGE,
+                    url="https://flow.google.com/projects",
+                    status_code=200,
+                    headers={},
+                    infos={CurlInfo.COOKIELIST: _jar_to_curl_lines(get_cookies)},
+                )
+            )
+            return session
+
+        # Periodic protocol refreshes on identical DBSC cookies emit ZERO [PROTOCOL_LOGIN]
+        # logs and only ONE deduplicated [COOKIE_REFRESH] warning.
+        with (
+            patch(
+                "src.services.protocol_login.AsyncSession",
+                side_effect=lambda **kwargs: _make_session(dbsc_cookies, dbsc_cookies),
+            ),
+            patch("src.services.protocol_login.debug_logger.log_warning") as pl_warn,
+            patch("src.services.token_manager.debug_logger.log_warning") as tm_warn,
+        ):
+            token1 = await self.db.get_token(token_id)
+            st1 = await self.manager._try_protocol_refresh_st(token_id, token1)
+            self.assertIsNotNone(st1)
+
+            token2 = await self.db.get_token(token_id)
+            st2 = await self.manager._try_protocol_refresh_st(token_id, token2)
+            self.assertIsNotNone(st2)
+
+        self.assertEqual(pl_warn.call_count, 0)
+        tm_messages = [call.args[0] for call in tm_warn.call_args_list]
+        self.assertEqual(len(tm_messages), 1)
+        self.assertIn("[COOKIE_REFRESH]", tm_messages[0])
+        self.assertIn("__Secure-1PSIDRTS", tm_messages[0])
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, "\n".join(tm_messages))
+
+        # detect_account_identity also suppresses [PROTOCOL_LOGIN] log spam
+        with (
+            patch(
+                "src.services.protocol_login.AsyncSession",
+                side_effect=lambda **kwargs: _make_session(dbsc_cookies, dbsc_cookies),
+            ),
+            patch("src.services.protocol_login.debug_logger.log_warning") as pl_warn,
+        ):
+            identity = await self.manager.detect_account_identity(dbsc_cookies)
+        self.assertEqual(identity["email"], EMAIL)
+        self.assertEqual(pl_warn.call_count, 0)
+
+        # Heuristic-only RotateCookies warning (no *PSIDRTS cookies) is also emitted
+        # via TokenManager and deduplicated per token + warning state.
+        before_heur = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after_heur = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after_clean = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_NEW,
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        heur_token_id = await self.db.add_token(
+            Token(
+                st="frontend-heur",
+                at="flow-frontend-cookie",
+                email="heur@example.com",
+                google_cookies=before_heur,
+                login_account="heur@example.com",
+            )
+        )
+        heur_page = 'boq_labs-ai-sandbox-frontend_ "oPEP7c":"heur@example.com"'
+
+        def _make_heur_session(post_cookies: str, get_cookies: str):
+            session = _make_session(post_cookies, get_cookies)
+            session.get.return_value.text = heur_page
+            return session
+
+        with (
+            patch(
+                "src.services.protocol_login.AsyncSession",
+                side_effect=[
+                    _make_heur_session(after_heur, before_heur),
+                    _make_heur_session(after_heur, before_heur),
+                    _make_heur_session(after_clean, before_heur),
+                    _make_heur_session(after_heur, before_heur),
+                ],
+            ),
+            patch("src.services.protocol_login.debug_logger.log_warning") as pl_warn,
+            patch("src.services.token_manager.debug_logger.log_warning") as tm_warn,
+        ):
+            # 1st refresh: heuristic triggers -> logged once
+            t = await self.db.get_token(heur_token_id)
+            self.assertIsNotNone(
+                await self.manager._try_protocol_refresh_st(heur_token_id, t)
+            )
+            self.assertEqual(tm_warn.call_count, 1)
+
+            # Intervening cookie-only check does not clear heuristic dedup state
+            self.manager._warn_if_dbsc_cookies(
+                before_heur,
+                context="COOKIE_PERSIST",
+                token_id=heur_token_id,
+                email="heur@example.com",
+            )
+            self.assertEqual(tm_warn.call_count, 1)
+
+            # 2nd refresh with identical heuristic warning -> deduplicated (no new log)
+            t = await self.db.get_token(heur_token_id)
+            self.assertIsNotNone(
+                await self.manager._try_protocol_refresh_st(heur_token_id, t)
+            )
+            self.assertEqual(tm_warn.call_count, 1)
+
+            # 3rd refresh rotates PSIDTS cleanly -> clears heuristic state
+            t = await self.db.get_token(heur_token_id)
+            self.assertIsNotNone(
+                await self.manager._try_protocol_refresh_st(heur_token_id, t)
+            )
+            self.assertEqual(tm_warn.call_count, 1)
+
+            # 4th refresh heuristic triggers again -> state changed, logs once again
+            t = await self.db.get_token(heur_token_id)
+            self.assertIsNotNone(
+                await self.manager._try_protocol_refresh_st(heur_token_id, t)
+            )
+            self.assertEqual(tm_warn.call_count, 2)
+
+        self.assertEqual(pl_warn.call_count, 0)
+        heur_messages = [call.args[0] for call in tm_warn.call_args_list]
+        self.assertTrue(
+            all(
+                "[COOKIE_REFRESH]" in msg
+                and "__Secure-1PSIDTS" in msg
+                and "SIDCC" in msg
+                for msg in heur_messages
+            )
+        )
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, "\n".join(heur_messages))
 
 
 if __name__ == "__main__":

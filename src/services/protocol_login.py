@@ -144,6 +144,8 @@ def _extract_google_cookie_values(
     for cookie in cookie_jar:
         if cookie.name not in names:
             continue
+        if cookie.is_expired():
+            continue
         domain = str(cookie.domain or "").lstrip(".").lower()
         if domain != "google.com" and not domain.endswith(".google.com"):
             continue
@@ -269,6 +271,7 @@ class ProtocolLogin:
                     f"[PROTOCOL_LOGIN] RotateCookies 返回 HTTP {status}，继续校验 Flow 登录态"
                 )
             elif status == 200:
+                after_values: Optional[Dict[str, FrozenSet[str]]] = None
                 infos = getattr(response, "infos", None)
                 cookielist = (
                     infos.get(CurlInfo.COOKIELIST) if isinstance(infos, dict) else None
@@ -281,6 +284,23 @@ class ProtocolLogin:
                     after_values = _extract_google_cookie_values(
                         refreshed_jar.jar, _ROTATE_MONITORED_COOKIE_NAMES
                     )
+                else:
+                    # Fallback when RotateCookies returned 200 without COOKIELIST:
+                    # snapshot the session jar immediately after POST (before any
+                    # subsequent /projects GET/redirect) so /projects rotations are
+                    # never falsely blamed on RotateCookies.
+                    session_cookies = getattr(session, "cookies", None)
+                    post_rotate_jar: Optional[CookieJar] = None
+                    if isinstance(session_cookies, CookieJar):
+                        post_rotate_jar = session_cookies
+                    elif isinstance(getattr(session_cookies, "jar", None), CookieJar):
+                        post_rotate_jar = session_cookies.jar
+                    if post_rotate_jar is not None:
+                        after_values = _extract_google_cookie_values(
+                            post_rotate_jar, _ROTATE_MONITORED_COOKIE_NAMES
+                        )
+
+                if after_values is not None:
                     result["checked_rotation"] = True
                     (
                         rotated_sidcc,
@@ -307,6 +327,7 @@ class ProtocolLogin:
         google_cookies_raw: str,
         proxy: Optional[str] = None,
         email: Optional[str] = None,
+        emit_dbsc_warning: bool = True,
     ) -> Dict[str, Any]:
         from .flow_cookies import FlowCookieJar
 
@@ -324,11 +345,8 @@ class ProtocolLogin:
         dbsc_warning = ""
         if dbsc_cookies:
             dbsc_warning = _format_dbsc_cookie_warning(dbsc_cookies)
-            debug_logger.log_warning(f"[PROTOCOL_LOGIN] {dbsc_warning}")
-
-        before_rotate_values = _extract_google_cookie_values(
-            working_jar, _ROTATE_MONITORED_COOKIE_NAMES
-        )
+            if emit_dbsc_warning:
+                debug_logger.log_warning(f"[PROTOCOL_LOGIN] {dbsc_warning}")
 
         session_kwargs: Dict[str, Any] = {
             "impersonate": IMPERSONATE,
@@ -348,7 +366,7 @@ class ProtocolLogin:
                 rotate_status = await self._try_rotate_google_cookies(
                     session,
                     working_jar,
-                    emit_warning=not dbsc_warning,
+                    emit_warning=emit_dbsc_warning and not dbsc_warning,
                 )
                 if rotate_status.get("warning") and not dbsc_warning:
                     dbsc_warning = rotate_status["warning"]
@@ -385,28 +403,6 @@ class ProtocolLogin:
                         redirect_target_host = str(parsed_next.hostname or "").lower()
                         break
                     page_url = next_url
-                # Best-effort fallback when RotateCookies POST returned 200 without
-                # exposing COOKIELIST; skipped when a DBSC warning was already emitted.
-                if (
-                    not dbsc_warning
-                    and rotate_status.get("status_code") == 200
-                    and not rotate_status.get("checked_rotation")
-                ):
-                    after_rotate_values = _extract_google_cookie_values(
-                        working_jar, _ROTATE_MONITORED_COOKIE_NAMES
-                    )
-                    (
-                        rotated_sidcc,
-                        unchanged_psidts,
-                        cleared_psidts,
-                    ) = _find_unrotated_psidts_with_sidcc_change(
-                        before_rotate_values, after_rotate_values
-                    )
-                    if rotated_sidcc:
-                        dbsc_warning = _format_unrotated_psidts_warning(
-                            rotated_sidcc, unchanged_psidts, cleared_psidts
-                        )
-                        debug_logger.log_warning(f"[PROTOCOL_LOGIN] {dbsc_warning}")
                 refreshed_cookies = working_jar.export_storage()
             response_host = redirect_target_host or str(
                 urlparse(str(response.url)).hostname or ""

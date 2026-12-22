@@ -548,6 +548,26 @@ def extract_session_token_from_cookie_payload(
     return ""
 
 
+def _is_expired_cookie(cookie: Any, now: Optional[float] = None) -> bool:
+    current_time = time.time() if now is None else now
+    if isinstance(cookie, Cookie):
+        return cookie.is_expired(current_time)
+    if isinstance(cookie, Mapping):
+        expires = cookie.get("expirationDate")
+        if expires in (None, ""):
+            expires = cookie.get("expires")
+    else:
+        expires = getattr(cookie, "expirationDate", None)
+        if expires in (None, ""):
+            expires = getattr(cookie, "expires", None)
+    if expires in (None, "", 0, -1):
+        return False
+    try:
+        return float(expires) <= current_time
+    except (TypeError, ValueError):
+        return False
+
+
 def _collect_dbsc_cookies(
     raw_cookie: Any, found: Dict[str, set[str]], seen_containers: set[int]
 ) -> None:
@@ -565,7 +585,7 @@ def _collect_dbsc_cookies(
 
     if isinstance(raw_cookie, CookieJar):
         for cookie in raw_cookie:
-            if is_partitioned_cookie(cookie):
+            if is_partitioned_cookie(cookie) or _is_expired_cookie(cookie):
                 continue
             name = str(getattr(cookie, "name", "") or "").strip()
             value = str(getattr(cookie, "value", "") or "").strip()
@@ -578,7 +598,7 @@ def _collect_dbsc_cookies(
             _collect_dbsc_cookies(raw_cookie["cookies"], found, seen_containers)
             return
         if {"name", "value"}.issubset(raw_cookie):
-            if is_partitioned_cookie(raw_cookie):
+            if is_partitioned_cookie(raw_cookie) or _is_expired_cookie(raw_cookie):
                 return
             name = str(raw_cookie.get("name") or "").strip()
             value = str(raw_cookie.get("value") or "").strip()
@@ -608,6 +628,8 @@ def _collect_dbsc_cookies(
                 _collect_dbsc_cookies(parsed, found, seen_containers)
                 return
         for cookie in parse_browser_cookie_payload(stripped):
+            if _is_expired_cookie(cookie):
+                continue
             name = str(cookie.get("name") or "").strip()
             value = str(cookie.get("value") or "").strip()
             if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
@@ -617,7 +639,7 @@ def _collect_dbsc_cookies(
     if isinstance(raw_cookie, Iterable):
         for item in raw_cookie:
             if isinstance(item, Mapping):
-                if is_partitioned_cookie(item):
+                if is_partitioned_cookie(item) or _is_expired_cookie(item):
                     continue
                 name = str(item.get("name") or "").strip()
                 value = str(item.get("value") or "").strip()
@@ -629,7 +651,7 @@ def _collect_dbsc_cookies(
                 name = item[0].strip()
                 value = str(item[1] or "").strip() if item[1] is not None else ""
             elif hasattr(item, "name"):
-                if is_partitioned_cookie(item):
+                if is_partitioned_cookie(item) or _is_expired_cookie(item):
                     continue
                 name = str(getattr(item, "name", "") or "").strip()
                 value = str(getattr(item, "value", "") or "").strip()

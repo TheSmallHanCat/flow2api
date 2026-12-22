@@ -35,6 +35,7 @@ class TokenManager:
         self._refresh_failure_streaks: dict[int, int] = {}
         self._refresh_failure_backoff_until: dict[int, float] = {}
         self._dbsc_warned_digests: Dict[int, str] = {}
+        self._dbsc_warned_heuristics: Dict[int, str] = {}
         self._protocol_refresher_task: Optional[asyncio.Task] = None
 
     async def _get_token_lock(
@@ -97,31 +98,64 @@ class TokenManager:
         context: str,
         token_id: Optional[int] = None,
         email: Optional[str] = None,
+        dbsc_warning: Optional[str] = None,
+        dbsc_cookies: Optional[List[str]] = None,
+        heuristic_checked: bool = False,
     ) -> List[str]:
-        dbsc_cookies = detect_dbsc_bound_session_cookies(cookies)
-        if not dbsc_cookies:
-            if token_id is not None:
-                self._dbsc_warned_digests.pop(int(token_id), None)
-            return []
-        if token_id is not None:
-            digest = build_dbsc_cookie_digest(cookies)
-            key = int(token_id)
-            if digest and self._dbsc_warned_digests.get(key) == digest:
-                return dbsc_cookies
-            if digest:
-                self._dbsc_warned_digests[key] = digest
+        detected = detect_dbsc_bound_session_cookies(cookies)
+        fallback_names = sorted(
+            {str(name).strip() for name in (dbsc_cookies or []) if str(name).strip()}
+        )
+        effective_dbsc = detected or fallback_names
+
         target_parts: List[str] = []
         if token_id is not None:
             target_parts.append(f"Token {token_id}")
         if email:
             target_parts.append(str(email).strip())
         target = f" ({', '.join(target_parts)})" if target_parts else ""
-        debug_logger.log_warning(
-            f"[{context}]{target}: 检测到 Google DBSC 设备绑定会话 Cookie ({', '.join(dbsc_cookies)})，"
-            "会话可能在约 2 小时后失效（RotateCookies 无法轮换 __Secure-1PSIDTS / __Secure-3PSIDTS）；"
-            "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
-        )
-        return dbsc_cookies
+
+        if effective_dbsc:
+            if token_id is not None:
+                key = int(token_id)
+                self._dbsc_warned_heuristics.pop(key, None)
+                digest = (
+                    build_dbsc_cookie_digest(cookies)
+                    if detected
+                    else hashlib.sha256(
+                        f"names:{','.join(effective_dbsc)}".encode("utf-8")
+                    ).hexdigest()
+                )
+                if digest and self._dbsc_warned_digests.get(key) == digest:
+                    return effective_dbsc
+                if digest:
+                    self._dbsc_warned_digests[key] = digest
+            debug_logger.log_warning(
+                f"[{context}]{target}: 检测到 Google DBSC 设备绑定会话 Cookie ({', '.join(effective_dbsc)})，"
+                "会话可能在约 2 小时后失效（RotateCookies 无法轮换 __Secure-1PSIDTS / __Secure-3PSIDTS）；"
+                "建议改用非 DBSC 浏览器会话（如 Linux Chromium 或容器有头浏览器）重新登录并导出 Cookie"
+            )
+            return effective_dbsc
+
+        if token_id is not None:
+            self._dbsc_warned_digests.pop(int(token_id), None)
+
+        warning_text = str(dbsc_warning or "").strip()
+        if warning_text:
+            if token_id is not None:
+                key = int(token_id)
+                warning_digest = hashlib.sha256(
+                    warning_text.encode("utf-8")
+                ).hexdigest()
+                if self._dbsc_warned_heuristics.get(key) == warning_digest:
+                    return []
+                self._dbsc_warned_heuristics[key] = warning_digest
+            debug_logger.log_warning(f"[{context}]{target}: {warning_text}")
+            return []
+
+        if heuristic_checked and token_id is not None:
+            self._dbsc_warned_heuristics.pop(int(token_id), None)
+        return []
 
     def _normalize_refresh_interval(self, value: Optional[int]) -> int:
         try:
@@ -399,6 +433,7 @@ class TokenManager:
         self._refresh_locks.pop(token_id, None)
         self._project_locks.pop(token_id, None)
         self._dbsc_warned_digests.pop(int(token_id), None)
+        self._dbsc_warned_heuristics.pop(int(token_id), None)
         self._clear_refresh_failure_backoff(token_id)
 
         if config.captcha_method == "personal" and project_ids:
@@ -469,6 +504,8 @@ class TokenManager:
             expires = result.get("expires")
             user_info = result.get("user", {})
             email = user_info.get("email", "") or str(login_account or "").strip()
+            detected_dbsc_warning: Optional[str] = None
+            detected_dbsc_cookies: Optional[List[str]] = None
             if not email and google_cookies:
                 # 新版 Flow 的会话接口不返回账号信息，直接从 Cookie 读取真实登录邮箱。
                 try:
@@ -478,6 +515,8 @@ class TokenManager:
                     email = identity["email"]
                     google_cookies = identity["google_cookies"]
                     st = identity["st"]
+                    detected_dbsc_warning = identity.get("dbsc_warning")
+                    detected_dbsc_cookies = identity.get("dbsc_cookies")
                 except Exception as e:
                     debug_logger.log_warning(
                         f"[ADD_TOKEN] 自动获取账号邮箱失败，使用占位邮箱: {e}"
@@ -618,6 +657,9 @@ class TokenManager:
             context="ADD_TOKEN",
             token_id=token_id,
             email=email,
+            dbsc_warning=detected_dbsc_warning,
+            dbsc_cookies=detected_dbsc_cookies,
+            heuristic_checked=True,
         )
         return token
 
@@ -763,6 +805,7 @@ class TokenManager:
                     context="UPDATE_TOKEN",
                     token_id=token_id,
                     email=update_fields.get("email") or (token.email if token else None),
+                    heuristic_checked=True,
                 )
 
     # ========== AT自动刷新逻辑 (核心) ==========
@@ -1141,7 +1184,7 @@ class TokenManager:
         self,
         google_cookies: str,
         proxy_url: Optional[str] = None,
-    ) -> Dict[str, str]:
+    ) -> Dict[str, Any]:
         """Read the Flow login email bound to a Google/Flow Cookie jar.
 
         Returns the refreshed Cookie storage and the derived session identifier so
@@ -1163,7 +1206,7 @@ class TokenManager:
                 except Exception:
                     normalized_proxy = ""
         result = await protocol_loginer.login(
-            cookies, proxy=normalized_proxy or None
+            cookies, proxy=normalized_proxy or None, emit_dbsc_warning=False
         )
         if not result.get("success"):
             raise ValueError(
@@ -1179,11 +1222,16 @@ class TokenManager:
                 refreshed_cookies.encode("utf-8")
             ).hexdigest()[:32]
             session_token = f"frontend-{digest}"
-        return {
+        identity: Dict[str, Any] = {
             "email": email,
             "google_cookies": refreshed_cookies,
             "st": session_token,
         }
+        if result.get("dbsc_cookies"):
+            identity["dbsc_cookies"] = result["dbsc_cookies"]
+        if result.get("dbsc_warning"):
+            identity["dbsc_warning"] = result["dbsc_warning"]
+        return identity
 
     async def persist_rotated_cookies(
         self, token: Optional[Token], original_cookies: Optional[str] = None
@@ -1349,6 +1397,9 @@ class TokenManager:
             context="COOKIE_REFRESH",
             token_id=token_id,
             email=observed_raw,
+            dbsc_warning=result.get("dbsc_warning"),
+            dbsc_cookies=result.get("dbsc_cookies"),
+            heuristic_checked=True,
         )
         return new_st
 
@@ -1381,7 +1432,9 @@ class TokenManager:
                 if proxy_manager is not None:
                     proxy_url = await proxy_manager.get_request_proxy_url()
             result = await protocol_loginer.login(
-                token.google_cookies, proxy=proxy_url or None,
+                token.google_cookies,
+                proxy=proxy_url or None,
+                emit_dbsc_warning=False,
             )
             if not result.get("success"):
                 raise RuntimeError(str(result.get("error") or "Flow Cookie 刷新失败"))
