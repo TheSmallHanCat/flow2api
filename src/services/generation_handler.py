@@ -49,6 +49,18 @@ MAX_TOKEN_FAILOVER_ATTEMPTS = 6
 # 而配额耗尽的账号会立即失败，不占用这部分额度
 MAX_RISK_FAILOVER_ATTEMPTS = 3
 
+QUOTA_EXHAUSTED_ERROR_MARKERS = (
+    "public_error_per_model_daily_quota_reached",
+    "per_model_daily_quota",
+    "daily_quota_reached",
+    "user_quota_reached",
+)
+PER_MODEL_DAILY_QUOTA_ERROR_MARKERS = (
+    "public_error_per_model_daily_quota_reached",
+    "per_model_daily_quota",
+    "daily_quota_reached",
+)
+
 
 # Model configuration
 MODEL_CONFIG = {
@@ -2138,6 +2150,8 @@ class GenerationHandler:
                     enforce_concurrency_filter=False,
                     track_pending=True,
                     exclude_token_ids=failed_token_ids,
+                    skip_quota_exhausted=True,
+                    allow_quota_probe=(token_attempt == 0),
                 )
             else:
                 token = await self.load_balancer.select_token(
@@ -2149,6 +2163,8 @@ class GenerationHandler:
                     track_pending=True,
                     exclude_token_ids=failed_token_ids,
                     preferred_token_id=extend_origin[0] if extend_origin else None,
+                    skip_quota_exhausted=True,
+                    allow_quota_probe=(token_attempt == 0),
                 )
             perf_trace["token_select_ms"] = int(
                 (time.time() - token_select_started_at) * 1000
@@ -2406,9 +2422,13 @@ class GenerationHandler:
 
                 # 重置错误计数 (请求成功时清空连续错误计数)
                 await self.token_manager.record_success(token.id)
-                self.load_balancer.clear_quota_cooldown(
-                    token.id, "video" if is_video else "image"
-                )
+                success_scope = "video" if is_video else "image"
+                if hasattr(self.load_balancer, "clear_token_quota_exhausted"):
+                    self.load_balancer.clear_token_quota_exhausted(
+                        token.id, success_scope, model=model
+                    )
+                elif hasattr(self.load_balancer, "clear_quota_cooldown"):
+                    self.load_balancer.clear_quota_cooldown(token.id, success_scope)
 
                 debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
 
@@ -2507,11 +2527,29 @@ class GenerationHandler:
                 ):
                     scope = "image" if generation_type != "video" else "video"
                     if is_quota_error:
-                        credits = await self._refresh_token_credits(token)
-                        self.load_balancer.mark_quota_cooldown(
-                            token.id, scope, credits=credits
+                        is_per_model_daily = self._is_per_model_daily_quota_error(e)
+                        if not getattr(e, "pre_upload_skip", False):
+                            if is_per_model_daily:
+                                if hasattr(
+                                    self.load_balancer, "mark_token_quota_exhausted"
+                                ):
+                                    self.load_balancer.mark_token_quota_exhausted(
+                                        token.id,
+                                        scope,
+                                        model=model,
+                                    )
+                                else:
+                                    self.load_balancer.mark_quota_cooldown(
+                                        token.id, scope, model=model
+                                    )
+                            else:
+                                credits = await self._refresh_token_credits(token)
+                                self.load_balancer.mark_quota_cooldown(
+                                    token.id, scope, credits=credits
+                                )
+                        failover_reason = (
+                            "每日模型限额" if is_per_model_daily else "配额耗尽"
                         )
-                        failover_reason = "配额耗尽"
                         failover_notice = "当前账号配额已用尽，正在切换其他账号重试...\n"
                     else:
                         risk_failures += 1
@@ -2578,6 +2616,16 @@ class GenerationHandler:
                         await self.token_manager.persist_rotated_cookies(token)
                     except Exception:
                         pass
+                if (
+                    token is not None
+                    and self.load_balancer
+                    and hasattr(self.load_balancer, "release_quota_probe")
+                ):
+                    self.load_balancer.release_quota_probe(
+                        token.id,
+                        scope="video" if generation_type == "video" else "image",
+                        model=model,
+                    )
                 if pending_token_state.get("active") and token and self.load_balancer:
                     await self.load_balancer.release_pending(
                         token.id,
@@ -2598,8 +2646,46 @@ class GenerationHandler:
 
     @staticmethod
     def _is_quota_exhausted_error(error: Exception) -> bool:
-        """账号配额耗尽：换一个账号通常可以成功。"""
-        return "public_error_user_quota_reached" in str(error or "").lower()
+        """账号配额或单模型每日配额耗尽：换一个账号通常可以成功。"""
+        text = str(error or "").lower()
+        return any(marker in text for marker in QUOTA_EXHAUSTED_ERROR_MARKERS)
+
+    @staticmethod
+    def _is_per_model_daily_quota_error(error: Exception) -> bool:
+        """判断是否为按模型隔离的每日配额耗尽错误。"""
+        text = str(error or "").lower()
+        return any(marker in text for marker in PER_MODEL_DAILY_QUOTA_ERROR_MARKERS)
+
+    def _raise_if_token_quota_exhausted_before_upload(
+        self,
+        token,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+    ) -> None:
+        """参考图/视频上传前快速检查：若该账号已进入配额冷却，跳过昂贵上传并立即触发换号。"""
+        lb = getattr(self, "load_balancer", None)
+        if lb is None or not hasattr(lb, "is_token_quota_exhausted"):
+            return
+        if (
+            hasattr(lb, "is_quota_probe_active")
+            and lb.is_quota_probe_active(token.id, scope, model=model) is True
+        ):
+            return
+        if (
+            lb.is_token_quota_exhausted(
+                token.id,
+                scope,
+                model=model,
+                credits=getattr(token, "credits", None),
+            )
+            is True
+        ):
+            skip_err = RuntimeError(
+                "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
+            )
+            skip_err.pre_upload_skip = True
+            raise skip_err
 
     async def _refresh_token_credits(self, token) -> Optional[int]:
         """配额耗尽后刷新并落库余额，作为冷却解除的基准；失败时退回已知余额。"""
@@ -2657,7 +2743,7 @@ class GenerationHandler:
             "recaptcha 验证失败",
             "recaptcha 错误",
             "public_error_unusual_activity",
-            "public_error_user_quota_reached",
+            *QUOTA_EXHAUSTED_ERROR_MARKERS,
             "too much traffic",
             "error_no_slot_available",
             "打码服务资源不足",
@@ -2733,6 +2819,18 @@ class GenerationHandler:
             upload_started_at = time.time()
             image_inputs = []
             if images and len(images) > 0:
+                self._raise_if_token_quota_exhausted_before_upload(
+                    token,
+                    "image",
+                    model=(
+                        (
+                            perf_trace.get("model")
+                            if isinstance(perf_trace, dict)
+                            else None
+                        )
+                        or model_config.get("model_name")
+                    ),
+                )
                 if stream:
                     yield self._create_stream_chunk(
                         f"上传 {len(images)} 张参考图片...\n"
@@ -3630,6 +3728,22 @@ class GenerationHandler:
             end_media_id = None
             reference_images = []
 
+            if (video_type == "omni" and source_videos) or (
+                video_type in {"i2v", "r2v", "omni"} and images
+            ):
+                self._raise_if_token_quota_exhausted_before_upload(
+                    token,
+                    "video",
+                    model=(
+                        (
+                            perf_trace.get("model")
+                            if isinstance(perf_trace, dict)
+                            else None
+                        )
+                        or model_config.get("model_key")
+                    ),
+                )
+
             # Omni video edit: 先上传源视频，参考图随后按 Omni 参考图流程上传
             source_video: Optional[Dict[str, Any]] = None
             if video_type == "omni" and source_videos:
@@ -3898,7 +4012,17 @@ class GenerationHandler:
                 await self.token_manager.record_usage(token.id, is_video=True)
                 await self.token_manager.record_success(token.id)
                 if getattr(self, "load_balancer", None):
-                    self.load_balancer.clear_quota_cooldown(token.id, "video")
+                    video_model = (
+                        perf_trace.get("model")
+                        if isinstance(perf_trace, dict)
+                        else None
+                    ) or model_config.get("model_key")
+                    if hasattr(self.load_balancer, "clear_token_quota_exhausted"):
+                        self.load_balancer.clear_token_quota_exhausted(
+                            token.id, "video", model=video_model
+                        )
+                    elif hasattr(self.load_balancer, "clear_quota_cooldown"):
+                        self.load_balancer.clear_quota_cooldown(token.id, "video")
                 if self.proxy_manager and hasattr(
                     self.proxy_manager,
                     "record_attempt_success",
