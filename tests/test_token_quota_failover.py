@@ -117,7 +117,8 @@ class TokenQuotaFailoverTests(unittest.IsolatedAsyncioTestCase):
         handler, attempted = _build_handler([_token(1), _token(2)], set())
         manager = handler.token_manager
         manager.resolve_or_create_project = AsyncMock()
-        with patch.dict(_VIDEO_MEDIA_ORIGINS, {"clip": (1, "original")}):
+        handler.db = SimpleNamespace(get_video_media_origin=AsyncMock(return_value=(1, "original")))
+        with patch.dict(_VIDEO_MEDIA_ORIGINS, clear=True):
             for project_id, owner in (("other", 1), ("original", 2)):
                 manager.find_generation_project = AsyncMock(
                     return_value=SimpleNamespace(project_id=project_id, token_id=owner)
