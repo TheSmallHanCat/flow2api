@@ -426,6 +426,29 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         )
         handler.flow_client.upsample_image.assert_not_awaited()
 
+    async def test_accepted_image_without_media_does_not_trigger_2k_fallback(self):
+        handler = self._make_handler(PAYGATE_TIER_ONE)
+        client = FlowClient(None)
+        client._frontend_cookie = AsyncMock(return_value="dummy")
+        client._resolve_flow_frontend_cookie_storage = AsyncMock(return_value="dummy")
+        client._get_recaptcha_token = AsyncMock(return_value=("dummy", None))
+        client._notify_browser_captcha_request_finished = AsyncMock()
+        client._current_rpc = AsyncMock(return_value=[[]])
+        handler.flow_client.generate_image.side_effect = client.generate_image
+
+        chunks = [
+            chunk
+            async for chunk in handler.handle_generation(
+                "gemini-3.1-flash-image-landscape-2k", "a mountain", stream=False
+            )
+        ]
+
+        self.assertIn("no downloadable media", json.loads(chunks[-1])["error"]["message"])
+        client._current_rpc.assert_awaited_once()
+        self.assertEqual(client._current_rpc.await_args.kwargs["rpc_id"], "ogiZ0b")
+        handler.flow_client.upsample_image.assert_not_awaited()
+        handler.token_manager.record_error.assert_not_awaited()
+
     async def test_plus_tier_falls_back_to_sprcad_2k_when_native_2k_fails(self):
         handler = self._make_handler(PAYGATE_TIER_ONE)
         handler.flow_client.generate_image = AsyncMock(
