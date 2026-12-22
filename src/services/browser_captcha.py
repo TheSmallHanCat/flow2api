@@ -528,13 +528,56 @@ class TokenBrowser:
         self._last_harvest_session_id: Optional[str] = None
         self._refresh_browser_profile()
 
+    @staticmethod
+    def _parse_viewport_bounds(raw: Optional[str]) -> Optional[Tuple[int, int]]:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        match = re.match(r"^(\d+)\s*[xX,]\s*(\d+)(?:\s*[xX]\s*\d+)?$", text)
+        if not match:
+            return None
+        width = int(match.group(1))
+        height = int(match.group(2))
+        if width < 640 or height < 480:
+            return None
+        return width, height
+
+    @classmethod
+    def _resolve_max_viewport_bounds(cls) -> Optional[Tuple[int, int]]:
+        explicit_raw = os.environ.get("FLOW2API_BROWSER_MAX_VIEWPORT")
+        if explicit_raw is not None:
+            normalized = explicit_raw.strip().lower()
+            if normalized in {"", "none", "0", "off", "false", "unlimited"}:
+                return None
+            return cls._parse_viewport_bounds(explicit_raw)
+        if not bool(getattr(config, "browser_headless", False)):
+            xvfb_raw = os.environ.get("XVFB_SCREEN")
+            if xvfb_raw:
+                return cls._parse_viewport_bounds(xvfb_raw)
+        return None
+
+    @classmethod
+    def _resolve_candidate_resolutions(cls) -> List[Tuple[int, int]]:
+        bounds = cls._resolve_max_viewport_bounds()
+        if not bounds:
+            return list(cls.RESOLUTIONS)
+        max_w, max_h = bounds
+        fitted = [
+            (w, h)
+            for (w, h) in cls.RESOLUTIONS
+            if w <= max_w and h <= max_h
+        ]
+        if fitted:
+            return fitted
+        return [(max_w, max_h)]
+
     def _refresh_browser_profile(self):
         """Refresh the in-memory browser fingerprint profile."""
-        base_w, base_h = random.choice(self.RESOLUTIONS)
+        base_w, base_h = random.choice(self._resolve_candidate_resolutions())
         self._profile_user_agent = random.choice(self.UA_LIST)
         self._profile_viewport = {
             "width": base_w,
-            "height": base_h - random.randint(0, 80),
+            "height": max(min(600, base_h), base_h - random.randint(0, 80)),
         }
         self._profile_env_seed = hashlib.sha256(
             f"{self.token_id}:{time.time_ns()}:{uuid.uuid4().hex}".encode("utf-8")
