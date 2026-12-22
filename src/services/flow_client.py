@@ -1848,6 +1848,7 @@ class _FlowClientBase(FlowFrontendMixin):
         token_image_concurrency: Optional[int] = None,
         progress_callback: Optional[Callable[[str, int], Awaitable[None]]] = None,
         google_cookies: Optional[str] = None,
+        image_count: int = 1,
     ) -> tuple[dict, str, Dict[str, Any]]:
         """生成图片(同步返回)
 
@@ -1969,21 +1970,25 @@ class _FlowClientBase(FlowFrontendMixin):
                 "tool": "PINHOLE",
             }
 
+            count = self._normalize_image_count(image_count)
             # 新版图片接口使用结构化提示词 + new media 开关
-            request_data = {
-                "clientContext": client_context,
-                "seed": random.randint(1, 999999),
-                "imageModelName": model_name,
-                "imageAspectRatio": aspect_ratio,
-                "structuredPrompt": {"parts": [{"text": prompt}]},
-                "imageInputs": image_inputs or [],
-            }
+            requests_payload = [
+                {
+                    "clientContext": client_context,
+                    "seed": random.randint(1, 999999),
+                    "imageModelName": model_name,
+                    "imageAspectRatio": aspect_ratio,
+                    "structuredPrompt": {"parts": [{"text": prompt}]},
+                    "imageInputs": image_inputs or [],
+                }
+                for _ in range(count)
+            ]
 
             json_data = {
                 "clientContext": client_context,
                 "mediaGenerationContext": {"batchId": str(uuid.uuid4())},
                 "useNewMedia": True,
-                "requests": [request_data],
+                "requests": requests_payload,
             }
 
             try:
@@ -1997,6 +2002,7 @@ class _FlowClientBase(FlowFrontendMixin):
                             aspect_ratio=aspect_ratio,
                             recaptcha_token=recaptcha_token,
                             session_id=str(uuid.uuid4()).upper(),
+                            image_count=count,
                         ),
                         cookie_header="",
                         timeout=max(config.flow_image_request_timeout, 90),

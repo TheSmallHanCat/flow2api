@@ -743,6 +743,13 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
     project_id = None
     project_name = None
 
+    def _parse_image_count(raw: Any) -> Optional[int]:
+        if raw is None:
+            return None
+        if type(raw) is not int or not 1 <= raw <= 4:
+            raise ValueError("Image count must be an integer from 1 to 4")
+        return raw
+
     for cfg in (gen_config, gen_config_raw):
         if cfg is None:
             continue
@@ -772,6 +779,27 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
             raw_pname = _read_value(cfg, "projectName", "project_name")
             if raw_pname:
                 project_name = str(raw_pname).strip()
+
+    # Candidate counts select independent responses. Image counts select parts
+    # within one response. OpenAI n takes precedence over forwarded extensions.
+    configs = (gen_config, gen_config_raw, extra_top)
+    image_count = _parse_image_count(getattr(request, "n", None))
+    for cfg in configs:
+        if image_count is None:
+            image_count = _parse_image_count(
+                _read_value(cfg, "candidateCount", "candidate_count")
+            )
+    separate_image_choices = image_count is not None and image_count > 1
+    for cfg in configs:
+        if image_count is None:
+            image_cfg = (
+                cfg if cfg is extra_top else _read_value(cfg, "imageConfig", "image_config")
+            )
+            image_count = _parse_image_count(
+                _read_value(
+                    image_cfg, "numberOfImages", "number_of_images", "imageCount", "image_count", "count"
+                )
+            )
 
     if not thinking_level:
         raw_thinking = extra_top.get("thinkingLevel") or extra_top.get("thinking_level")
@@ -804,6 +832,8 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
         "thinking_level": thinking_level,
         "segment_edits": segment_edits,
         "response_mime_type": response_mime_type,
+        "image_count": image_count,
+        "separate_image_choices": separate_image_choices,
         "project_id": project_id,
         "project_name": project_name,
     }

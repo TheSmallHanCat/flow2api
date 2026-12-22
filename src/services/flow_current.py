@@ -402,6 +402,7 @@ class CurrentFlowClientMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
+        image_count: int = 1,
     ) -> tuple[dict, str, Dict[str, Any]]:
         # Older internal callers may still use the retired Nano Banana 2 key.
         # Update it before submission; never retry an unavailable current model
@@ -458,6 +459,7 @@ class CurrentFlowClientMixin:
                         thinking_level=thinking_level,
                         segment_edits=segment_edits,
                         image_resolution=image_resolution,
+                        image_count=image_count,
                     ),
                     google_cookies=google_cookies,
                     token_id=token_id,
