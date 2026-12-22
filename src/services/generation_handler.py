@@ -1173,6 +1173,8 @@ def _apply_current_flow_model_catalog():
         display_name: str,
         *,
         is_listed: bool,
+        thinking_level: Optional[str] = None,
+        native_2k: bool = False,
     ) -> None:
         for aspect_suffix, aspect_enum in IMAGE_ASPECT_CONFIGS:
             for size_suffix, upsample_enum in IMAGE_SIZE_CONFIGS:
@@ -1185,6 +1187,10 @@ def _apply_current_flow_model_catalog():
                 }
                 if upsample_enum:
                     entry["upsample"] = upsample_enum
+                if thinking_level is not None:
+                    entry["thinking_level"] = thinking_level
+                if native_2k:
+                    entry["native_2k"] = True
                 MODEL_CONFIG[f"{prefix}-{aspect_suffix}{size_suffix}"] = entry
 
     _register_image_family(
@@ -1207,21 +1213,27 @@ def _apply_current_flow_model_catalog():
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-low",
-        "BELUGA_THINKING_LOW",
-        "Nano Banana 2.1 Thinking (Low)",
+        "BELUGA_THINKING_MED",
+        "Nano Banana 3 Thinking (Low)",
         is_listed=False,
+        thinking_level="low",
+        native_2k=True,
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-medium",
         "BELUGA_THINKING_MED",
-        "Nano Banana 2.1 Thinking (Medium)",
+        "Nano Banana 3 Thinking (Medium)",
         is_listed=False,
+        thinking_level="medium",
+        native_2k=True,
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-high",
-        "BELUGA_THINKING_HIGH",
-        "Nano Banana 2.1 Thinking (High)",
+        "BELUGA_THINKING_MED",
+        "Nano Banana 3 Thinking (High)",
         is_listed=False,
+        thinking_level="high",
+        native_2k=True,
     )
 
     register(
@@ -1230,6 +1242,8 @@ def _apply_current_flow_model_catalog():
             "type": "image",
             "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            "thinking_level": "medium",
+            "native_2k": True,
         },
         "Nano Banana 3",
         listed=True,
@@ -2725,13 +2739,19 @@ class GenerationHandler:
             upsample_resolution = model_config.get("upsample")
             use_native_2k = (
                 upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K"
+                and bool(model_config.get("native_2k"))
                 and get_paygate_tier_rank(normalized_tier)
                 >= get_paygate_tier_rank(PAYGATE_TIER_ONE)
                 and not segment_edits
             )
             extra_gen_kwargs: Dict[str, Any] = {}
-            if thinking_level is not None:
-                extra_gen_kwargs["thinking_level"] = thinking_level
+            effective_thinking_level = (
+                thinking_level
+                if thinking_level is not None
+                else model_config.get("thinking_level")
+            )
+            if effective_thinking_level is not None:
+                extra_gen_kwargs["thinking_level"] = effective_thinking_level
             if segment_edits is not None:
                 extra_gen_kwargs["segment_edits"] = segment_edits
             normalized_image_count = 1
