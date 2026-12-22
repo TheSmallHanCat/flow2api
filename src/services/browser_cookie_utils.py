@@ -104,6 +104,13 @@ def _normalize_same_site(value: Any) -> Optional[str]:
     return None
 
 
+def _is_secure_cookie_for_samesite_none(cookie: Mapping[str, Any]) -> bool:
+    """Return True when Chromium/RFC 6265bis accepts SameSite=None on this cookie."""
+    if "secure" in cookie and cookie.get("secure") is not None:
+        return bool(cookie.get("secure"))
+    return str(cookie.get("url") or "").strip().lower().startswith("https://")
+
+
 def is_partitioned_cookie(cookie: Any) -> bool:
     """Detect browser partition scope that an ordinary Cookie jar cannot retain."""
     keys = ("partitionKey", "partition_key")
@@ -166,6 +173,15 @@ def _build_cookie_from_mapping(
         cookie["path"] = "/"
         origin = urlparse(cookie.get("url") or (f"https://{domain.lstrip('.')}/" if domain else default_url))
         cookie["url"] = f"https://{origin.netloc}/" if origin.netloc else default_url
+    # Chromium / RFC 6265bis silently drops any cookie with SameSite=None unless
+    # Secure=True (or an https:// url with no explicit secure=False). Browser
+    # exporters often emit sameSite="None"/"no_restriction" on non-secure Google
+    # session cookies (SID, HSID, APISID, SIDCC); strip invalid SameSite=None so
+    # Playwright/CDP stores the cookie instead of silently discarding auth state.
+    if cookie.get("sameSite") == "None" and not _is_secure_cookie_for_samesite_none(
+        cookie
+    ):
+        cookie.pop("sameSite", None)
     return cookie
 
 
