@@ -655,18 +655,30 @@ def test_extension_language_preserves_settings_and_translates_status(browser_pag
     assert page.locator("#routeKey").input_value() == "保存"
 
 
-def test_upscaled_video_models_keep_reference_uploads(browser_page):
+@pytest.fixture
+def upsample_page(browser_page):
     page, base = browser_page
-    open_page(page, base + "/test")
-    image = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNekAAAAASUVORK5CYII="
-    )
-    for model, limit in [
+    cases = [
         ("veo_3_1_i2v_s_4k", "(1-2 images)"),
         ("veo_3_1_i2v_s_1080p", "(1-2 images)"),
         ("veo_3_1_r2v_fast_landscape_ultra_4k", "(0-3 images)"),
         ("veo_3_1_r2v_fast_landscape_ultra_1080p", "(0-3 images)"),
-    ]:
+    ]
+    page.route("**/v1/models", lambda route: route.fulfill(json={
+        "data": [{"id": model} for model, _ in cases]
+    }))
+    open_page(page, base + "/test")
+    page.locator("#apiKey").fill("local-only")
+    page.locator("#apiKey").press("Tab")
+    return page, cases
+
+
+def test_upscaled_video_models_keep_reference_uploads(upsample_page):
+    page, cases = upsample_page
+    image = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNekAAAAASUVORK5CYII="
+    )
+    for model, limit in cases:
         page.locator(f'.model-item[data-model="{model}"]').click()
         playwright_api.expect(page.locator("#imageUploadGroup")).to_be_visible()
         playwright_api.expect(page.locator("#imageLimit")).to_have_text(limit)
@@ -676,9 +688,8 @@ def test_upscaled_video_models_keep_reference_uploads(browser_page):
         playwright_api.expect(page.locator(".image-preview-item")).to_have_count(1)
 
 
-def test_upsample_heading_keeps_both_translations(browser_page):
-    page, base = browser_page
-    open_page(page, base + "/test")
+def test_upsample_heading_keeps_both_translations(upsample_page):
+    page, _ = upsample_page
     heading = page.locator('.section-title[data-category="视频放大 (Upsample)"]')
     playwright_api.expect(heading).to_contain_text("Video upscaling (Upsample)")
     page.locator("[data-language-select]").select_option("zh-CN")
@@ -807,10 +818,46 @@ def test_model_tester_displays_all_published_models(browser_page):
         ),
     )
     open_page(page, base + "/test")
-    page.locator("#apiKey").fill("local-test-key")
-    page.locator("#apiKey").press("Tab")
     items = page.locator(".model-item")
+    expected_ids = sorted(model["id"] for model in models)
     playwright_api.expect(items).to_have_count(len(models))
-    assert sorted(
-        items.evaluate_all("items => items.map(item => item.dataset.model)")
-    ) == sorted(model["id"] for model in models)
+    assert sorted(items.evaluate_all("items => items.map(item => item.dataset.model)")) == expected_ids
+    page.locator("#apiKey").fill("local-test-key")
+    with page.expect_response("**/v1/models"):
+        page.locator("#apiKey").press("Tab")
+    page.wait_for_load_state("networkidle")
+    assert sorted(items.evaluate_all("items => items.map(item => item.dataset.model)")) == expected_ids
+
+
+def test_flow_tool_fallback_accepts_an_image_without_prompt(browser_page):
+    page, base = browser_page
+    requests = []
+
+    def generate(route):
+        requests.append(route.request.post_data_json)
+        route.fulfill(content_type="text/event-stream", body="data: [DONE]\n\n")
+
+    page.route("**/v1/models", lambda route: route.fulfill(status=503))
+    page.route("**/v1/chat/completions", generate)
+    open_page(page, base + "/test")
+    page.locator("#apiKey").fill("local-only")
+    with page.expect_response("**/v1/models"):
+        page.locator("#apiKey").press("Tab")
+    page.wait_for_load_state("networkidle")
+    for name in ("gemini-flow-layers", "gemini-flow-segments"):
+        page.locator(f'.model-item[data-model="{name}"]').click(timeout=3000)
+        playwright_api.expect(page.locator("#imageUploadGroup")).to_be_visible()
+        page.locator("#promptInput").fill("")
+        page.locator("#imageFileInput").set_input_files({
+            "name": "source.png", "mimeType": "image/png",
+            "buffer": base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNekAAAAASUVORK5CYII="
+            ),
+        })
+        playwright_api.expect(page.locator(".image-preview-item")).to_have_count(1)
+        with page.expect_response("**/v1/chat/completions", timeout=3000):
+            page.locator("#btnGenerate").click()
+        playwright_api.expect(page.locator("#btnGenerate")).to_be_enabled()
+        assert requests[-1]["model"] == name
+        assert requests[-1]["messages"][0]["content"][-1]["type"] == "image_url"
+    assert len(requests) == 2

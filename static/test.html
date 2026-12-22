@@ -189,11 +189,12 @@ function normalizeModelId(modelId) {
 // Model family determines reference inputs independently of output resolution.
 function getModelFamily(modelId) {
   const norm = normalizeModelId(modelId);
-  if (norm.includes("image")) return "image";
+  if (norm.startsWith("gemini-flow-")) return "tool";
+  if (norm.includes("image") || norm.startsWith("nano-banana-")) return "image";
   if (norm.includes("i2v") || norm.includes("interpolation")) return "i2v";
   if (norm.includes("r2v")) return "r2v";
-  if (norm.includes("omni") || norm.includes("abra")) return "omni";
   if (norm.includes("extend")) return "extend";
+  if (norm.includes("omni") || norm.includes("abra")) return "omni";
   return "t2v";
 }
 
@@ -206,107 +207,30 @@ function classifyModel(modelId) {
 
 // Model categories for sidebar
 const MODEL_CATEGORIES = {
+  "Flow 图像工具": { filter: m => getModelFamily(m) === "tool" },
+  "Nano Banana 3 图片": { filter: m => normalizeModelId(m) === "nano-banana-3" || normalizeModelId(m).startsWith("nano-banana-3-") },
   "Gemini 3.1 Flash 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-image") },
   "Nano Banana 2 Lite 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-lite-image") },
   "Gemini 3.0 Pro 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.0-pro-image") },
   "Veo 3.1 文生视频 (T2V)": { filter: m => classifyModel(m) === "t2v" },
   "Veo 3.1 图生视频 (I2V)": { filter: m => classifyModel(m) === "i2v" },
   "Veo 3.1 多图视频 (R2V)": { filter: m => classifyModel(m) === "r2v" },
-  "Omni 1.1 Flash 视频": { filter: m => classifyModel(m) === "omni" },
+  "Omni 1.2 Flash 视频": { filter: m => classifyModel(m) === "omni" },
   "视频续写 (Extend)": { filter: m => classifyModel(m) === "extend" },
   "视频放大 (Upsample)": { filter: m => classifyModel(m) === "upsample" },
 };
 
 const FALLBACK_MODELS = {
-  "gemini-3.1-flash-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
-  "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
-  "gemini-3.0-pro-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k",
-  "veo_3_1_t2v_fast": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_fast_4s": "Video generation (alias) - 4s, supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_fast_landscape_4s": "Video generation - fast 4s landscape",
-  "veo_3_1_t2v_fast_6s": "Video generation (alias) - 6s, supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_fast_landscape_6s": "Video generation - fast 6s landscape",
-  "veo_3_1_t2v_fast_8s": "Video generation (alias) - 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_fast_landscape_8s": "Video generation - fast 8s landscape",
-  "veo_3_1_t2v_fast_ultra": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_fast_ultra_relaxed": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_4s": "Video generation (alias) - 4s, supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_landscape_4s": "Video generation - quality 4s landscape",
-  "veo_3_1_t2v_6s": "Video generation (alias) - 6s, supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_landscape_6s": "Video generation - quality 6s landscape",
-  "veo_3_1_t2v_8s": "Video generation (alias) - 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_t2v_landscape_8s": "Video generation - quality 8s landscape",
-  "veo_3_1_t2v_4k": "Video upsample alias - generate then upscale to 4K",
-  "veo_3_1_t2v_landscape_4k": "Video upsample alias - generate landscape then upscale to 4K",
-  "veo_3_1_t2v_1080p": "Video upsample alias - generate then upscale to 1080P",
-  "veo_3_1_t2v_landscape_1080p": "Video upsample alias - generate landscape then upscale to 1080P",
-  "veo_3_1_t2v_4s_4k": "Video upsample alias - generate 4s then upscale to 4K",
-  "veo_3_1_t2v_landscape_4s_4k": "Video upsample alias - generate 4s landscape then upscale to 4K",
-  "veo_3_1_t2v_4s_1080p": "Video upsample alias - generate 4s then upscale to 1080P",
-  "veo_3_1_t2v_landscape_4s_1080p": "Video upsample alias - generate 4s landscape then upscale to 1080P",
-  "veo_3_1_t2v_6s_4k": "Video upsample alias - generate 6s then upscale to 4K",
-  "veo_3_1_t2v_landscape_6s_4k": "Video upsample alias - generate 6s landscape then upscale to 4K",
-  "veo_3_1_t2v_6s_1080p": "Video upsample alias - generate 6s then upscale to 1080P",
-  "veo_3_1_t2v_landscape_6s_1080p": "Video upsample alias - generate 6s landscape then upscale to 1080P",
-  "veo_3_1_t2v_8s_4k": "Video upsample alias - generate 8s then upscale to 4K",
-  "veo_3_1_t2v_landscape_8s_4k": "Video upsample alias - generate 8s landscape then upscale to 4K",
-  "veo_3_1_t2v_8s_1080p": "Video upsample alias - generate 8s then upscale to 1080P",
-  "veo_3_1_t2v_landscape_8s_1080p": "Video upsample alias - generate 8s landscape then upscale to 1080P",
-  "veo_3_1_t2v_lite_8s": "Video generation (alias) - lite 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_fast_fl": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_fast_4s_fl": "Video generation (alias) - 4s, supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_fast_landscape_4s_fl": "Video generation - fast 4s landscape",
-  "veo_3_1_i2v_s_fast_6s_fl": "Video generation (alias) - 6s, supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_fast_landscape_6s_fl": "Video generation - fast 6s landscape",
-  "veo_3_1_i2v_s_fast_8s_fl": "Video generation (alias) - 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_fast_landscape_8s_fl": "Video generation - fast 8s landscape",
-  "veo_3_1_i2v_s_fast_ultra_fl": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_fast_ultra_relaxed": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_4s": "Video generation (alias) - 4s, supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_landscape_4s": "Video generation - quality 4s landscape",
-  "veo_3_1_i2v_s_6s": "Video generation (alias) - 6s, supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_landscape_6s": "Video generation - quality 6s landscape",
-  "veo_3_1_i2v_s_8s": "Video generation (alias) - 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_i2v_s_landscape_8s": "Video generation - quality 8s landscape",
-  "veo_3_1_i2v_s_4k": "Video upsample alias - generate then upscale to 4K",
-  "veo_3_1_i2v_s_landscape_4k": "Video upsample alias - generate landscape then upscale to 4K",
-  "veo_3_1_i2v_s_1080p": "Video upsample alias - generate then upscale to 1080P",
-  "veo_3_1_i2v_s_landscape_1080p": "Video upsample alias - generate landscape then upscale to 1080P",
-  "veo_3_1_i2v_s_4s_4k": "Video upsample alias - generate 4s then upscale to 4K",
-  "veo_3_1_i2v_s_landscape_4s_4k": "Video upsample alias - generate 4s landscape then upscale to 4K",
-  "veo_3_1_i2v_s_4s_1080p": "Video upsample alias - generate 4s then upscale to 1080P",
-  "veo_3_1_i2v_s_landscape_4s_1080p": "Video upsample alias - generate 4s landscape then upscale to 1080P",
-  "veo_3_1_i2v_s_6s_4k": "Video upsample alias - generate 6s then upscale to 4K",
-  "veo_3_1_i2v_s_landscape_6s_4k": "Video upsample alias - generate 6s landscape then upscale to 4K",
-  "veo_3_1_i2v_s_6s_1080p": "Video upsample alias - generate 6s then upscale to 1080P",
-  "veo_3_1_i2v_s_landscape_6s_1080p": "Video upsample alias - generate 6s landscape then upscale to 1080P",
-  "veo_3_1_i2v_s_8s_4k": "Video upsample alias - generate 8s then upscale to 4K",
-  "veo_3_1_i2v_s_landscape_8s_4k": "Video upsample alias - generate 8s landscape then upscale to 4K",
-  "veo_3_1_i2v_s_8s_1080p": "Video upsample alias - generate 8s then upscale to 1080P",
-  "veo_3_1_i2v_s_landscape_8s_1080p": "Video upsample alias - generate 8s landscape then upscale to 1080P",
-  "veo_3_1_i2v_lite_8s": "Video generation (alias) - lite 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_interpolation_lite_8s": "Video generation (alias) - interpolation lite 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_r2v_fast": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_r2v_fast_landscape": "Video generation - R2V fast landscape",
-  "veo_3_1_r2v_fast_8s": "Video generation (alias) - R2V fast 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_r2v_fast_landscape_8s": "Video generation - R2V fast 8s landscape",
-  "veo_3_1_r2v_fast_ultra": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_r2v_fast_landscape_ultra": "Video generation - R2V fast ultra landscape",
-  "veo_3_1_r2v_fast_ultra_8s": "Video generation (alias) - R2V fast ultra 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_r2v_fast_landscape_ultra_8s": "Video generation - R2V fast ultra 8s landscape",
-  "veo_3_1_r2v_fast_ultra_relaxed": "Video generation (alias) - supports landscape/portrait via generationConfig",
-  "veo_3_1_r2v_fast_landscape_ultra_relaxed": "Video generation - R2V fast ultra relaxed landscape",
-  "veo_3_1_r2v_fast_ultra_relaxed_8s": "Video generation (alias) - R2V fast ultra relaxed 8s, supports landscape/portrait via generationConfig",
-  "veo_3_1_r2v_fast_landscape_ultra_relaxed_8s": "Video generation - R2V fast ultra relaxed 8s landscape",
-  "veo_3_1_r2v_fast_landscape_ultra_4k": "Video upsample alias - generate R2V landscape then upscale to 4K",
-  "veo_3_1_r2v_fast_landscape_ultra_1080p": "Video upsample alias - generate R2V landscape then upscale to 1080P",
-  "omni-1.1-flash": "Video generation - Omni 1.1 Flash 8s landscape, optional reference images",
-  "omni-1.1-flash-4s-landscape": "Video generation - Omni 1.1 Flash 4s landscape",
-  "omni-1.1-flash-4s-portrait": "Video generation - Omni 1.1 Flash 4s portrait",
-  "omni-1.1-flash-8s-landscape": "Video generation - Omni 1.1 Flash 8s landscape",
-  "omni-1.1-flash-8s-portrait": "Video generation - Omni 1.1 Flash 8s portrait",
+  "nano-banana-3": "Nano Banana 3 (Thinking medium default)",
+  "gemini-3.1-flash-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
+  "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
+  "gemini-3.0-pro-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
+  "omni-1.2-flash": "Video generation - Omni 1.2 Flash (3-15s, 720p/360p, optional 0-3 reference images)",
+  "omni-1.2-flash-extend": "Video extend - Omni 1.2 Flash Extend (3-10s, 720p/360p)",
+  "veo-3.1-lite": "Video generation - Veo 3.1 Lite (T2V / I2V / R2V)",
+  "gemini-flow-svg": "Flow Layered SVG",
+  "gemini-flow-layers": "Flow Image to Layers",
+  "gemini-flow-segments": "Flow Object Segmentation",
 };
 
 let ALL_MODELS = {};
@@ -351,13 +275,18 @@ function renderSidebarFallback() {
 }
 
 function getModelType(modelId) {
-  return getModelFamily(modelId) === "image" ? "image" : "video";
+  return getModelMeta(modelId).type;
 }
 
 function getModelMeta(modelId) {
   // Determine supports_images, min/max from the model family
   const family = getModelFamily(modelId);
 
+  if (family === "tool") {
+    const requiresSource = normalizeModelId(modelId) !== "gemini-flow-svg";
+    return { type: "image", supportsImages: true, minImages: requiresSource ? 1 : 0,
+      maxImages: requiresSource ? 1 : 5, promptOptional: requiresSource };
+  }
   if (family === "image") return { type: "image", supportsImages: true, minImages: 0, maxImages: 5 };
   if (family === "i2v") return { type: "video", supportsImages: true, minImages: 1, maxImages: 2 };
   if (family === "r2v" || family === "omni") {
@@ -418,6 +347,12 @@ function renderSidebar() {
   }
 }
 
+function imageLimitText(meta) {
+  if (meta.promptOptional) return I18n.t("需要一张源图");
+  if (meta.type === "image") return I18n.t("可选，用于图生图");
+  return I18n.t("{0}-{1}张", {0: meta.minImages, 1: meta.maxImages});
+}
+
 function selectModel(modelId) {
   STATE.selectedModel = modelId;
   STATE.modelConfig = getModelMeta(modelId);
@@ -436,8 +371,9 @@ function selectModel(modelId) {
   const uploadGroup = document.getElementById("imageUploadGroup");
   const meta = STATE.modelConfig;
   if (meta.supportsImages) {
+    fileInput.multiple = meta.maxImages > 1;
     uploadGroup.style.display = "block";
-    const limitText = meta.type === "image" ? I18n.t("可选，用于图生图") : I18n.t("{0}-{1}张", {"0": (meta.minImages), "1": (meta.maxImages)});
+    const limitText = imageLimitText(meta);
     I18n.setRawText(document.getElementById("imageLimit"), `(${limitText})`);
   } else {
     uploadGroup.style.display = "none";
@@ -483,6 +419,7 @@ function handleFiles(files) {
 
     const reader = new FileReader();
     reader.onload = (e) => {
+      if (STATE.images.length >= maxImages) return;
       STATE.images.push(e.target.result);
       renderImagePreviews();
     };
@@ -518,7 +455,11 @@ async function generate() {
   const baseUrl = (document.getElementById("baseUrl").value || "").trim();
   const apiKey = (document.getElementById("apiKey").value || "").trim();
   const prompt = document.getElementById("promptInput").value.trim();
-  if (!prompt) { alert(I18n.t("请输入提示词")); return; }
+  if (!prompt && !STATE.modelConfig.promptOptional) { alert(I18n.t("请输入提示词")); return; }
+  if (STATE.modelConfig.promptOptional && !STATE.images.length) {
+    alert(I18n.t("请上传源图"));
+    return;
+  }
   if (!apiKey) { alert(I18n.t("请输入 API Key")); return; }
   if (!baseUrl) { alert(I18n.t("请输入服务地址")); return; }
   const videoMediaId = STATE.modelConfig.requiresVideoSource
@@ -705,7 +646,7 @@ window.addEventListener('languagechange', () => {
   const meta = STATE.modelConfig;
   I18n.setMessage(document.getElementById('selectedModelInfo'), ALL_MODELS[STATE.selectedModel] || '');
   if (meta.supportsImages) {
-    const limitText = meta.type === 'image' ? I18n.t('可选，用于图生图') : I18n.t('{0}-{1}张', {0: meta.minImages, 1: meta.maxImages});
+    const limitText = imageLimitText(meta);
     I18n.setRawText(document.getElementById('imageLimit'), `(${limitText})`);
   }
   I18n.setMessage(document.getElementById('btnGenerate'), STATE.generating ? I18n.t('⏳ 生成中...') : I18n.t(meta.type === 'image' ? '🎨 生成图片' : '🎬 生成视频'));
