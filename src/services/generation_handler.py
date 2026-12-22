@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import aclosing
 import json
 import math
 import re
@@ -2024,7 +2025,7 @@ class GenerationHandler:
         response_state["base_url"] = (base_url_override or "").strip().rstrip(
             "/"
         ) or None
-        request_log_state: Dict[str, Any] = {"id": None, "progress": 0}
+        request_log_state: Dict[str, Any] = {"id": None, "progress": 0, "finalized": False}
 
         # 防止并发链路复用到上一次请求的指纹上下文
         if hasattr(self.flow_client, "clear_request_fingerprint"):
@@ -2202,17 +2203,19 @@ class GenerationHandler:
                 yield self._create_error_response(error_msg, status_code=503)
                 return
 
+            selected_token_id = token.id
+            selected_token_ref = token
             debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
             pending_token_state["active"] = True
-            await self._update_request_log_progress(
-                request_log_state,
-                token_id=token.id,
-                status_text="token_selected",
-                progress=8,
-                response_extra={"token_email": token.email},
-            )
 
             try:
+                await self._update_request_log_progress(
+                    request_log_state,
+                    token_id=token.id,
+                    status_text="token_selected",
+                    progress=8,
+                    response_extra={"token_email": token.email},
+                )
                 # 3. 确保AT有效
                 debug_logger.log_info(f"[GENERATION] 检查Token AT有效性...")
                 if stream:
@@ -2303,77 +2306,92 @@ class GenerationHandler:
                 generation_pipeline_started_at = time.time()
                 if generation_type == "image":
                     debug_logger.log_info(f"[GENERATION] 开始图片生成流程...")
-                    async for chunk in self._handle_image_generation(
-                        token,
-                        project_id,
-                        model_config,
-                        prompt,
-                        images,
-                        stream,
-                        perf_trace=perf_trace,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                        request_log_state=request_log_state,
-                        pending_token_state=pending_token_state,
-                        thinking_level=thinking_level,
-                        segment_edits=segment_edits,
-                        image_count=image_count,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_image_generation(
+                            token,
+                            project_id,
+                            model_config,
+                            prompt,
+                            images,
+                            stream,
+                            perf_trace=perf_trace,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                            request_log_state=request_log_state,
+                            pending_token_state=pending_token_state,
+                            thinking_level=thinking_level,
+                            segment_edits=segment_edits,
+                            image_count=image_count,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "svg":
                     debug_logger.log_info(f"[GENERATION] 开始分层 SVG 生成流程...")
-                    async for chunk in self._handle_svg_generation(
-                        token,
-                        project_id,
-                        prompt,
-                        images,
-                        stream,
-                        aspect_ratio=aspect_ratio_override,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_svg_generation(
+                            token,
+                            project_id,
+                            prompt,
+                            images,
+                            stream,
+                            aspect_ratio=aspect_ratio_override,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "layers":
                     debug_logger.log_info(f"[GENERATION] 开始图像拆图层流程...")
-                    async for chunk in self._handle_layers_generation(
-                        token,
-                        project_id,
-                        prompt,
-                        images,
-                        stream,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_layers_generation(
+                            token,
+                            project_id,
+                            prompt,
+                            images,
+                            stream,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "segments":
                     debug_logger.log_info(f"[GENERATION] 开始图像对象分割流程...")
-                    async for chunk in self._handle_segments_generation(
-                        token,
-                        project_id,
-                        images,
-                        stream,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_segments_generation(
+                            token,
+                            project_id,
+                            images,
+                            stream,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 else:  # video
                     debug_logger.log_info(f"[GENERATION] 开始视频生成流程...")
-                    async for chunk in self._handle_video_generation(
-                        token,
-                        project_id,
-                        model_config,
-                        prompt,
-                        images,
-                        stream,
-                        perf_trace=perf_trace,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                        request_log_state=request_log_state,
-                        pending_token_state=pending_token_state,
-                        video_media_id=video_media_id,
-                        source_videos=source_videos,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self._handle_video_generation(
+                            token,
+                            project_id,
+                            model_config,
+                            prompt,
+                            images,
+                            stream,
+                            perf_trace=perf_trace,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                            request_log_state=request_log_state,
+                            pending_token_state=pending_token_state,
+                            video_media_id=video_media_id,
+                            source_videos=source_videos,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
                     (time.time() - generation_pipeline_started_at) * 1000
                 )
@@ -2412,6 +2430,7 @@ class GenerationHandler:
                     prompt_for_log = (
                         prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
                     )
+                    request_log_state["finalized"] = True
                     await self._log_request(
                         token.id if token else None,
                         request_operation,
@@ -2489,6 +2508,7 @@ class GenerationHandler:
                     f"video_slot_wait={video_perf.get('slot_wait_ms', 0)}ms"
                 )
 
+                request_log_state["finalized"] = True
                 await self._log_request(
                     token.id,
                     request_operation,
@@ -2501,30 +2521,32 @@ class GenerationHandler:
                     progress=100,
                 )
 
-            except asyncio.CancelledError:
-                error_msg = "生成已取消: 客户端连接已断开"
-                debug_logger.log_warning(f"[GENERATION] ⚠️ {error_msg}")
-                duration = time.time() - start_time
-                record_generation_result(
-                    generation_type or "unknown", "cancelled", duration
-                )
-                perf_trace["status"] = "failed"
-                perf_trace["total_ms"] = int(duration * 1000)
-                perf_trace["error"] = error_msg
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-                await self._log_request(
-                    token.id if token else None,
-                    request_operation if generation_type else "generate_unknown",
-                    request_payload if "request_payload" in locals() else {"model": model},
-                    {"error": error_msg, "performance": perf_trace},
-                    499,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="failed",
-                    progress=request_log_state.get("progress", 0),
-                )
+            except (asyncio.CancelledError, GeneratorExit):
+                if not request_log_state.get("finalized"):
+                    request_log_state["finalized"] = True
+                    error_msg = "生成已取消: 客户端连接已断开"
+                    debug_logger.log_warning(f"[GENERATION] ⚠️ {error_msg}")
+                    duration = time.time() - start_time
+                    record_generation_result(
+                        generation_type or "unknown", "cancelled", duration
+                    )
+                    perf_trace["status"] = "cancelled"
+                    perf_trace["total_ms"] = int(duration * 1000)
+                    perf_trace["error"] = error_msg
+                    try:
+                        await self._log_request(
+                            token.id if token is not None else selected_token_id,
+                            request_operation if generation_type else "generate_unknown",
+                            request_payload if "request_payload" in locals() else {"model": model},
+                            {"error": error_msg, "performance": perf_trace},
+                            499,
+                            duration,
+                            log_id=request_log_state.get("id"),
+                            status_text="cancelled",
+                            progress=request_log_state.get("progress", 0),
+                        )
+                    except Exception:
+                        pass
                 raise
             except Exception as e:
                 error_msg = f"生成失败: {str(e)}"
@@ -2598,8 +2620,9 @@ class GenerationHandler:
                 prompt_for_log = (
                     prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
                 )
+                request_log_state["finalized"] = True
                 await self._log_request(
-                    token.id if token else None,
+                    token.id if token is not None else selected_token_id,
                     request_operation if generation_type else "generate_unknown",
                     request_payload if "request_payload" in locals() else {"model": model},
                     {"error": error_msg, "performance": perf_trace},
@@ -2617,14 +2640,16 @@ class GenerationHandler:
                     error_code=final_error_code,
                 )
             finally:
-                if token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
+                cookie_token = token if token is not None else selected_token_ref
+                if cookie_token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
                     try:
-                        await self.token_manager.persist_rotated_cookies(token)
+                        await self.token_manager.persist_rotated_cookies(cookie_token)
                     except Exception:
                         pass
-                if pending_token_state.get("active") and token and self.load_balancer:
+                release_token_id = token.id if token is not None else selected_token_id
+                if pending_token_state.get("active") and release_token_id is not None and self.load_balancer:
                     await self.load_balancer.release_pending(
-                        token.id,
+                        release_token_id,
                         for_image_generation=(generation_type != "video"),
                         for_video_generation=(generation_type == "video"),
                     )
