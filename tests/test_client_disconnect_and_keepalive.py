@@ -60,22 +60,28 @@ class TestRequestDisconnectHelper(unittest.IsolatedAsyncioTestCase):
 class TestSSEKeepaliveAndDisconnect(unittest.IsolatedAsyncioTestCase):
     async def test_sse_keepalive_emitted_while_sleeping_then_yields_payload(self):
         closed = False
+        release_payload = asyncio.Event()
 
         async def slow_gen():
             nonlocal closed
             try:
-                await asyncio.sleep(0.08)
+                await release_payload.wait()
                 yield 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
             finally:
                 closed = True
 
         req = FakeDisconnectRequest()
         items = []
-        with patch.dict(os.environ, {"FLOW2API_SSE_KEEPALIVE_SECONDS": "0.02"}):
+        keepalive_count = 0
+        with patch.dict(os.environ, {"FLOW2API_SSE_KEEPALIVE_SECONDS": "0.01"}):
             async for is_keepalive, chunk in routes._iter_with_keepalive(
                 slow_gen(), raw_request=req
             ):
                 items.append((is_keepalive, chunk))
+                if is_keepalive:
+                    keepalive_count += 1
+                    if keepalive_count >= 2:
+                        release_payload.set()
 
         keepalives = [chunk for is_ka, chunk in items if is_ka]
         payloads = [chunk for is_ka, chunk in items if not is_ka]
@@ -85,6 +91,27 @@ class TestSSEKeepaliveAndDisconnect(unittest.IsolatedAsyncioTestCase):
             payloads, ['data: {"choices":[{"delta":{"content":"hello"}}]}\n\n']
         )
         self.assertTrue(closed)
+
+    async def test_disconnect_check_interval_prefers_shared_env_with_legacy_fallback(self):
+        with patch.dict(
+            os.environ,
+            {
+                "FLOW2API_DISCONNECT_CHECK_SECONDS": "0.25",
+                "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS": "0.75",
+            },
+            clear=False,
+        ):
+            self.assertEqual(routes._get_disconnect_check_interval(), 0.25)
+
+        with patch.dict(
+            os.environ,
+            {
+                "FLOW2API_DISCONNECT_CHECK_SECONDS": "",
+                "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS": "0.75",
+            },
+            clear=False,
+        ):
+            self.assertEqual(routes._get_disconnect_check_interval(), 0.75)
 
     async def test_sse_openai_disconnect_cancels_and_closes_without_done(self):
         started = asyncio.Event()
@@ -280,6 +307,44 @@ class TestNonStreamDisconnectCancellation(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(cancelled.is_set())
         self.assertTrue(closed.is_set())
+
+    async def test_non_stream_caller_cancellation_propagates_instead_of_499(self):
+        started = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+
+        async def slow_gen(**kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(10.0)
+                yield "{}"
+            finally:
+                cleanup_started.set()
+                await asyncio.sleep(0.1)
+                cleanup_finished.set()
+
+        fake_handler = SimpleNamespace(handle_generation=slow_gen)
+        req = FakeDisconnectRequest()
+
+        with patch.object(routes, "generation_handler", fake_handler), patch.dict(
+            os.environ, {"FLOW2API_DISCONNECT_CHECK_SECONDS": "0.01"}
+        ):
+            task = asyncio.create_task(
+                routes._collect_non_stream_result(
+                    "gemini-3.1-flash-image-landscape",
+                    "shutdown cancel",
+                    [],
+                    raw_request=req,
+                )
+            )
+            await started.wait()
+            req.disconnected = True
+            await cleanup_started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        await asyncio.wait_for(cleanup_finished.wait(), timeout=1.0)
 
     async def test_non_stream_already_disconnected_short_circuits_before_generation(self):
         called = False
@@ -533,6 +598,556 @@ class TestGenerationHandlerCancellationCleanup(unittest.IsolatedAsyncioTestCase)
         last_update_kwargs = db.update_request_log.await_args_list[-1].kwargs
         self.assertEqual(last_update_kwargs.get("status_code"), 499)
         self.assertEqual(last_update_kwargs.get("status_text"), "cancelled")
+
+    async def test_asgi_spec_2_3_disconnect_during_anext_completes_cleanup_before_return(
+        self,
+    ):
+        started = asyncio.Event()
+        inner_closed = asyncio.Event()
+        release_completed = asyncio.Event()
+        log_499_completed = asyncio.Event()
+        cookie_persist_completed = asyncio.Event()
+        logged_rows = []
+        updates = []
+
+        async def fake_add_log(log):
+            logged_rows.append(log)
+            return len(logged_rows)
+
+        async def fake_update_log(*args, **kwargs):
+            # Yield control to verify shielded cleanup survives Starlette's level-triggered CancelScope.
+            await asyncio.sleep(0.02)
+            updates.append(kwargs)
+            if kwargs.get("status_code") == 499:
+                log_499_completed.set()
+
+        async def slow_release_pending(*args, **kwargs):
+            await asyncio.sleep(0.02)
+            release_completed.set()
+
+        async def slow_persist_cookies(*args, **kwargs):
+            await asyncio.sleep(0.02)
+            cookie_persist_completed.set()
+
+        token = SimpleNamespace(
+            id=11,
+            email="asgi23-anext@example.com",
+            at="at-token",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+        )
+        db = SimpleNamespace(
+            add_request_log=AsyncMock(side_effect=fake_add_log),
+            update_request_log=AsyncMock(side_effect=fake_update_log),
+        )
+        tm = SimpleNamespace(
+            ensure_valid_token=AsyncMock(return_value=token),
+            ensure_project_exists=AsyncMock(return_value="proj-11"),
+            record_error=AsyncMock(),
+            record_usage=AsyncMock(),
+            record_success=AsyncMock(),
+            persist_rotated_cookies=AsyncMock(side_effect=slow_persist_cookies),
+        )
+        lb = SimpleNamespace(
+            select_token=AsyncMock(return_value=token),
+            release_pending=AsyncMock(side_effect=slow_release_pending),
+            clear_quota_cooldown=MagicMock(),
+        )
+        fc = SimpleNamespace(
+            clear_request_fingerprint=MagicMock(),
+            prefill_remote_browser_pool=AsyncMock(),
+        )
+        handler = GenerationHandler(
+            flow_client=fc,
+            token_manager=tm,
+            load_balancer=lb,
+            db=db,
+            concurrency_manager=SimpleNamespace(),
+            proxy_manager=SimpleNamespace(),
+        )
+
+        async def slow_image_gen(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(10.0)
+                yield handler._create_stream_chunk("never", finish_reason="stop")
+            finally:
+                inner_closed.set()
+
+        handler._handle_image_generation = slow_image_gen
+
+        body = ChatCompletionRequest(
+            model="gemini-3.1-flash-image-landscape",
+            messages=[ChatMessage(role="user", content="asgi 2.3 anext disconnect")],
+            stream=True,
+        )
+        req = FakeDisconnectRequest()
+        disconnect_trigger = asyncio.Event()
+        sent = []
+
+        async def receive():
+            await disconnect_trigger.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+
+        with patch.object(routes, "generation_handler", handler), patch.dict(
+            os.environ,
+            {
+                "FLOW2API_SSE_KEEPALIVE_SECONDS": "15.0",
+                "FLOW2API_DISCONNECT_CHECK_SECONDS": "5.0",
+            },
+        ), patch("src.services.generation_handler.record_generation_result") as rec_result:
+            resp = await routes.create_chat_completion(body, req)
+
+            async def trigger():
+                await started.wait()
+                disconnect_trigger.set()
+
+            trig_task = asyncio.create_task(trigger())
+            try:
+                await resp(scope, receive, send)
+            finally:
+                await trig_task
+
+            # All cleanup must be complete BEFORE resp(...) returns.
+            self.assertTrue(inner_closed.is_set())
+            self.assertTrue(release_completed.is_set())
+            self.assertTrue(log_499_completed.is_set())
+            self.assertTrue(cookie_persist_completed.is_set())
+
+        lb.release_pending.assert_awaited_once_with(
+            11, for_image_generation=True, for_video_generation=False
+        )
+        tm.record_error.assert_not_awaited()
+        rec_result.assert_called_once()
+        self.assertEqual(rec_result.call_args.args[:2], ("image", "cancelled"))
+        self.assertTrue(any(u.get("status_code") == 499 for u in updates))
+
+    async def test_asgi_spec_2_3_disconnect_during_send_closes_generator_before_return(
+        self,
+    ):
+        inner_closed = asyncio.Event()
+        release_completed = asyncio.Event()
+        log_499_completed = asyncio.Event()
+        send_blocked = asyncio.Event()
+        disconnect_trigger = asyncio.Event()
+        logged_rows = []
+        updates = []
+
+        async def fake_add_log(log):
+            logged_rows.append(log)
+            return len(logged_rows)
+
+        async def fake_update_log(*args, **kwargs):
+            await asyncio.sleep(0.02)
+            updates.append(kwargs)
+            if kwargs.get("status_code") == 499:
+                log_499_completed.set()
+
+        async def slow_release_pending(*args, **kwargs):
+            await asyncio.sleep(0.02)
+            release_completed.set()
+
+        token = SimpleNamespace(
+            id=12,
+            email="asgi23-send@example.com",
+            at="at-token",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+        )
+        db = SimpleNamespace(
+            add_request_log=AsyncMock(side_effect=fake_add_log),
+            update_request_log=AsyncMock(side_effect=fake_update_log),
+        )
+        tm = SimpleNamespace(
+            ensure_valid_token=AsyncMock(return_value=token),
+            ensure_project_exists=AsyncMock(return_value="proj-12"),
+            record_error=AsyncMock(),
+            record_usage=AsyncMock(),
+            record_success=AsyncMock(),
+            persist_rotated_cookies=AsyncMock(),
+        )
+        lb = SimpleNamespace(
+            select_token=AsyncMock(return_value=token),
+            release_pending=AsyncMock(side_effect=slow_release_pending),
+            clear_quota_cooldown=MagicMock(),
+        )
+        fc = SimpleNamespace(
+            clear_request_fingerprint=MagicMock(),
+            prefill_remote_browser_pool=AsyncMock(),
+        )
+        handler = GenerationHandler(
+            flow_client=fc,
+            token_manager=tm,
+            load_balancer=lb,
+            db=db,
+            concurrency_manager=SimpleNamespace(),
+            proxy_manager=SimpleNamespace(),
+        )
+
+        async def chunk_then_wait_image_gen(*args, **kwargs):
+            try:
+                yield handler._create_stream_chunk("progress-mid-send")
+                await asyncio.sleep(10.0)
+                yield handler._create_stream_chunk("never", finish_reason="stop")
+            finally:
+                inner_closed.set()
+
+        handler._handle_image_generation = chunk_then_wait_image_gen
+
+        body = ChatCompletionRequest(
+            model="gemini-3.1-flash-image-landscape",
+            messages=[ChatMessage(role="user", content="asgi 2.3 send disconnect")],
+            stream=True,
+        )
+        req = FakeDisconnectRequest()
+
+        async def receive():
+            await disconnect_trigger.wait()
+            return {"type": "http.disconnect"}
+
+        async def blocking_send(message):
+            if message["type"] == "http.response.body" and b"progress-mid-send" in message.get(
+                "body", b""
+            ):
+                send_blocked.set()
+                await asyncio.sleep(10.0)
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+
+        with patch.object(routes, "generation_handler", handler), patch.dict(
+            os.environ,
+            {
+                "FLOW2API_SSE_KEEPALIVE_SECONDS": "15.0",
+                "FLOW2API_DISCONNECT_CHECK_SECONDS": "5.0",
+            },
+        ), patch("src.services.generation_handler.record_generation_result") as rec_result:
+            resp = await routes.create_chat_completion(body, req)
+
+            async def trigger():
+                await send_blocked.wait()
+                disconnect_trigger.set()
+
+            trig_task = asyncio.create_task(trigger())
+            try:
+                await resp(scope, receive, blocking_send)
+            finally:
+                await trig_task
+
+            # Even though disconnect hit during `await send(...)`, _ClosingStreamingResponse
+            # must close the generator and finish cleanup BEFORE resp(...) returns.
+            self.assertTrue(inner_closed.is_set())
+            self.assertTrue(release_completed.is_set())
+            self.assertTrue(log_499_completed.is_set())
+
+        lb.release_pending.assert_awaited_once_with(
+            12, for_image_generation=True, for_video_generation=False
+        )
+        tm.record_error.assert_not_awaited()
+        rec_result.assert_called_once()
+        self.assertEqual(rec_result.call_args.args[:2], ("image", "cancelled"))
+        self.assertTrue(any(u.get("status_code") == 499 for u in updates))
+
+    async def test_stream_disconnect_right_after_terminal_success_chunk_records_200_not_499(
+        self,
+    ):
+        logged_rows = []
+        updates = []
+
+        async def fake_add_log(log):
+            logged_rows.append(log)
+            return len(logged_rows)
+
+        async def fake_update_log(*args, **kwargs):
+            await asyncio.sleep(0.01)
+            updates.append(kwargs)
+
+        token = SimpleNamespace(
+            id=13,
+            email="terminal-ok@example.com",
+            at="at-token",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+        )
+        db = SimpleNamespace(
+            add_request_log=AsyncMock(side_effect=fake_add_log),
+            update_request_log=AsyncMock(side_effect=fake_update_log),
+        )
+        tm = SimpleNamespace(
+            ensure_valid_token=AsyncMock(return_value=token),
+            ensure_project_exists=AsyncMock(return_value="proj-13"),
+            record_error=AsyncMock(),
+            record_usage=AsyncMock(),
+            record_success=AsyncMock(),
+            persist_rotated_cookies=AsyncMock(),
+        )
+        lb = SimpleNamespace(
+            select_token=AsyncMock(return_value=token),
+            release_pending=AsyncMock(),
+            clear_quota_cooldown=MagicMock(),
+        )
+        fc = SimpleNamespace(
+            clear_request_fingerprint=MagicMock(),
+            prefill_remote_browser_pool=AsyncMock(),
+        )
+        handler = GenerationHandler(
+            flow_client=fc,
+            token_manager=tm,
+            load_balancer=lb,
+            db=db,
+            concurrency_manager=SimpleNamespace(),
+            proxy_manager=SimpleNamespace(),
+        )
+
+        async def succeeding_image_gen(
+            token,
+            project_id,
+            model_config,
+            prompt,
+            images,
+            stream,
+            generation_result=None,
+            response_state=None,
+            **kwargs,
+        ):
+            if response_state is not None:
+                response_state["url"] = "https://example.com/final.png"
+            handler._mark_generation_succeeded(generation_result)
+            yield handler._create_stream_chunk(
+                "![Generated Image](https://example.com/final.png)",
+                finish_reason="stop",
+            )
+
+        handler._handle_image_generation = succeeding_image_gen
+        req = FakeDisconnectRequest()
+        norm = routes.NormalizedGenerationRequest(
+            model="gemini-3.1-flash-image-landscape",
+            prompt="disconnect right after terminal chunk",
+            images=[],
+        )
+
+        with patch.object(routes, "generation_handler", handler), patch(
+            "src.services.generation_handler.record_generation_result"
+        ) as rec_result:
+            received = []
+            async for chunk in routes._iterate_openai_stream(
+                norm, base_url_override=None, raw_request=req
+            ):
+                received.append(chunk)
+                if "https://example.com/final.png" in chunk:
+                    # Client disconnects immediately after receiving the terminal content chunk.
+                    req.disconnected = True
+
+        self.assertTrue(any("final.png" in c for c in received))
+        lb.release_pending.assert_awaited_once_with(
+            13, for_image_generation=True, for_video_generation=False
+        )
+        tm.record_usage.assert_awaited_once_with(13, is_video=False)
+        tm.record_success.assert_awaited_once_with(13)
+        tm.record_error.assert_not_awaited()
+        lb.clear_quota_cooldown.assert_called_once_with(13, "image")
+        rec_result.assert_called_once()
+        self.assertEqual(rec_result.call_args.args[:2], ("image", "success"))
+        self.assertTrue(updates)
+        self.assertEqual(updates[-1].get("status_code"), 200)
+        self.assertEqual(updates[-1].get("status_text"), "completed")
+        self.assertEqual(updates[-1].get("progress"), 100)
+
+    async def test_disconnect_during_select_token_finalizes_started_102_log_with_499(self):
+        select_started = asyncio.Event()
+        logged_rows = []
+        updates = []
+
+        async def fake_add_log(log):
+            logged_rows.append(log)
+            return len(logged_rows)
+
+        async def fake_update_log(*args, **kwargs):
+            await asyncio.sleep(0.01)
+            updates.append(kwargs)
+
+        async def slow_select_token(*args, **kwargs):
+            select_started.set()
+            await asyncio.sleep(10.0)
+            return None
+
+        db = SimpleNamespace(
+            add_request_log=AsyncMock(side_effect=fake_add_log),
+            update_request_log=AsyncMock(side_effect=fake_update_log),
+        )
+        tm = SimpleNamespace(
+            ensure_valid_token=AsyncMock(),
+            ensure_project_exists=AsyncMock(),
+            record_error=AsyncMock(),
+            record_usage=AsyncMock(),
+            record_success=AsyncMock(),
+            persist_rotated_cookies=AsyncMock(),
+        )
+        lb = SimpleNamespace(
+            select_token=AsyncMock(side_effect=slow_select_token),
+            release_pending=AsyncMock(),
+        )
+        fc = SimpleNamespace(
+            clear_request_fingerprint=MagicMock(),
+            prefill_remote_browser_pool=AsyncMock(),
+        )
+        handler = GenerationHandler(
+            flow_client=fc,
+            token_manager=tm,
+            load_balancer=lb,
+            db=db,
+            concurrency_manager=SimpleNamespace(),
+            proxy_manager=SimpleNamespace(),
+        )
+
+        body = ChatCompletionRequest(
+            model="gemini-3.1-flash-image-landscape",
+            messages=[ChatMessage(role="user", content="disconnect during select_token")],
+            stream=True,
+        )
+        req = FakeDisconnectRequest()
+        disconnect_trigger = asyncio.Event()
+
+        async def receive():
+            await disconnect_trigger.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pass
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+
+        with patch.object(routes, "generation_handler", handler), patch.dict(
+            os.environ,
+            {
+                "FLOW2API_SSE_KEEPALIVE_SECONDS": "15.0",
+                "FLOW2API_DISCONNECT_CHECK_SECONDS": "5.0",
+            },
+        ), patch("src.services.generation_handler.record_generation_result") as rec_result:
+            resp = await routes.create_chat_completion(body, req)
+
+            async def trigger():
+                await select_started.wait()
+                disconnect_trigger.set()
+
+            trig_task = asyncio.create_task(trigger())
+            try:
+                await resp(scope, receive, send)
+            finally:
+                await trig_task
+
+        self.assertEqual(len(logged_rows), 1)
+        self.assertEqual(logged_rows[0].status_code, 102)
+        self.assertTrue(updates)
+        self.assertEqual(updates[-1].get("status_code"), 499)
+        self.assertEqual(updates[-1].get("status_text"), "cancelled")
+        lb.release_pending.assert_not_awaited()
+        rec_result.assert_called_once()
+        self.assertEqual(rec_result.call_args.args[:2], ("image", "cancelled"))
+
+    async def test_gemini_asgi_spec_2_3_disconnect_during_send_closes_generator_before_return(
+        self,
+    ):
+        inner_closed = asyncio.Event()
+        release_completed = asyncio.Event()
+        send_blocked = asyncio.Event()
+        disconnect_trigger = asyncio.Event()
+
+        async def slow_release_pending(*args, **kwargs):
+            await asyncio.sleep(0.02)
+            release_completed.set()
+
+        token = SimpleNamespace(
+            id=14,
+            email="gemini-asgi23@example.com",
+            at="at-token",
+            user_paygate_tier="PAYGATE_TIER_ONE",
+        )
+        db = SimpleNamespace(
+            add_request_log=AsyncMock(return_value=1),
+            update_request_log=AsyncMock(),
+        )
+        tm = SimpleNamespace(
+            ensure_valid_token=AsyncMock(return_value=token),
+            ensure_project_exists=AsyncMock(return_value="proj-14"),
+            record_error=AsyncMock(),
+            record_usage=AsyncMock(),
+            record_success=AsyncMock(),
+            persist_rotated_cookies=AsyncMock(),
+        )
+        lb = SimpleNamespace(
+            select_token=AsyncMock(return_value=token),
+            release_pending=AsyncMock(side_effect=slow_release_pending),
+            clear_quota_cooldown=MagicMock(),
+        )
+        fc = SimpleNamespace(
+            clear_request_fingerprint=MagicMock(),
+            prefill_remote_browser_pool=AsyncMock(),
+        )
+        handler = GenerationHandler(
+            flow_client=fc,
+            token_manager=tm,
+            load_balancer=lb,
+            db=db,
+            concurrency_manager=SimpleNamespace(),
+            proxy_manager=SimpleNamespace(),
+        )
+
+        async def chunk_then_wait_image_gen(*args, **kwargs):
+            try:
+                yield handler._create_stream_chunk("gemini-progress-mid-send")
+                await asyncio.sleep(10.0)
+            finally:
+                inner_closed.set()
+
+        handler._handle_image_generation = chunk_then_wait_image_gen
+
+        gem_req = GeminiGenerateContentRequest(
+            contents=[GeminiContent(role="user", parts=[GeminiPart(text="gemini send")])]
+        )
+        req = FakeDisconnectRequest()
+
+        async def receive():
+            await disconnect_trigger.wait()
+            return {"type": "http.disconnect"}
+
+        async def blocking_send(message):
+            if message["type"] == "http.response.body" and b"gemini-progress-mid-send" in message.get(
+                "body", b""
+            ):
+                send_blocked.set()
+                await asyncio.sleep(10.0)
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+
+        with patch.object(routes, "generation_handler", handler), patch.dict(
+            os.environ,
+            {
+                "FLOW2API_SSE_KEEPALIVE_SECONDS": "15.0",
+                "FLOW2API_DISCONNECT_CHECK_SECONDS": "5.0",
+            },
+        ):
+            resp = await routes.stream_generate_content(
+                "gemini-3.1-flash-image-landscape", gem_req, req
+            )
+
+            async def trigger():
+                await send_blocked.wait()
+                disconnect_trigger.set()
+
+            trig_task = asyncio.create_task(trigger())
+            try:
+                await resp(scope, receive, blocking_send)
+            finally:
+                await trig_task
+
+            self.assertTrue(inner_closed.is_set())
+            self.assertTrue(release_completed.is_set())
+
+        lb.release_pending.assert_awaited_once_with(
+            14, for_image_generation=True, for_video_generation=False
+        )
 
 
 if __name__ == "__main__":
