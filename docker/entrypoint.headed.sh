@@ -4,6 +4,7 @@ set -eu
 DISPLAY_VALUE="${DISPLAY:-:99}"
 XVFB_SCREEN_VALUE="${XVFB_SCREEN:-1440x900x24}"
 export DISPLAY="${DISPLAY_VALUE}"
+export XVFB_SCREEN="${XVFB_SCREEN_VALUE}"
 
 resolve_browser_path() {
 python - <<'PY'

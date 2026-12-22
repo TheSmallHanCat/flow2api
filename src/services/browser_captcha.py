@@ -547,9 +547,16 @@ class TokenBrowser:
         explicit_raw = os.environ.get("FLOW2API_BROWSER_MAX_VIEWPORT")
         if explicit_raw is not None:
             normalized = explicit_raw.strip().lower()
-            if normalized in {"", "none", "0", "off", "false", "unlimited"}:
+            if normalized in {"none", "0", "off", "false", "unlimited"}:
                 return None
-            return cls._parse_viewport_bounds(explicit_raw)
+            if normalized:
+                parsed = cls._parse_viewport_bounds(explicit_raw)
+                if parsed is not None:
+                    return parsed
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] Invalid FLOW2API_BROWSER_MAX_VIEWPORT={explicit_raw!r}; "
+                    "falling back to XVFB_SCREEN bounds if applicable"
+                )
         if not bool(getattr(config, "browser_headless", False)):
             xvfb_raw = os.environ.get("XVFB_SCREEN")
             if xvfb_raw:
@@ -635,7 +642,7 @@ class TokenBrowser:
                 "width": width,
                 "height": height,
                 "availWidth": width,
-                "availHeight": max(640, height - 40),
+                "availHeight": max(0, height - 40),
                 "colorDepth": 24,
                 "pixelDepth": 24,
             },

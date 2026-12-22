@@ -1,6 +1,8 @@
 """Regression tests for capping headed browser viewport pool to XVFB_SCREEN bounds."""
 
 import os
+from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -92,6 +94,65 @@ class TestBrowserViewportCapping(unittest.TestCase):
                 tb._refresh_browser_profile()
                 self.assertEqual(tb._profile_viewport["width"], 640)
                 self.assertLessEqual(tb._profile_viewport["height"], 480)
+                patch_cfg = tb._build_browser_environment_patch_config()
+                self.assertLessEqual(
+                    patch_cfg["screen"]["availHeight"],
+                    patch_cfg["screen"]["height"],
+                )
+
+    def test_invalid_explicit_max_viewport_warns_and_falls_back_to_xvfb(self):
+        for invalid_value in ("1440x", "320x240", "not-a-size"):
+            with patch.dict(
+                os.environ,
+                {
+                    "XVFB_SCREEN": "1440x900x24",
+                    "FLOW2API_BROWSER_MAX_VIEWPORT": invalid_value,
+                },
+                clear=False,
+            ):
+                with (
+                    patch(
+                        "src.services.browser_captcha.config._config",
+                        {"captcha": {"browser_headless": False}},
+                    ),
+                    patch(
+                        "src.services.browser_captcha.debug_logger.log_warning"
+                    ) as mock_warn,
+                ):
+                    bounds = TokenBrowser._resolve_max_viewport_bounds()
+                    self.assertEqual(bounds, (1440, 900))
+                    mock_warn.assert_called_once()
+                    self.assertIn(invalid_value, mock_warn.call_args[0][0])
+
+    def test_screen_avail_height_never_exceeds_height(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tb = TokenBrowser(token_id=0, user_data_dir=tmpdir)
+            tb._profile_viewport = {"width": 640, "height": 480}
+            small_cfg = tb._build_browser_environment_patch_config()
+            self.assertEqual(small_cfg["screen"]["height"], 480)
+            self.assertEqual(small_cfg["screen"]["availHeight"], 440)
+            self.assertLessEqual(
+                small_cfg["screen"]["availHeight"], small_cfg["screen"]["height"]
+            )
+
+            tb._profile_viewport = {"width": 1280, "height": 720}
+            standard_cfg = tb._build_browser_environment_patch_config()
+            self.assertEqual(standard_cfg["screen"]["height"], 720)
+            self.assertEqual(standard_cfg["screen"]["availHeight"], 680)
+
+    def test_headed_entrypoint_exports_xvfb_screen_with_lf_endings(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "docker" / "entrypoint.headed.sh"
+        raw = entrypoint.read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        text = raw.decode("utf-8")
+        self.assertIn('export XVFB_SCREEN="${XVFB_SCREEN_VALUE}"', text)
+        syntax_check = subprocess.run(
+            ["sh", "-n", str(entrypoint)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(syntax_check.returncode, 0, syntax_check.stderr)
 
 
 if __name__ == "__main__":
