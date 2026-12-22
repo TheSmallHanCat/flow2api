@@ -1814,6 +1814,7 @@ class GenerationHandler:
         error_message: str,
         *,
         status_code: int = 500,
+        error_code: Optional[str] = None,
         cause: Optional[Exception] = None,
     ):
         """保存响应状态；轮询异常转成用户提示前，按原始异常判断错误归属。"""
@@ -1823,7 +1824,10 @@ class GenerationHandler:
                 error_message=error_message,
                 error_emitted=True,
                 status_code=status_code,
-                count_token_error=status_code != 400 and self._should_count_token_error(
+                error_code=error_code,
+                count_token_error=status_code != 400
+                and error_code != "content_policy_violation"
+                and self._should_count_token_error(
                     cause if cause is not None else error_message
                 ),
             )
@@ -1834,12 +1838,19 @@ class GenerationHandler:
         message: str,
         status_code: int,
         *,
+        error_code: Optional[str] = None,
         cause: Optional[Exception] = None,
     ) -> str:
         self._mark_generation_failed(
-            generation_result, message, status_code=status_code, cause=cause
+            generation_result,
+            message,
+            status_code=status_code,
+            error_code=error_code,
+            cause=cause,
         )
-        return self._create_error_response(message, status_code=status_code)
+        return self._create_error_response(
+            message, status_code=status_code, error_code=error_code
+        )
 
     def _mark_generation_succeeded(self, generation_result: Optional[Dict[str, Any]]):
         """???????"""
@@ -2373,8 +2384,25 @@ class GenerationHandler:
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
-                    failure_status = generation_result.get("status_code", 500)
-                    if token and generation_result.get("count_token_error", True):
+                    is_content_policy_error = (
+                        generation_result.get("error_code") == "content_policy_violation"
+                        or self._is_content_policy_error(error_msg)
+                    )
+                    failure_status = (
+                        400
+                        if is_content_policy_error
+                        else generation_result.get("status_code", 500)
+                    )
+                    failure_error_code = generation_result.get("error_code") or (
+                        "content_policy_violation"
+                        if is_content_policy_error
+                        else "generation_failed"
+                    )
+                    if (
+                        token
+                        and generation_result.get("count_token_error", True)
+                        and not is_content_policy_error
+                    ):
                         await self.token_manager.record_error(token.id)
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
@@ -2398,7 +2426,11 @@ class GenerationHandler:
                     if not generation_result.get("error_emitted"):
                         if stream:
                             yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                        yield self._create_error_response(error_msg, status_code=failure_status)
+                        yield self._create_error_response(
+                            error_msg,
+                            status_code=failure_status,
+                            error_code=failure_error_code,
+                        )
                     return
 
                 is_video = generation_type == "video"
@@ -4514,7 +4546,7 @@ class GenerationHandler:
 
                 elif status == "MEDIA_GENERATION_STATUS_FAILED":
                     # 生成失败 - 提取错误信息
-                    error_info = operation.get("operation", {}).get("error", {})
+                    error_info = (operation.get("operation") or {}).get("error") or {}
                     error_code = error_info.get("code", "unknown")
                     error_message = error_info.get("message", "未知错误")
                     
@@ -4523,12 +4555,26 @@ class GenerationHandler:
                         checked_operations, f"{error_message} (code: {error_code})"
                     )
                     
-                    # 返回友好的错误消息，提示用户重试
-                    friendly_error = f"视频生成失败: {error_message}，请重试"
+                    is_content_policy = (
+                        self._is_content_policy_error(error_code)
+                        or self._is_content_policy_error(error_message)
+                    )
+                    if is_content_policy:
+                        friendly_error = f"视频生成失败: {error_message}"
+                        response_status = 400
+                        response_error_code = "content_policy_violation"
+                    else:
+                        # 返回友好的错误消息，提示用户重试
+                        friendly_error = f"视频生成失败: {error_message}，请重试"
+                        response_status = 502
+                        response_error_code = None
                     if stream:
                         yield self._create_stream_chunk(f"错误: {friendly_error}\n")
                     yield self._generation_error_response(
-                        generation_result, friendly_error, 502
+                        generation_result,
+                        friendly_error,
+                        response_status,
+                        error_code=response_error_code,
                     )
                     return
 
