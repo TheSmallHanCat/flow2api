@@ -3123,3 +3123,40 @@ class Database:
             await db.commit()
 
         return await self.get_token_refresh_config()
+
+    async def get_today_usage_summary(self) -> dict:
+        """Return today's request_logs counts grouped by operation and success/error."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT operation,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) AS succeeded,
+                       SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END) AS failed
+                FROM request_logs
+                WHERE date(created_at, 'localtime') = date('now', 'localtime')
+                GROUP BY operation
+                ORDER BY total DESC
+                """
+            ) as cursor:
+                rows = await cursor.fetchall()
+        by_operation = {}
+        total_all = 0
+        succeeded_all = 0
+        failed_all = 0
+        for row in rows:
+            op = str(row["operation"] or "unknown")
+            t = int(row["total"] or 0)
+            s = int(row["succeeded"] or 0)
+            f = int(row["failed"] or 0)
+            by_operation[op] = {"total": t, "succeeded": s, "failed": f}
+            total_all += t
+            succeeded_all += s
+            failed_all += f
+        return {
+            "total": total_all,
+            "succeeded": succeeded_all,
+            "failed": failed_all,
+            "by_operation": by_operation,
+        }

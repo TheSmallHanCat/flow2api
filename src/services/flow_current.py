@@ -576,7 +576,13 @@ class CurrentFlowClientMixin:
         )
         return uploaded
 
-    async def generate_image(
+    async def generate_image(self, *args, **kwargs) -> dict:
+        from .generation_gate import get_image_generation_gate
+
+        async with get_image_generation_gate().acquire():
+            return await self._generate_image_unlocked(*args, **kwargs)
+
+    async def _generate_image_unlocked(
         self,
         at: str,
         project_id: str,
