@@ -353,6 +353,30 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
     return None
 
 
+def _format_untrusted_uri_for_error(uri: str, max_len: int = 160) -> str:
+    """Sanitize and bound untrusted URI strings before echoing them in HTTP 400 details."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(uri)).strip()
+    lowered = cleaned.lower()
+    if lowered.startswith(("http://", "https://")):
+        parsed = urlparse(cleaned)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        rebuilt = f"{parsed.scheme}://{netloc}{parsed.path}"
+        if parsed.query:
+            rebuilt = f"{rebuilt}?<redacted>"
+        cleaned = rebuilt
+
+    if len(cleaned) > max_len:
+        return f"{cleaned[:max_len]}... (truncated, {len(uri)} chars total)"
+    return cleaned
+
+
 async def _load_image_bytes_from_uri(uri: str) -> bytes:
     if not uri:
         raise HTTPException(status_code=400, detail="Image URI cannot be empty")
@@ -365,9 +389,11 @@ async def _load_image_bytes_from_uri(uri: str) -> bytes:
         image_bytes = await retrieve_image_data(uri)
         if image_bytes:
             return image_bytes
-        raise HTTPException(status_code=400, detail=f"Failed to load image from {uri}")
+        safe_uri = _format_untrusted_uri_for_error(uri)
+        raise HTTPException(status_code=400, detail=f"Failed to load image from {safe_uri}")
 
-    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {uri}")
+    safe_uri = _format_untrusted_uri_for_error(uri)
+    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {safe_uri}")
 
 
 def _coerce_gemini_contents(raw_contents: Optional[List[Any]]) -> List[GeminiContent]:
