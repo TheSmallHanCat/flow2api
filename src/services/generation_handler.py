@@ -1888,6 +1888,8 @@ class GenerationHandler:
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
         aspect_ratio_override: Optional[str] = None,
+        project_id_override: Optional[str] = None,
+        project_name_override: Optional[str] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -1946,6 +1948,36 @@ class GenerationHandler:
             f"[GENERATION] 开始生成 - 模型: {model}, 类型: {generation_type}, Prompt: {prompt[:50]}..."
         )
 
+        extend_origin = (
+            await self._get_video_media_origin(video_media_id)
+            if video_media_id and video_type_for_op == "extend"
+            else None
+        )
+        required_token_id = None
+        if project_id_override or project_name_override:
+            try:
+                project = await self.token_manager.find_generation_project(
+                    project_id_override, project_name_override
+                )
+            except ValueError as exc:
+                yield self._create_error_response(str(exc), status_code=400)
+                return
+            if project:
+                project_id_override = project.project_id
+                required_token_id = project.token_id
+            if extend_origin:
+                origin_token_id, origin_project_id = extend_origin
+                if project_id_override != origin_project_id or (
+                    origin_token_id is not None
+                    and required_token_id is not None
+                    and required_token_id != origin_token_id
+                ):
+                    yield self._create_error_response(
+                        "指定项目与续写视频的来源项目或账号不一致", status_code=400
+                    )
+                    return
+                required_token_id = required_token_id or origin_token_id
+
         # 向用户展示开始信息
         if stream:
             yield self._create_stream_chunk(
@@ -1973,13 +2005,6 @@ class GenerationHandler:
         last_failover_error: Optional[str] = None
         failover_summary: List[str] = []
         risk_failures = 0
-        extend_origin: Optional[Tuple[Optional[int], str]] = None
-        if (
-            generation_type == "video"
-            and video_media_id
-            and model_config.get("video_type") == "extend"
-        ):
-            extend_origin = await self._get_video_media_origin(video_media_id)
         for token_attempt in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
             token = None
             generation_result = self._create_generation_result()
@@ -1995,6 +2020,7 @@ class GenerationHandler:
             if generation_type != "video":
                 token = await self.load_balancer.select_token(
                     for_image_generation=True,
+                    required_token_id=required_token_id,
                     model=model,
                     reserve=False,
                     enforce_concurrency_filter=False,
@@ -2004,6 +2030,7 @@ class GenerationHandler:
             else:
                 token = await self.load_balancer.select_token(
                     for_video_generation=True,
+                    required_token_id=required_token_id,
                     model=model,
                     reserve=False,
                     enforce_concurrency_filter=False,
@@ -2016,8 +2043,8 @@ class GenerationHandler:
             )
 
             if not token:
-                error_msg = None
-                if self.load_balancer and hasattr(
+                error_msg = "指定项目所属账号不可用" if required_token_id is not None else None
+                if not error_msg and self.load_balancer and hasattr(
                     self.load_balancer, "get_unavailable_reason"
                 ):
                     error_msg = await self.load_balancer.get_unavailable_reason(
@@ -2111,7 +2138,15 @@ class GenerationHandler:
                     return
 
                 ensure_project_started_at = time.time()
-                project_id = await self.token_manager.ensure_project_exists(token.id)
+                if project_id_override or project_name_override:
+                    project_id, _, _ = await self.token_manager.resolve_or_create_project(
+                        token.id,
+                        project_id=project_id_override,
+                        project_name=project_name_override,
+                    )
+                    required_token_id = token.id
+                else:
+                    project_id = await self.token_manager.ensure_project_exists(token.id)
                 if extend_origin:
                     origin_token_id, origin_project_id = extend_origin
                     if origin_token_id is None or origin_token_id == token.id:
@@ -2375,7 +2410,8 @@ class GenerationHandler:
                         {"token_id": token.id, "error": str(e)[:200]}
                     )
                     if (
-                        token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
+                        required_token_id is None
+                        and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
                         and risk_failures < MAX_RISK_FAILOVER_ATTEMPTS
                     ):
                         debug_logger.log_warning(

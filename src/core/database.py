@@ -1634,6 +1634,31 @@ class Database:
                 return Project(**dict(row))
             return None
 
+    async def list_active_projects(
+        self, token_id: Optional[int] = None, *, project_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        query = """
+            SELECT p.project_id, p.project_name, p.token_id,
+                   p.project_id = t.current_project_id AS is_current
+            FROM projects p JOIN tokens t ON t.id = p.token_id
+            WHERE p.is_active = 1 AND t.is_active = 1
+        """
+        params = []
+        if token_id is not None:
+            query += " AND p.token_id = ?"
+            params.append(token_id)
+        if project_id is not None:
+            query += " AND p.project_id = ?"
+            params.append(project_id)
+        query += " ORDER BY t.created_at DESC, t.id, p.id"
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(query, params)
+            return [
+                {**dict(row), "is_current": bool(row["is_current"])}
+                async for row in cursor
+            ]
+
     async def get_projects_by_token(self, token_id: int) -> List[Project]:
         """Get all projects for a token"""
         async with self._connect() as db:

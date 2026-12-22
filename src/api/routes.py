@@ -199,6 +199,8 @@ class NormalizedGenerationRequest:
     thinking_level: Optional[str] = None
     segment_edits: Optional[List[Any]] = None
     aspect_ratio_override: Optional[str] = None
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -629,6 +631,8 @@ async def _normalize_openai_request(
             thinking_level=extras.get("thinking_level"),
             segment_edits=extras.get("segment_edits"),
             aspect_ratio_override=extras.get("aspect_ratio"),
+            project_id=extras.get("project_id"),
+            project_name=extras.get("project_name"),
         )
 
     if request.contents:
@@ -638,6 +642,10 @@ async def _normalize_openai_request(
         )
         normalized = await _normalize_gemini_request(request.model, gemini_request)
         normalized.messages = request.messages
+        if normalized.project_id is None and extras.get("project_id") is not None:
+            normalized.project_id = extras.get("project_id")
+        if normalized.project_name is None and extras.get("project_name") is not None:
+            normalized.project_name = extras.get("project_name")
         return normalized
 
     raise HTTPException(status_code=400, detail="Messages or contents cannot be empty")
@@ -680,6 +688,8 @@ async def _normalize_gemini_request(
         thinking_level=extras.get("thinking_level"),
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),
+        project_id=extras.get("project_id"),
+        project_name=extras.get("project_name"),
     )
 
 
@@ -700,6 +710,8 @@ async def _collect_non_stream_result(
     thinking_level: Optional[str] = None,
     segment_edits: Optional[List[Any]] = None,
     aspect_ratio_override: Optional[str] = None,
+    project_id_override: Optional[str] = None,
+    project_name_override: Optional[str] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
@@ -710,6 +722,10 @@ async def _collect_non_stream_result(
         extra_kwargs["segment_edits"] = segment_edits
     if aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = aspect_ratio_override
+    if project_id_override is not None:
+        extra_kwargs["project_id_override"] = project_id_override
+    if project_name_override is not None:
+        extra_kwargs["project_name_override"] = project_name_override
 
     async for chunk in handler.handle_generation(
         model=model,
@@ -950,6 +966,10 @@ async def _iterate_openai_stream(
         extra_kwargs["segment_edits"] = normalized.segment_edits
     if normalized.aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.project_id is not None:
+        extra_kwargs["project_id_override"] = normalized.project_id
+    if normalized.project_name is not None:
+        extra_kwargs["project_name_override"] = normalized.project_name
 
     async for chunk in handler.handle_generation(
         model=normalized.model,
@@ -983,6 +1003,10 @@ async def _iterate_gemini_stream(
         extra_kwargs["segment_edits"] = normalized.segment_edits
     if normalized.aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.project_id is not None:
+        extra_kwargs["project_id_override"] = normalized.project_id
+    if normalized.project_name is not None:
+        extra_kwargs["project_name_override"] = normalized.project_name
 
     async for chunk in handler.handle_generation(
         model=normalized.model,
@@ -1109,6 +1133,8 @@ async def create_chat_completion(
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,
+                project_id_override=normalized.project_id,
+                project_name_override=normalized.project_name,
             )
         )
         return _build_openai_json_response(payload)
@@ -1146,6 +1172,8 @@ async def generate_content(
                     thinking_level=normalized.thinking_level,
                     segment_edits=normalized.segment_edits,
                     aspect_ratio_override=normalized.aspect_ratio_override,
+                    project_id_override=normalized.project_id,
+                    project_name_override=normalized.project_name,
                 )
             )
         )
@@ -1499,6 +1527,67 @@ async def flow_upsample_image(
         "mediaId": resolved_media_id,
         "resolution": target_res,
         "result": upscaled,
+    }
+
+
+class FlowProjectCreateRequest(BaseModel):
+    name: str
+    token_id: Optional[int] = None
+    reuse_if_exists: bool = True
+
+
+@router.get("/v1/flow/projects")
+async def list_flow_projects(
+    token_id: Optional[int] = Query(None),
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """List Flow projects available for generation."""
+    handler = _ensure_generation_handler()
+    projects = await handler.token_manager.list_token_projects(token_id=token_id)
+    return {"count": len(projects), "projects": projects}
+
+
+@router.post("/v1/flow/projects")
+async def create_flow_project(
+    request: FlowProjectCreateRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Create a named Flow project (or reuse an existing one with the same name)."""
+    name = str(request.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Project name cannot be empty")
+    handler = _ensure_generation_handler()
+    token_id = request.token_id
+    if token_id is None:
+        existing = None
+        if request.reuse_if_exists:
+            try:
+                existing = await handler.token_manager.find_generation_project(None, name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = await handler.load_balancer.select_token(
+            for_image_generation=True,
+            required_token_id=existing.token_id if existing else None,
+        )
+        if not token:
+            raise HTTPException(status_code=503, detail="No active Flow tokens available")
+        token_id = token.id
+    else:
+        token = await handler.token_manager.get_token(token_id)
+        if token is None:
+            raise HTTPException(status_code=404, detail="Flow account not found")
+        if not token.is_active:
+            raise HTTPException(status_code=409, detail="Flow account is inactive")
+    project_id, project_name, created = await handler.token_manager.resolve_or_create_project(
+        token_id,
+        project_name=name,
+        reuse_if_exists=request.reuse_if_exists,
+    )
+    return {
+        "project_id": project_id,
+        "project_name": project_name,
+        "token_id": token_id,
+        "created": created,
     }
 
 
