@@ -1648,38 +1648,29 @@ async def flow_generate_svg(
         if request.embed or request.download_local:
             from ..services.svg_export import postprocess_svg_result
 
-            for lyr in result.get("layers") or []:
-                if isinstance(lyr, dict) and not lyr.get("url") and lyr.get("mediaId"):
-                    try:
-                        mi = await handler.flow_client.get_media(
-                            token.at,
-                            lyr["mediaId"],
-                            google_cookies=getattr(token, "google_cookies", None),
-                            token_id=token.id,
-                            project_id=project_id,
-                        )
-                        url = str(
-                            ((mi.get("image") or {}).get("generatedImage") or {}).get(
-                                "fifeUrl"
-                            )
-                            or ""
-                        ).strip()
-                        if url:
-                            lyr["url"] = url
-                    except Exception:
-                        pass
+            async def resolve_layer_url(media_id: str) -> str:
+                media = await handler.flow_client.get_media(
+                    token.at,
+                    media_id,
+                    google_cookies=getattr(token, "google_cookies", None),
+                    token_id=token.id,
+                    project_id=project_id,
+                )
+                image = (media.get("image") or {}).get("generatedImage") or {}
+                return str(image.get("fifeUrl") or "").strip()
 
-            file_cache = getattr(handler, "file_cache", None)
-            cache_dir = getattr(file_cache, "cache_dir", None) if file_cache else None
+            cache_dir = handler.file_cache.cache_dir if request.download_local else None
             base_url = (
-                str(getattr(config, "cache_base_url", "") or "").strip().rstrip("/")
-                or str(http_request.base_url).rstrip("/")
+                handler._get_base_url({"base_url": _get_request_base_url(http_request)})
+                if request.download_local
+                else ""
             )
             result = await postprocess_svg_result(
                 result,
                 embed=request.embed,
                 download_local=request.download_local,
                 downloader=retrieve_image_data,
+                resolve_url=resolve_layer_url,
                 cache_dir=cache_dir,
                 base_url=base_url,
             )
