@@ -25,6 +25,9 @@ from .flow_cookies import FlowCookieJar
 class FlowFrontendMixin:
     """Frontend RPC helpers shared by project and media generation flows."""
 
+    SVG_EDITOR_APPLET_ID = "73537abf-077c-4a0f-a2bc-780034e741db"
+    SVG_EDITOR_APPLET_VERSION = "0028d773-d0a4-488d-a018-49255bda3c79"
+
     def get_updated_flow_cookies(self, original: Optional[str]) -> str:
         """Return the latest matching cookie snapshot in this async context."""
         storage = str(original or "").strip()
@@ -973,6 +976,15 @@ class FlowFrontendMixin:
             if cleaned:
                 formatted_refs.append([cleaned, None, None, None, 1])
 
+        applet_context: List[Any] = [
+            None,
+            None,
+            [
+                self.SVG_EDITOR_APPLET_ID,
+                None,
+                self.SVG_EDITOR_APPLET_VERSION,
+            ],
+        ]
         argument: List[Any] = [
             str(prompt or ""),
             aspect_enum,
@@ -980,9 +992,12 @@ class FlowFrontendMixin:
             None,
             None,
             client_context,
+            applet_context,
+            None,
+            None,
+            None,
+            formatted_refs,
         ]
-        if formatted_refs:
-            argument.extend([None, None, None, None, formatted_refs])
         return argument
 
     def _build_frontend_video_generation_argument(
