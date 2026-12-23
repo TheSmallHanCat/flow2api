@@ -1209,6 +1209,20 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at_media_id "
                 "ON video_media_origins(updated_at, media_id)"
             )
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS media_origins (
+                    media_id TEXT PRIMARY KEY,
+                    token_id INTEGER NOT NULL,
+                    project_id TEXT,
+                    source TEXT DEFAULT 'unknown',
+                    created_at INTEGER NOT NULL
+                )
+            """)
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_media_origins_created_at "
+                "ON media_origins(created_at)"
+            )
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_project_id ON projects(project_id)"
@@ -1845,6 +1859,79 @@ class Database:
                         (total_rows - max_entries,),
                     )
             await db.commit()
+
+    async def save_media_origin(
+        self,
+        media_id: str,
+        token_id: int,
+        project_id: Optional[str] = None,
+        source: str = "unknown",
+        max_rows: int = 20000,
+    ) -> None:
+        """Persist media_id -> (token_id, project_id) ownership for multi-account routing."""
+        cleaned = str(media_id or "").strip()
+        if not cleaned or token_id is None:
+            return
+        now = int(time.time())
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO media_origins (media_id, token_id, project_id, source, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    token_id = excluded.token_id,
+                    project_id = COALESCE(excluded.project_id, media_origins.project_id),
+                    source = excluded.source,
+                    created_at = excluded.created_at
+                """,
+                (
+                    cleaned,
+                    int(token_id),
+                    str(project_id or "").strip() or None,
+                    str(source or "unknown"),
+                    now,
+                ),
+            )
+            if max_rows > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM media_origins")
+                row = await cursor.fetchone()
+                total = int(row[0]) if row else 0
+                if total > max_rows:
+                    excess = total - max_rows
+                    await db.execute(
+                        """
+                        DELETE FROM media_origins
+                        WHERE media_id IN (
+                            SELECT media_id FROM media_origins
+                            ORDER BY created_at ASC, media_id ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (excess,),
+                    )
+            await db.commit()
+
+    async def get_media_origin(self, media_id: str) -> Optional[dict]:
+        """Look up owning token_id and project_id for a Flow media_id."""
+        cleaned = str(media_id or "").strip()
+        if not cleaned:
+            return None
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT media_id, token_id, project_id, source, created_at "
+                "FROM media_origins WHERE media_id = ?",
+                (cleaned,),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "media_id": row[0],
+                "token_id": int(row[1]),
+                "project_id": row[2],
+                "source": row[3],
+                "created_at": int(row[4]),
+            }
 
     async def get_video_media_origin(
         self, media_id: str

@@ -1446,6 +1446,16 @@ class FlowUpsampleRequest(BaseModel):
     aspectRatio: Optional[str] = None
 
 
+class FlowCropRequest(BaseModel):
+    mediaId: Optional[str] = None
+    image: Optional[str] = None
+    top: float = 0.0
+    left: float = 0.0
+    bottom: float = 1.0
+    right: float = 1.0
+    aspectRatio: Optional[str] = None
+
+
 async def _load_flow_tool_image_bytes(image_str: str) -> bytes:
     cleaned = str(image_str or "").strip()
     if not cleaned:
@@ -1479,13 +1489,37 @@ async def _prepare_flow_image_tool_context(
     require_media: bool = False,
 ):
     handler = _ensure_generation_handler()
+    required_token_id = None
+    origin_project_id = None
+    resolved_media_id = (media_id or "").strip() or None
+    if resolved_media_id and hasattr(handler.flow_client, "lookup_media_origin"):
+        try:
+            origin = await handler.flow_client.lookup_media_origin(resolved_media_id)
+        except Exception as exc:
+            debug_logger.log_warning(f"[FLOW_TOOL] Media origin lookup failed: {type(exc).__name__}")
+            raise HTTPException(status_code=503, detail="无法查询图片来源") from exc
+        if origin:
+            required_token_id = origin["token_id"]
+            origin_project_id = origin["project_id"]
+            try:
+                project = await handler.token_manager.find_generation_project(
+                    origin_project_id, None
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="图片来源项目不可用") from exc
+            if not project or project.token_id != required_token_id:
+                raise HTTPException(status_code=409, detail="图片来源与项目归属不匹配")
+
     token = await handler.load_balancer.select_token(
         for_image_generation=True,
         model=model_for_tier,
         reserve=False,
         enforce_concurrency_filter=False,
         track_pending=False,
+        required_token_id=required_token_id,
     )
+    if required_token_id is not None and (not token or token.id != required_token_id):
+        raise HTTPException(status_code=503, detail="图片来源账号不可用")
     if not token:
         reason = None
         if hasattr(handler.load_balancer, "get_unavailable_reason"):
@@ -1499,8 +1533,7 @@ async def _prepare_flow_image_tool_context(
     if not token:
         raise HTTPException(status_code=503, detail="Failed to validate Flow token")
 
-    project_id = await handler.token_manager.ensure_project_exists(token.id)
-    resolved_media_id = (media_id or "").strip() or None
+    project_id = origin_project_id or await handler.token_manager.ensure_project_exists(token.id)
     if not resolved_media_id and image:
         image_bytes = await _load_flow_tool_image_bytes(image)
         upload_aspect = _normalize_tool_aspect_ratio(aspect_ratio) or "IMAGE_ASPECT_RATIO_LANDSCAPE"
@@ -1700,6 +1733,47 @@ async def flow_get_svg(
             token_id=token.id,
             google_cookies=getattr(token, "google_cookies", None),
         )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+
+
+@router.post("/v1/flow/images/crop")
+async def flow_crop_image(
+    request: FlowCropRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Crop a Flow image using normalized bounds [top, left, bottom, right] in [0, 1] via sAVZzc."""
+    if not (
+        0.0 <= float(request.top) < float(request.bottom) <= 1.0
+        and 0.0 <= float(request.left) < float(request.right) <= 1.0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid crop bounds: require 0 <= top < bottom <= 1 and 0 <= left < right <= 1",
+        )
+    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+        model_for_tier="gemini-flow-segments",
+        media_id=request.mediaId,
+        image=request.image,
+        aspect_ratio=request.aspectRatio,
+        require_media=True,
+    )
+    try:
+        return await handler.flow_client.crop_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            request.top,
+            request.left,
+            request.bottom,
+            request.right,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
