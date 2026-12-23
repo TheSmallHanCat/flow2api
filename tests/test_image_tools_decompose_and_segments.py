@@ -1,20 +1,22 @@
 import asyncio
+import base64
 import io
+import json
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 from PIL import Image
 
+from src.api import routes
 from src.services.flow_frontend import FlowFrontendMixin
 from src.services.image_tools import (
-    compute_alpha_box,
-    compute_pixel_box,
     download_and_package_layers,
     enrich_segments_result,
-    is_retryable_flow_tool_error,
 )
 
 
@@ -36,23 +38,41 @@ class _FakeLayersClient(FlowFrontendMixin):
     def __init__(self):
         self.called_ids = []
 
-    async def get_media(self, at, media_name, google_cookies=None, token_id=None, project_id=None):
+    async def get_media(
+        self, at, media_name, google_cookies=None, token_id=None, project_id=None
+    ):
         self.called_ids.append(media_name)
         if media_name.startswith("11111111-"):
-            return {"image": {"generatedImage": {"fifeUrl": "https://cdn.example/bg.jpg"}}}
+            return {
+                "image": {"generatedImage": {"fifeUrl": "https://cdn.example/bg.jpg"}}
+            }
         if media_name.startswith("22222222-"):
-            return {"image": {"generatedImage": {"fifeUrl": "https://cdn.example/fg.png"}}}
+            return {
+                "image": {"generatedImage": {"fifeUrl": "https://cdn.example/fg.png"}}
+            }
         raise RuntimeError("NOT_FOUND")
 
 
 class ImageToolsDecomposeAndSegmentsTests(unittest.TestCase):
     def test_resolve_frontend_layers_prioritizes_name_over_media_id(self):
         client = _FakeLayersClient()
-        payload = [[
-            ["11111111-1111-4111-8111-111111111111", None, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
-            ["22222222-2222-4222-8222-222222222222", None, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"],
-        ]]
-        res = asyncio.run(client._resolve_frontend_layers_response(payload, project_id="proj-1"))
+        payload = [
+            [
+                [
+                    "11111111-1111-4111-8111-111111111111",
+                    None,
+                    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                ],
+                [
+                    "22222222-2222-4222-8222-222222222222",
+                    None,
+                    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                ],
+            ]
+        ]
+        res = asyncio.run(
+            client._resolve_frontend_layers_response(payload, project_id="proj-1")
+        )
         self.assertEqual(res["frontendRpc"], "b7qELb+as29s")
         self.assertEqual(len(res["layers"]), 2)
         self.assertTrue(res["layers"][0]["is_background"])
@@ -79,8 +99,18 @@ class ImageToolsDecomposeAndSegmentsTests(unittest.TestCase):
                 download_and_package_layers(
                     {
                         "layers": [
-                            {"index": 0, "is_background": True, "name": "bg", "url": "https://cdn/bg.png"},
-                            {"index": 1, "is_background": False, "name": "fg", "url": "https://cdn/fg.png"},
+                            {
+                                "index": 0,
+                                "is_background": True,
+                                "name": "bg",
+                                "url": "https://cdn/bg.png",
+                            },
+                            {
+                                "index": 1,
+                                "is_background": False,
+                                "name": "fg",
+                                "url": "https://cdn/fg.png",
+                            },
                         ]
                     },
                     media_id="media-1",
@@ -90,7 +120,9 @@ class ImageToolsDecomposeAndSegmentsTests(unittest.TestCase):
                 )
             )
             self.assertTrue(res["zip_url"].startswith("http://localhost:8000/tmp/"))
-            self.assertTrue(res["composite_preview_url"].startswith("http://localhost:8000/tmp/"))
+            self.assertTrue(
+                res["composite_preview_url"].startswith("http://localhost:8000/tmp/")
+            )
             self.assertEqual(
                 res["layers"][1]["alpha_box"],
                 {"x1": 10, "y1": 12, "x2": 30, "y2": 40, "width": 20, "height": 28},
@@ -125,16 +157,175 @@ class ImageToolsDecomposeAndSegmentsTests(unittest.TestCase):
             with Image.open(crop_file) as cropped:
                 self.assertEqual(cropped.size, (60, 100))
 
-    def test_retryable_flow_tool_error_policy(self):
-        self.assertFalse(is_retryable_flow_tool_error(RuntimeError("FLOW_SDK_REQUIRED")))
-        self.assertFalse(is_retryable_flow_tool_error(RuntimeError("MODEL_REQUIREMENT_MISMATCH")))
-        self.assertFalse(is_retryable_flow_tool_error(RuntimeError("code=[3] INVALID_ARGUMENT")))
-        self.assertTrue(
-            is_retryable_flow_tool_error(
-                RuntimeError("code=[7] PERMISSION_DENIED"), has_fixed_media_id=True
+
+class ImageToolRoutesTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cache = Path(temp.name)
+        token = SimpleNamespace(id=3, at="local", google_cookies=None)
+        self.client = SimpleNamespace(
+            decompose_image_layers=AsyncMock(
+                return_value={
+                    "layers": [
+                        {"index": 0, "name": "bg", "url": "https://cdn.example/layer"}
+                    ]
+                }
+            ),
+            segment_image=AsyncMock(
+                return_value={"segments": [{"box": [0, 0, 500, 500]}]}
+            ),
+            upload_image=AsyncMock(return_value="uploaded"),
+        )
+        self.handler = SimpleNamespace(
+            flow_client=self.client,
+            load_balancer=SimpleNamespace(select_token=AsyncMock(return_value=token)),
+            token_manager=SimpleNamespace(
+                ensure_valid_token=AsyncMock(return_value=token),
+                ensure_project_exists=AsyncMock(return_value="project"),
+            ),
+            file_cache=SimpleNamespace(cache_dir=self.cache),
+            _get_base_url=lambda state: state["base_url"],
+            _log_request=AsyncMock(),
+        )
+        self.enterContext(patch.object(routes, "generation_handler", self.handler))
+        self.download = self.enterContext(
+            patch.object(
+                routes,
+                "retrieve_image_data",
+                new=AsyncMock(return_value=_make_png(40, 32)),
             )
         )
-        self.assertTrue(is_retryable_flow_tool_error(HTTPException(status_code=503, detail="busy")))
+        self.http = SimpleNamespace(
+            headers={"host": "localhost", "x-forwarded-proto": "https"}
+        )
+        self.request = routes.FlowMediaToolRequest(
+            mediaId="source", download_local=True
+        )
+
+    def assert_one_submission(self, status):
+        self.client.decompose_image_layers.assert_awaited_once()
+        self.handler.load_balancer.select_token.assert_awaited_once()
+        self.handler._log_request.assert_awaited_once()
+        self.assertEqual(
+            self.handler._log_request.await_args.kwargs["status_code"], status
+        )
+
+    async def test_write_failure_does_not_repeat_upload_or_decomposition(self):
+        self.request.mediaId = None
+        self.request.image = base64.b64encode(_make_png(40, 32)).decode()
+        with patch.object(Path, "write_bytes", side_effect=OSError("disk full")):
+            with self.assertRaises(HTTPException) as raised:
+                await routes.flow_decompose_image_layers(self.request, self.http)
+        self.assertEqual(raised.exception.status_code, 500)
+        self.assertIn("local storage", raised.exception.detail)
+        self.client.upload_image.assert_awaited_once()
+        self.assert_one_submission(500)
+
+    async def test_decode_failure_does_not_repeat_decomposition(self):
+        self.download.return_value = b"invalid"
+        with self.assertRaises(HTTPException) as raised:
+            await routes.flow_decompose_image_layers(self.request, self.http)
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertIn("decode", raised.exception.detail)
+        self.assert_one_submission(502)
+
+    async def test_upstream_denial_does_not_rotate_accounts(self):
+        self.client.decompose_image_layers.side_effect = RuntimeError(
+            "PERMISSION_DENIED"
+        )
+        with self.assertRaises(HTTPException) as raised:
+            await routes.flow_decompose_image_layers(self.request, self.http)
+        self.assertEqual(raised.exception.status_code, 403)
+        self.download.assert_not_awaited()
+        self.assert_one_submission(403)
+
+    async def test_download_failure_is_explicit(self):
+        self.download.return_value = None
+        with self.assertRaises(HTTPException) as raised:
+            await routes.flow_decompose_image_layers(self.request, self.http)
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertIn("download", raised.exception.detail)
+        self.assert_one_submission(502)
+
+    async def test_layer_format_matches_file_and_archive(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 12)).save(buf, format="BMP")
+        self.download.return_value = buf.getvalue()
+        result = await routes.flow_decompose_image_layers(self.request, self.http)
+        self.assert_one_submission(200)
+        layer = result["layers"][0]
+        self.assertEqual(layer["format"], "PNG")
+        self.assertTrue(layer["local_url"].endswith(".png"))
+        with Image.open(self.cache / layer["local_url"].split("/")[-1]) as img:
+            self.assertEqual(img.format, "PNG")
+        with zipfile.ZipFile(self.cache / result["zip_url"].split("/")[-1]) as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(manifest, result["manifest"])
+            self.assertEqual(manifest["source_media_id"], "source")
+            self.assertTrue(
+                zf.read(manifest["layers"][0]["file"]).startswith(b"\x89PNG")
+            )
+
+    async def test_empty_layers_have_consistent_fields(self):
+        self.client.decompose_image_layers.return_value = {"layers": []}
+        result = await routes.flow_decompose_image_layers(self.request, self.http)
+        self.assert_one_submission(200)
+        self.download.assert_not_awaited()
+        self.assertIsNone(result["zip_url"])
+        self.assertIsNone(result["composite_preview_url"])
+        self.assertEqual(
+            result["manifest"],
+            {
+                "source_media_id": "source",
+                "layer_count": 0,
+                "downloaded_count": 0,
+                "composite_preview_url": None,
+                "layers": [],
+            },
+        )
+
+    async def test_partial_download_marks_missing_layer_in_manifest(self):
+        self.client.decompose_image_layers.return_value["layers"].append(
+            {"index": 1, "name": "fg", "url": "https://cdn.example/fg"}
+        )
+        self.download.side_effect = [_make_png(40, 32), None]
+        result = await routes.flow_decompose_image_layers(self.request, self.http)
+        self.assert_one_submission(200)
+        manifest = result["manifest"]
+        self.assertEqual(manifest["downloaded_count"], 1)
+        self.assertEqual(manifest["layer_count"], 2)
+        self.assertFalse(manifest["layers"][1]["downloaded"])
+        self.assertNotIn("local_url", result["layers"][1])
+
+    async def test_crop_write_failure_does_not_resubmit(self):
+        request = routes.FlowMediaToolRequest(
+            image="https://cdn.example/source", include_crops=True
+        )
+        with patch.object(Image.Image, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(HTTPException) as raised:
+                await routes.flow_segment_image(request, self.http)
+        self.assertEqual(raised.exception.status_code, 500)
+        self.assertIn("local storage", raised.exception.detail)
+        self.client.upload_image.assert_awaited_once()
+        self.client.segment_image.assert_awaited_once()
+        self.handler.load_balancer.select_token.assert_awaited_once()
+        self.handler._log_request.assert_awaited_once()
+
+    async def test_segment_crops_reuse_downloaded_image(self):
+        request = routes.FlowMediaToolRequest(
+            image="https://cdn.example/source", include_crops=True
+        )
+        result = await routes.flow_segment_image(request, self.http)
+        self.download.assert_awaited_once_with(request.image)
+        self.client.upload_image.assert_awaited_once()
+        self.client.segment_image.assert_awaited_once()
+        self.assertEqual(result["mediaId"], "uploaded")
+        self.assertEqual(result["segments"][0]["crop_width"], 20)
+        self.assertEqual(result["segments"][0]["crop_height"], 16)
+        self.assertTrue(
+            result["segments"][0]["crop_url"].startswith("https://localhost/tmp/")
+        )
 
 
 if __name__ == "__main__":

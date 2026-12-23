@@ -889,16 +889,6 @@ class FlowFrontendMixin:
         """
         result = self._normalize_frontend_layers_response(payload)
         layers = result.get("layers") or []
-        get_media = getattr(self, "get_media", None)
-        if not layers or not callable(get_media):
-            return result
-
-        get_media_kwargs = self._build_get_media_kwargs(
-            get_media,
-            google_cookies=google_cookies,
-            token_id=token_id,
-            project_id=project_id,
-        )
         sem = asyncio.Semaphore(4)
 
         async def _resolve_layer(layer: Dict[str, Any]) -> bool:
@@ -915,16 +905,18 @@ class FlowFrontendMixin:
             for cand_id in candidates:
                 async with sem:
                     try:
-                        resolved = await get_media(
-                            getattr(self, "FRONTEND_ACCESS_TOKEN", ""),
+                        resolved = await self.get_media(
+                            self.FRONTEND_ACCESS_TOKEN,
                             cand_id,
-                            **get_media_kwargs,
+                            google_cookies=google_cookies,
+                            token_id=token_id,
+                            project_id=project_id,
                         )
                     except Exception as exc:
                         if self._is_frontend_auth_error(exc):
                             raise
                         debug_logger.log_warning(
-                            f"[FLOW_FRONTEND] b7qELb as29s get_media failed for layer={layer.get('index')} id={cand_id}: {exc}"
+                            f"[FLOW_FRONTEND] Failed to resolve layer {layer['index']}: {type(exc).__name__}"
                         )
                         continue
                 image_url = self._extract_resolved_image_url(resolved)

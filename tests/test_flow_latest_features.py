@@ -907,6 +907,7 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
 
         class FakeHandler:
             def __init__(self):
+                self._log_request = AsyncMock()
                 self.token = types.SimpleNamespace(
                     id=5,
                     at="at",
@@ -1067,6 +1068,7 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
             upsample_image=AsyncMock(),
         )
         fake_handler = types.SimpleNamespace(
+            _log_request=AsyncMock(),
             flow_client=flow_client,
             load_balancer=types.SimpleNamespace(select_token=AsyncMock(return_value=token)),
             token_manager=types.SimpleNamespace(
