@@ -46,6 +46,24 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return str(original or "").strip()
 
 
+def is_content_policy_error(error: Any) -> bool:
+    """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
+    text = str(error or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "public_error_unsafe_generation",
+            "public_error_prominent_people_filter_failed",
+            "public_error_minor_detected",
+            "public_error_child_safety",
+            "public_error_sexual_content",
+            "public_error_violence",
+            "public_error_hate_speech",
+            "content_policy_violation",
+        )
+    )
+
+
 class ImageResultError(RuntimeError):
     """Flow accepted the image request, but its result could not be processed."""
 
@@ -707,6 +725,8 @@ class CurrentFlowClientMixin:
                 attempt["error"] = str(error)[:240]
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
+                if is_content_policy_error(error):
+                    raise
                 if submission_accepted:
                     # Propagate acceptance to the handler's native 2K fallback too.
                     raise ImageResultError(str(error)) from error

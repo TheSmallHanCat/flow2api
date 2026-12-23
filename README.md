@@ -9,6 +9,8 @@
 
 **一个功能完整的 OpenAI 兼容 API 服务，为 Flow 提供统一的接口**
 
+**简体中文** | [English](README_EN.md)
+
 </div>
 
 ## ❤️赞助商
@@ -25,6 +27,17 @@
   Thanks to <strong>useapi.net</strong> for sponsoring this project! <strong>One subscription, every API</strong>: useapi.net runs hosted APIs on your own Google account: <strong>Google Flow</strong> (Veo 3.1, audio-native <strong>Omni 1.2 Flash</strong> at 3 to 15 seconds with extend and voices, Nano Banana Pro), <strong>Google Vids</strong> (Omni 1.2 Flash 15-second videos, 30-second talking avatar videos from a photo, text to speech, <strong>no captcha</strong>, an allowance separate from Flow, so using both on one account roughly doubles your Omni capacity), <strong>Google Flow Music</strong> (full songs with Lyria 3.5), <strong>Gemini Notebook</strong> (NotebookLM) and <strong>Meta Muse</strong> (muse.ai, free plan included). Nothing to self-host. The same flat $15/month also covers Dreamina, Kling, PixVerse, MiniMax, Mureka, Runway and more. <a href="https://useapi.net/docs/articles/gemini-omni-1-2-flash-api?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Omni 1.2 guide</a> · <a href="https://useapi.net/docs/api-google-flow-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Flow docs</a> · <a href="https://useapi.net/docs/api-google-vids-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Vids docs</a> · <a href="https://buy.stripe.com/8x2aEX4Bd8Vh9PMg4qeUU03?client_reference_id=flow2api">Subscribe</a>
 </td>
 </tr>
+<tr>
+<td width="180" align="center" valign="middle">
+  <a href="https://www.ipwo.net/?ref=githubflow2api">
+    <img src="static/sponsors/ipwo-logo.png" alt="IPWO" width="150">
+  </a>
+</td>
+<td valign="middle">
+  感谢 <a href="https://www.ipwo.net/?ref=githubflow2api"><strong>IPWO</strong></a> 赞助本项目，为 AI 应用与自动化工作流提供稳定的网络连接支持。IPWO 提供全球住宅代理 IP 服务，拥有超过 9,000 万个住宅 IP，覆盖 195+ 个国家和地区，支持 HTTP(S) 和 SOCKS5。动态住宅代理可免费测试，静态住宅代理低至 <strong>9.9 元/月/条</strong>。优惠码：<code>0204</code>。<br>官网：<a href="https://www.ipwo.net/?ref=githubflow2api">www.ipwo.net</a><br><br>
+  Thanks to <a href="https://www.ipwo.net/?ref=githubflow2api"><strong>IPWO</strong></a> for sponsoring this project and providing reliable connectivity for AI applications and automated workflows. IPWO offers over 90 million residential IPs across 195+ countries and regions, with support for HTTP(S) and SOCKS5. Rotating residential proxies are available for a free trial. Static residential proxies start at <strong>¥9.90 per IP per month</strong>. Promo code: <code>0204</code>.<br>Website: <a href="https://www.ipwo.net/?ref=githubflow2api">www.ipwo.net</a>
+</td>
+</tr>
 </table>
 
 ## ✨ 核心特性
@@ -32,7 +45,7 @@
 - 🎨 **全规格图像生成** - 支持全部 **14 种宽高比** 与 **1K / 原生 2K（Nano Banana 3，失败或 Free 自动回退 `SPrCad`） / 4K / 8K（`LcEY2c` 异步放大）**，支持多轮连续对话生图/改图
 - 🧠 **Thinking 与交互式局部编辑** - 支持 Nano Banana 3 Thinking 变体（`BELUGA_THINKING_MED` + thinking 枚举）、`thinkingConfig.thinkingLevel` 与 6 类 `SegmentEdit`（`prompt` / `remove` / `isolate` / `preserve` / `color` / `move`）
 - 🧩 **Flow 高级图像工具** - 支持对象分割（`CsdYNb`）、图像拆图层（`b7qELb`）及分层 SVG 生成/读取（`NY6MHc` / `IeYTke`）
-- 🎬 **视频生成与原生续写** - 支持 Veo 3.1（T2V / I2V / 首尾帧 / R2V 多参考图 / Extend）与 Omni 1.2 Flash（3–15 秒文生/图生 + 3–10 秒原生音画续写并自动绑定源账号与 `project_id`）
+- 🎬 **视频生成与原生续写** - Veo 3.1 Lite 支持文生视频、图生视频、首尾帧和多图参考。Omni 1.2 Flash 支持 3–15 秒文生或图生视频，以及 3–10 秒原生音画续写。续写自动关联源视频的账号和 `project_id`。
 - 🔌 **双协议对外兼容** - 主推官方 **Gemini `generateContent` / `streamGenerateContent`** 标准格式（含 `responseMimeType: "image/svg+xml"`），同时兼容 **OpenAI `/v1/chat/completions`** 与 `/v1/flow/images/*` REST 接口
 - 🔄 **协议级账号与 Cookie 维护** - 定时刷新并校验完整 Google/Flow Cookie（支持 `hostOnly` 与双端域作用域、`browser/personal` 兜底），支持 `Free / Plus / Ult / Ultra (TIER1P5)` 分级调度、VideoFX Credits 实时查询与负载均衡
 - 📱 **双语管理台 & 运维监控** - 内置简体中文 / English Web 管理后台（默认 `admin/admin`）、模型测试页 `/test`、代理支持、`/health` 健康检查与 `/metrics` Prometheus 指标
@@ -173,7 +186,7 @@ curl -X POST "http://localhost:8000/v1/chat/completions" \
     "stream": true
   }'
 
-# 视频生成 / 多图 R2V / 视频续写（传 1-2 张图为 I2V 首尾帧，extend://<media_id> 为续写）
+# Omni 1.2 Flash 文生视频。续写时使用 omni-1.2-flash-extend，并通过 image_url 传入 extend://<media_id>。
 curl -X POST "http://localhost:8000/v1/chat/completions" \
   -H "Authorization: Bearer han1234" -H "Content-Type: application/json" \
   -d '{

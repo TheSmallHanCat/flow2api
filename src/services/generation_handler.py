@@ -23,7 +23,7 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
-from .flow_current import ImageResultError
+from .flow_current import ImageResultError, is_content_policy_error
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -1809,13 +1809,48 @@ class GenerationHandler:
         }
 
     def _mark_generation_failed(
-        self, generation_result: Optional[Dict[str, Any]], error_message: str
+        self,
+        generation_result: Optional[Dict[str, Any]],
+        error_message: str,
+        *,
+        status_code: int = 500,
+        error_code: Optional[str] = None,
+        cause: Optional[Exception] = None,
     ):
-        """????????????????????"""
-        if isinstance(generation_result, dict):
-            generation_result["success"] = False
-            generation_result["error_message"] = error_message
-            generation_result["error_emitted"] = True
+        """保存响应状态；轮询异常转成用户提示前，按原始异常判断错误归属。"""
+        if generation_result is not None:
+            generation_result.update(
+                success=False,
+                error_message=error_message,
+                error_emitted=True,
+                status_code=status_code,
+                error_code=error_code,
+                count_token_error=status_code != 400
+                and error_code != "content_policy_violation"
+                and self._should_count_token_error(
+                    cause if cause is not None else error_message
+                ),
+            )
+
+    def _generation_error_response(
+        self,
+        generation_result: Optional[Dict[str, Any]],
+        message: str,
+        status_code: int,
+        *,
+        error_code: Optional[str] = None,
+        cause: Optional[Exception] = None,
+    ) -> str:
+        self._mark_generation_failed(
+            generation_result,
+            message,
+            status_code=status_code,
+            error_code=error_code,
+            cause=cause,
+        )
+        return self._create_error_response(
+            message, status_code=status_code, error_code=error_code
+        )
 
     def _mark_generation_succeeded(self, generation_result: Optional[Dict[str, Any]]):
         """???????"""
@@ -2345,18 +2380,30 @@ class GenerationHandler:
 
                 # 6. 记录使用
                 if not generation_result.get("success"):
-                    raw_error_msg = generation_result.get("error_message") or ""
-                    error_msg = raw_error_msg or "生成未成功完成"
+                    error_msg = generation_result.get("error_message") or "生成未成功完成"
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
-                    if token:
-                        if self._should_count_token_error(raw_error_msg):
-                            await self.token_manager.record_error(token.id)
-                        else:
-                            debug_logger.log_info(
-                                f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={raw_error_msg[:200]}"
-                            )
+                    policy_refused = (
+                        generation_result.get("error_code") == "content_policy_violation"
+                        or is_content_policy_error(error_msg)
+                    )
+                    failure_status = (
+                        400
+                        if policy_refused
+                        else generation_result.get("status_code", 500)
+                    )
+                    failure_error_code = generation_result.get("error_code") or (
+                        "content_policy_violation"
+                        if policy_refused
+                        else "generation_failed"
+                    )
+                    if (
+                        token
+                        and generation_result.get("count_token_error", True)
+                        and not policy_refused
+                    ):
+                        await self.token_manager.record_error(token.id)
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
                     perf_trace["status"] = "failed"
@@ -2370,7 +2417,7 @@ class GenerationHandler:
                         request_operation,
                         request_payload,
                         {"error": error_msg, "performance": perf_trace},
-                        500,
+                        failure_status,
                         duration,
                         log_id=request_log_state.get("id"),
                         status_text="failed",
@@ -2379,7 +2426,11 @@ class GenerationHandler:
                     if not generation_result.get("error_emitted"):
                         if stream:
                             yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                        yield self._create_error_response(error_msg, status_code=500)
+                        yield self._create_error_response(
+                            error_msg,
+                            status_code=failure_status,
+                            error_code=failure_error_code,
+                        )
                     return
 
                 is_video = generation_type == "video"
@@ -2478,9 +2529,11 @@ class GenerationHandler:
             except Exception as e:
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
+                policy_refused = is_content_policy_error(e)
                 is_quota_error = self._is_quota_exhausted_error(e)
                 if (
                     token
+                    and not policy_refused
                     and (is_quota_error or self._is_unusual_activity_error(e))
                     # 提交结果不确定时换号可能导致重复生成
                     and not getattr(e, "submission_uncertain", False)
@@ -2531,6 +2584,12 @@ class GenerationHandler:
                         )
 
                 # 先将最终失败状态落库，再返回错误响应，避免日志停在 102。
+                final_status_code = 400 if policy_refused else 500
+                final_error_code = (
+                    "content_policy_violation"
+                    if policy_refused
+                    else "generation_failed"
+                )
                 duration = time.time() - start_time
                 record_generation_result(generation_type or "unknown", "failed", duration)
                 perf_trace["status"] = "failed"
@@ -2544,7 +2603,7 @@ class GenerationHandler:
                     request_operation if generation_type else "generate_unknown",
                     request_payload if "request_payload" in locals() else {"model": model},
                     {"error": error_msg, "performance": perf_trace},
-                    500,
+                    final_status_code,
                     duration,
                     log_id=request_log_state.get("id"),
                     status_text="failed",
@@ -2552,7 +2611,11 @@ class GenerationHandler:
                 )
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                yield self._create_error_response(error_msg, status_code=500)
+                yield self._create_error_response(
+                    error_msg,
+                    status_code=final_status_code,
+                    error_code=final_error_code,
+                )
             finally:
                 if token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
                     try:
@@ -2609,14 +2672,32 @@ class GenerationHandler:
         reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
-        if isinstance(error, ImageResultError):
+        if isinstance(error, (ImageResultError, TimeoutError, ConnectionError)):
+            return False
+        if is_content_policy_error(error):
             return False
 
         error_text = str(error or "").strip().lower()
         if not error_text:
             return True
 
+        # Flow 客户端会把部分底层网络异常包装为带错误码的文本。
+        if re.search(r"curl: \((?:5|6|7|28|35|52|56|60|97)\)", error_text):
+            return False
         non_token_fault_markers = (
+            "tunnel connection failed",
+            "connect tunnel failed",
+            "could not resolve host",
+            "could not resolve proxy",
+            "proxyerror",
+            "connection reset by peer",
+            "connection refused",
+            "empty reply from server",
+            "ssl_error_syscall",
+            "connection timed out",
+            "operation timed out",
+            "视频生成超时",
+            "视频状态查询超时",
             "failed to obtain recaptcha token",
             "recaptcha evaluation failed",
             "recaptcha 验证失败",
@@ -2803,8 +2884,10 @@ class GenerationHandler:
                     native_2k_used = True
                     upsample_resolution = None
                 except Exception as native_err:
-                    if getattr(native_err, "outcome_unknown", False) or getattr(
-                        native_err, "submission_uncertain", False
+                    if (
+                        is_content_policy_error(native_err)
+                        or getattr(native_err, "outcome_unknown", False)
+                        or getattr(native_err, "submission_uncertain", False)
                     ):
                         raise
                     debug_logger.log_warning(
@@ -2885,10 +2968,9 @@ class GenerationHandler:
                 if item_url:
                     image_entries.append((item.get("name"), str(item_url)))
             if not image_entries:
-                self._mark_generation_failed(
-                    generation_result, "\u751f\u6210\u7ed3\u679c\u4e3a\u7a7a"
+                yield self._generation_error_response(
+                    generation_result, "生成结果为空", 502
                 )
-                yield self._create_error_response("生成结果为空", status_code=502)
                 return
 
             media_id, image_url = image_entries[0]
@@ -3393,11 +3475,8 @@ class GenerationHandler:
             response_state = self._create_response_state()
 
         if not images:
-            self._mark_generation_failed(
-                generation_result, "图像拆图层需要至少提供 1 张输入图片"
-            )
-            yield self._create_error_response(
-                "图像拆图层需要至少提供 1 张输入图片", status_code=400
+            yield self._generation_error_response(
+                generation_result, "图像拆图层需要至少提供 1 张输入图片", 400
             )
             return
 
@@ -3439,11 +3518,8 @@ class GenerationHandler:
             response_state = self._create_response_state()
 
         if not images:
-            self._mark_generation_failed(
-                generation_result, "对象分割需要至少提供 1 张输入图片"
-            )
-            yield self._create_error_response(
-                "对象分割需要至少提供 1 张输入图片", status_code=400
+            yield self._generation_error_response(
+                generation_result, "对象分割需要至少提供 1 张输入图片", 400
             )
             return
 
@@ -3550,8 +3626,9 @@ class GenerationHandler:
             if source_video_error:
                 if stream:
                     yield self._create_stream_chunk(f"{source_video_error}\n")
-                self._mark_generation_failed(generation_result, source_video_error)
-                yield self._create_error_response(source_video_error, status_code=400)
+                yield self._generation_error_response(
+                    generation_result, source_video_error, 400
+                )
                 return
 
             # ========== 验证和处理图片 ==========
@@ -3575,8 +3652,7 @@ class GenerationHandler:
                     error_msg = f"Omni 模型最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    yield self._create_error_response(error_msg, status_code=400)
+                    yield self._generation_error_response(generation_result, error_msg, 400)
                     return
 
             # I2V: 首尾帧模型 - 需要1-2张图片
@@ -3585,8 +3661,7 @@ class GenerationHandler:
                     error_msg = f"首尾帧模型需要 {min_images}-{max_images} 张图片，当前提供了 {image_count} 张"
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    yield self._create_error_response(error_msg, status_code=400)
+                    yield self._generation_error_response(generation_result, error_msg, 400)
                     return
 
             # R2V: 多图生成 - 当前上游协议最多 3 张参考图
@@ -3595,8 +3670,7 @@ class GenerationHandler:
                     error_msg = f"多图视频模型最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    yield self._create_error_response(error_msg, status_code=400)
+                    yield self._generation_error_response(generation_result, error_msg, 400)
                     return
 
             # ========== 上传图片 ==========
@@ -3817,8 +3891,7 @@ class GenerationHandler:
                     error_msg = "视频续写需要提供源视频的 mediaGenerationId，请在 image_url 中传入 extend://VIDEO_MEDIA_ID"
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    yield self._create_error_response(error_msg, status_code=400)
+                    yield self._generation_error_response(generation_result, error_msg, 400)
                     return
 
                 debug_logger.log_info(f"[EXTEND] 续写视频: {video_media_id}")
@@ -3940,11 +4013,9 @@ class GenerationHandler:
             # 获取task_id和operations
             operations = result.get("operations", [])
             if not operations:
-                self._mark_generation_failed(
-                    generation_result,
-                    "\u751f\u6210\u4efb\u52a1\u521b\u5efa\u5931\u8d25",
+                yield self._generation_error_response(
+                    generation_result, "生成任务创建失败", 502
                 )
-                yield self._create_error_response("生成任务创建失败", status_code=502)
                 return
 
             operation = operations[0]
@@ -4073,11 +4144,8 @@ class GenerationHandler:
             response_state = self._create_response_state()
 
         if not images:
-            self._mark_generation_failed(
-                generation_result, "图像拆图层需要至少提供 1 张输入图片"
-            )
-            yield self._create_error_response(
-                "图像拆图层需要至少提供 1 张输入图片", status_code=400
+            yield self._generation_error_response(
+                generation_result, "图像拆图层需要至少提供 1 张输入图片", 400
             )
             return
 
@@ -4119,11 +4187,8 @@ class GenerationHandler:
             response_state = self._create_response_state()
 
         if not images:
-            self._mark_generation_failed(
-                generation_result, "对象分割需要至少提供 1 张输入图片"
-            )
-            yield self._create_error_response(
-                "对象分割需要至少提供 1 张输入图片", status_code=400
+            yield self._generation_error_response(
+                generation_result, "对象分割需要至少提供 1 张输入图片", 400
             )
             return
 
@@ -4246,8 +4311,7 @@ class GenerationHandler:
                             f"[VIDEO POLL] 获取视频URL失败: media={media_name}, error={redirect_error}"
                         )
                         await self._fail_video_task(checked_operations, error_msg)
-                        self._mark_generation_failed(generation_result, error_msg)
-                        yield self._create_error_response(error_msg, status_code=502)
+                        yield self._generation_error_response(generation_result, error_msg, 502)
                         return
 
                     video_url = resolved_video["video_url"]
@@ -4264,6 +4328,7 @@ class GenerationHandler:
                             project_id,
                         )
 
+                    media_fetch_error = None
                     if not video_url:
                         media_name_for_fetch = operation.get("mediaName") or operation[
                             "operation"
@@ -4302,6 +4367,7 @@ class GenerationHandler:
                                         "[VIDEO] get_media returned empty encodedVideo"
                                     )
                             except Exception as fetch_err:
+                                media_fetch_error = fetch_err
                                 debug_logger.log_error(
                                     f"[VIDEO] Failed to fetch video via get_media: {fetch_err}"
                                 )
@@ -4309,8 +4375,9 @@ class GenerationHandler:
                     if not video_url:
                         error_msg = "视频生成成功但未获取到媒体地址"
                         await self._fail_video_task(checked_operations, error_msg)
-                        self._mark_generation_failed(generation_result, error_msg)
-                        yield self._create_error_response(error_msg, status_code=502)
+                        yield self._generation_error_response(
+                            generation_result, error_msg, 502, cause=media_fetch_error
+                        )
                         return
 
                     video_info["url"] = video_url
@@ -4464,7 +4531,7 @@ class GenerationHandler:
 
                 elif status == "MEDIA_GENERATION_STATUS_FAILED":
                     # 生成失败 - 提取错误信息
-                    error_info = operation.get("operation", {}).get("error", {})
+                    error_info = (operation.get("operation") or {}).get("error") or {}
                     error_code = error_info.get("code", "unknown")
                     error_message = error_info.get("message", "未知错误")
                     
@@ -4473,20 +4540,34 @@ class GenerationHandler:
                         checked_operations, f"{error_message} (code: {error_code})"
                     )
                     
-                    # 返回友好的错误消息，提示用户重试
-                    friendly_error = f"视频生成失败: {error_message}，请重试"
-                    self._mark_generation_failed(generation_result, friendly_error)
+                    is_content_policy = (
+                        is_content_policy_error(error_code)
+                        or is_content_policy_error(error_message)
+                    )
+                    if is_content_policy:
+                        friendly_error = f"视频生成失败: {error_message}"
+                        response_status = 400
+                        response_error_code = "content_policy_violation"
+                    else:
+                        # 返回友好的错误消息，提示用户重试
+                        friendly_error = f"视频生成失败: {error_message}，请重试"
+                        response_status = 502
+                        response_error_code = None
                     if stream:
                         yield self._create_stream_chunk(f"错误: {friendly_error}\n")
-                    yield self._create_error_response(friendly_error, status_code=502)
+                    yield self._generation_error_response(
+                        generation_result,
+                        friendly_error,
+                        response_status,
+                        error_code=response_error_code,
+                    )
                     return
 
                 elif status.startswith("MEDIA_GENERATION_STATUS_ERROR"):
                     # ??????
                     error_msg = f"视频生成失败: {status}"
                     await self._fail_video_task(checked_operations, error_msg)
-                    self._mark_generation_failed(generation_result, error_msg)
-                    yield self._create_error_response(error_msg, status_code=502)
+                    yield self._generation_error_response(generation_result, error_msg, 502)
                     return
                     
             except Exception as e:
@@ -4496,10 +4577,11 @@ class GenerationHandler:
                 if consecutive_poll_errors >= max_consecutive_poll_errors:
                     error_msg = f"视频状态查询失败: {self._normalize_error_message(e)}"
                     await self._fail_video_task(operations, error_msg)
-                    self._mark_generation_failed(generation_result, error_msg)
                     if stream:
                         yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                    yield self._create_error_response(error_msg, status_code=502)
+                    yield self._generation_error_response(
+                        generation_result, error_msg, 502, cause=e
+                    )
                     return
                 continue
 
@@ -4509,8 +4591,9 @@ class GenerationHandler:
         else:
             error_msg = f"视频生成超时 (超过 {int(poll_budget_seconds)} 秒仍未完成)"
         await self._fail_video_task(operations, error_msg)
-        self._mark_generation_failed(generation_result, error_msg)
-        yield self._create_error_response(error_msg, status_code=504)
+        yield self._generation_error_response(
+            generation_result, error_msg, 504, cause=last_poll_error
+        )
 
     # ========== 响应格式化 ==========
 
@@ -4600,7 +4683,13 @@ class GenerationHandler:
 
         return json.dumps(response, ensure_ascii=False)
 
-    def _create_error_response(self, error_message: str, status_code: int = 500) -> str:
+    def _create_error_response(
+        self,
+        error_message: str,
+        status_code: int = 500,
+        *,
+        error_code: Optional[str] = None,
+    ) -> str:
         """创建错误响应"""
         import json
 
@@ -4610,7 +4699,7 @@ class GenerationHandler:
                 "type": "server_error"
                 if status_code >= 500
                 else "invalid_request_error",
-                "code": "generation_failed",
+                "code": str(error_code or "generation_failed"),
                 "status_code": status_code,
             }
         }
