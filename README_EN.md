@@ -43,7 +43,7 @@
 - 🎨 **Full-Spec Image Generation** - Supports all **14 aspect ratios** and **1K / Native 2K (Nano Banana 3, with automatic `SPrCad` fallback on failure or Free accounts) / 4K / 8K (`LcEY2c` async upscaling)**, plus multi-turn conversational image generation and editing
 - 🧠 **Thinking & Interactive Local Editing** - Supports Nano Banana 3 Thinking variants (`BELUGA_THINKING_MED` + thinking enum), `thinkingConfig.thinkingLevel`, and 6 `SegmentEdit` actions (`prompt` / `remove` / `isolate` / `preserve` / `color` / `move`)
 - 🧩 **Advanced Flow Image Tools** - Supports object segmentation (`CsdYNb`), image layer decomposition (`b7qELb`), and layered SVG generation/retrieval (`NY6MHc` / `IeYTke`)
-- 🎬 **Video Generation & Native Extension** - Supports Veo 3.1 (T2V / I2V / first-and-last-frame / R2V multi-reference / Extend) and Omni 1.2 Flash (3–15s text/image-to-video + 3–10s native audio-video extension with automatic binding to the source account and `project_id`)
+- 🎬 **Video generation and extension** - Veo 3.1 Lite supports text, a starting image, first and last frames, or multiple reference images. Omni 1.2 Flash generates 3–15 seconds of video from text or images and extends video and audio by 3–10 seconds. Extensions use the original account and `project_id`.
 - 🔌 **Dual-Protocol Compatibility** - First-class support for the official **Gemini `generateContent` / `streamGenerateContent`** format (including `responseMimeType: "image/svg+xml"`), while remaining compatible with **OpenAI `/v1/chat/completions`** and dedicated `/v1/flow/images/*` REST endpoints
 - 🔄 **Protocol-Level Account & Cookie Maintenance** - Scheduled refresh and validation of full Google/Flow cookies (supporting `hostOnly` and dual-domain scoping, with `browser/personal` fallback), `Free / Plus / Ult / Ultra (TIER1P5)` tier-based routing, real-time VideoFX Credits querying, and load balancing
 - 📱 **Bilingual Admin Console & Monitoring** - Built-in Simplified Chinese / English web admin panel (default `admin/admin`), `/test` Model Tester page, proxy support, `/health` health check, and `/metrics` Prometheus metrics
@@ -184,7 +184,7 @@ curl -X POST "http://localhost:8000/v1/chat/completions" \
     "stream": true
   }'
 
-# Video generation / Multi-image R2V / Video extension (pass 1-2 images for I2V first/last frames, extend://<media_id> for extension)
+# Omni 1.2 Flash text-to-video. To extend a video, use omni-1.2-flash-extend and pass extend://<media_id> as an image_url.
 curl -X POST "http://localhost:8000/v1/chat/completions" \
   -H "Authorization: Bearer han1234" -H "Content-Type: application/json" \
   -d '{
