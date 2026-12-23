@@ -398,6 +398,7 @@ class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
         self.client._current_rpc.side_effect = [
             [[[[None, 20, 300, 400], "fox", 1]]],
             [[["Background", None, "33333333-3333-3333-3333-333333333333"]]],
+            ["https://flow-content.google/image/bg.png", proj],
             ["<svg><rect/></svg>", [["Layer 1", "image/svg+xml", None, "layer-id-1"]], None, None, None, None, None, "44444444-4444-4444-4444-444444444444"],
             ["44444444-4444-4444-4444-444444444444", None, "<svg><circle/></svg>", [["Layer A", "image/svg+xml", None, "layer-a"]]],
         ]
@@ -408,8 +409,9 @@ class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seg["segments"][0]["box"], [0, 20, 300, 400])
 
         layers = await self.client.decompose_image_layers("at", proj, "media-1", prompt="split fg/bg")
-        self.assertEqual(layers["frontendRpc"], "b7qELb")
+        self.assertEqual(layers["frontendRpc"], "b7qELb+as29s")
         self.assertEqual(layers["layers"][0]["name"], "Background")
+        self.assertEqual(layers["layers"][0]["url"], "https://flow-content.google/image/bg.png")
 
         svg_gen = await self.client.generate_svg_layers(
             "at", proj, "vector cat", aspect_ratio="21:9", source_media_id="media-1"
@@ -905,6 +907,7 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
 
         class FakeHandler:
             def __init__(self):
+                self._log_request = AsyncMock()
                 self.token = types.SimpleNamespace(
                     id=5,
                     at="at",
@@ -1065,6 +1068,7 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
             upsample_image=AsyncMock(),
         )
         fake_handler = types.SimpleNamespace(
+            _log_request=AsyncMock(),
             flow_client=flow_client,
             load_balancer=types.SimpleNamespace(select_token=AsyncMock(return_value=token)),
             token_manager=types.SimpleNamespace(

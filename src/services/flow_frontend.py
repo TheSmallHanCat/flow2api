@@ -2,6 +2,7 @@
 
 import hashlib
 import inspect
+import asyncio
 import json
 import math
 import contextvars
@@ -866,6 +867,7 @@ class FlowFrontendMixin:
             layers.append(
                 {
                     "index": idx,
+                    "is_background": idx == 0,
                     "name": name,
                     "mediaId": media_id or None,
                     "url": url or None,
@@ -873,6 +875,63 @@ class FlowFrontendMixin:
                 }
             )
         return {"layers": layers, "frontendRpc": "b7qELb"}
+
+    async def _resolve_frontend_layers_response(
+        self,
+        payload: Any,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Normalize b7qELb layers and resolve missing/lh3 URLs via as29s get_media.
+
+        Google Flow b7qELb typically returns layer entries with url=None where raw[0] (name)
+        is the as29s-resolvable media UUID and raw[2] (mediaId) is a workflow ID. We prioritize
+        layer["name"] and fall back to layer["mediaId"].
+        """
+        result = self._normalize_frontend_layers_response(payload)
+        layers = result.get("layers") or []
+        sem = asyncio.Semaphore(4)
+
+        async def _resolve_layer(layer: Dict[str, Any]) -> bool:
+            current_url = str(layer.get("url") or "").strip()
+            if current_url and "lh3.googleusercontent.com" not in current_url.lower():
+                return False
+
+            candidates: List[str] = []
+            for raw_id in (layer.get("name"), layer.get("mediaId")):
+                norm = self._normalize_frontend_image_media_id(raw_id)
+                if norm and self._find_uuid_value(norm) and norm not in candidates:
+                    candidates.append(norm)
+
+            for cand_id in candidates:
+                async with sem:
+                    try:
+                        resolved = await self.get_media(
+                            self.FRONTEND_ACCESS_TOKEN,
+                            cand_id,
+                            google_cookies=google_cookies,
+                            token_id=token_id,
+                            project_id=project_id,
+                        )
+                    except Exception as exc:
+                        if self._is_frontend_auth_error(exc):
+                            raise
+                        debug_logger.log_warning(
+                            f"[FLOW_FRONTEND] Failed to resolve layer {layer['index']}: {type(exc).__name__}"
+                        )
+                        continue
+                image_url = self._extract_resolved_image_url(resolved)
+                if image_url:
+                    layer["url"] = image_url
+                    return True
+            return False
+
+        outcomes = await asyncio.gather(*(_resolve_layer(layer) for layer in layers))
+        if any(outcomes):
+            result["frontendRpc"] = "b7qELb+as29s"
+        return result
 
     @staticmethod
     def _find_svg_markup(value: Any) -> str:

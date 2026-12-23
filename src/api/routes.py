@@ -1,5 +1,6 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 import asyncio
@@ -7,6 +8,7 @@ import base64
 import json
 import mimetypes
 import re
+import time
 from urllib.parse import urlparse
 
 from curl_cffi.requests import AsyncSession
@@ -35,6 +37,12 @@ from ..core.models import (
     ChatMessage,
     GeminiContent,
     GeminiGenerateContentRequest,
+)
+from ..services.image_tools import (
+    ImageDecodeError,
+    LayerDownloadError,
+    download_and_package_layers,
+    enrich_segments_result,
 )
 from ..services.generation_handler import (
     MODEL_CONFIG,
@@ -1427,6 +1435,8 @@ class FlowMediaToolRequest(BaseModel):
     image: Optional[str] = None
     prompt: Optional[str] = None
     aspectRatio: Optional[str] = None
+    include_crops: bool = False
+    download_local: bool = False
 
 
 class FlowSvgGenerateRequest(BaseModel):
@@ -1485,6 +1495,7 @@ async def _prepare_flow_image_tool_context(
     model_for_tier: Optional[str] = None,
     media_id: Optional[str] = None,
     image: Optional[str] = None,
+    image_bytes: Optional[bytes] = None,
     aspect_ratio: Optional[str] = None,
     require_media: bool = False,
 ):
@@ -1535,7 +1546,8 @@ async def _prepare_flow_image_tool_context(
 
     project_id = origin_project_id or await handler.token_manager.ensure_project_exists(token.id)
     if not resolved_media_id and image:
-        image_bytes = await _load_flow_tool_image_bytes(image)
+        if image_bytes is None:
+            image_bytes = await _load_flow_tool_image_bytes(image)
         upload_aspect = _normalize_tool_aspect_ratio(aspect_ratio) or "IMAGE_ASPECT_RATIO_LANDSCAPE"
         try:
             resolved_media_id = await handler.flow_client.upload_image(
@@ -1594,61 +1606,143 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
     raise HTTPException(status_code=502, detail=msg) from exc
 
 
+@asynccontextmanager
+async def _flow_image_tool_request(request: FlowMediaToolRequest, *, layers: bool):
+    """Prepare one account and log a single outcome for the complete request."""
+    handler = _ensure_generation_handler()
+    started = time.monotonic()
+    token = None
+    status = 500
+    summary = {}
+    try:
+        source = None
+        if not layers and not (request.mediaId or "").strip() and request.image:
+            source = await _load_flow_tool_image_bytes(request.image)
+        _, token, project, media_id = await _prepare_flow_image_tool_context(
+            model_for_tier="gemini-flow-layers" if layers else "gemini-flow-segments",
+            media_id=request.mediaId,
+            image=request.image,
+            image_bytes=source,
+            aspect_ratio=request.aspectRatio,
+            require_media=True,
+        )
+        yield handler, token, project, media_id, source, summary
+        status = 200
+    except HTTPException as exc:
+        status = exc.status_code
+        summary["error"] = "flow_request_failed"
+        raise
+    except LayerDownloadError as exc:
+        status = 502
+        summary["error"] = "layer_download_failed"
+        raise HTTPException(status, "Failed to download image layers") from exc
+    except ImageDecodeError as exc:
+        status = 502 if layers or not source else 400
+        summary["error"] = "image_decode_failed"
+        raise HTTPException(status, "Unable to decode image data") from exc
+    except OSError as exc:
+        summary["error"] = "image_write_failed"
+        raise HTTPException(500, "Failed to write image files to local storage") from exc
+    finally:
+        await handler._log_request(
+            token_id=token.id if token else None,
+            operation="flow_decompose_layers" if layers else "flow_segments",
+            request_data={
+                "has_media_id": bool(request.mediaId),
+                "has_image": bool(request.image),
+                "download_local": request.download_local,
+                "include_crops": request.include_crops,
+            },
+            response_data=summary,
+            status_code=status,
+            duration=time.monotonic() - started,
+        )
+
+
 @router.post("/v1/flow/images/segments")
 async def flow_segment_image(
     request: FlowMediaToolRequest,
+    http_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
-    """Run Flow CsdYNb object segmentation on an uploaded or existing mediaId."""
-    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
-        model_for_tier="gemini-flow-segments",
-        media_id=request.mediaId,
-        image=request.image,
-        aspect_ratio=request.aspectRatio,
-        require_media=True,
-    )
-    try:
-        result = await handler.flow_client.segment_image(
-            token.at,
-            project_id,
-            resolved_media_id,
-            token_id=token.id,
-            google_cookies=getattr(token, "google_cookies", None),
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _raise_flow_image_tool_error(exc)
-    return {"mediaId": resolved_media_id, **result}
+    """Run Flow segmentation and optionally crop the source image."""
+    async with _flow_image_tool_request(request, layers=False) as context:
+        handler, token, project, media_id, source, summary = context
+        try:
+            result = await handler.flow_client.segment_image(
+                token.at,
+                project,
+                media_id,
+                token_id=token.id,
+                google_cookies=token.google_cookies,
+            )
+            if request.include_crops and source is None and result["segments"]:
+                media = await handler.flow_client.get_media(
+                    token.at,
+                    media_id,
+                    project_id=project,
+                    token_id=token.id,
+                    google_cookies=token.google_cookies,
+                )
+                url = handler.flow_client._extract_resolved_image_url(media)
+                source = await retrieve_image_data(url) if url else None
+                if not source:
+                    raise HTTPException(502, "Failed to download the source image for cropping")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
+
+        summary["segment_count"] = len(result["segments"])
+        if source:
+            await enrich_segments_result(
+                result,
+                image_bytes=source,
+                include_crops=request.include_crops,
+                cache_dir=handler.file_cache.cache_dir,
+                base_url=handler._get_base_url(
+                    {"base_url": _get_request_base_url(http_request)}
+                ),
+            )
+        return {"mediaId": media_id, **result}
 
 
 @router.post("/v1/flow/images/decompose-layers")
 async def flow_decompose_image_layers(
     request: FlowMediaToolRequest,
+    http_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
-    """Run Flow b7qELb decompose-image-layers on an uploaded or existing mediaId."""
-    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
-        model_for_tier="gemini-flow-layers",
-        media_id=request.mediaId,
-        image=request.image,
-        aspect_ratio=request.aspectRatio,
-        require_media=True,
-    )
-    try:
-        result = await handler.flow_client.decompose_image_layers(
-            token.at,
-            project_id,
-            resolved_media_id,
-            prompt=request.prompt,
-            token_id=token.id,
-            google_cookies=getattr(token, "google_cookies", None),
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _raise_flow_image_tool_error(exc)
-    return {"mediaId": resolved_media_id, **result}
+    """Decompose the image once, then optionally package the returned layers."""
+    async with _flow_image_tool_request(request, layers=True) as context:
+        handler, token, project, media_id, _, summary = context
+        try:
+            result = await handler.flow_client.decompose_image_layers(
+                token.at,
+                project,
+                media_id,
+                prompt=request.prompt,
+                token_id=token.id,
+                google_cookies=token.google_cookies,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
+
+        summary["layer_count"] = len(result["layers"])
+        if request.download_local:
+            await download_and_package_layers(
+                result,
+                media_id=media_id,
+                downloader=retrieve_image_data,
+                cache_dir=handler.file_cache.cache_dir,
+                base_url=handler._get_base_url(
+                    {"base_url": _get_request_base_url(http_request)}
+                ),
+            )
+            summary["downloaded_count"] = result["manifest"]["downloaded_count"]
+        return {"mediaId": media_id, **result}
 
 
 @router.post("/v1/flow/images/svg")
