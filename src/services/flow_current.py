@@ -14,6 +14,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from ..core.account_tiers import (
+    KNOWN_PAYGATE_TIERS,
+    PAYGATE_TIER_NOT_PAID,
+    PAYGATE_TIER_ONE,
+    PAYGATE_TIER_TIER1P5,
+    PAYGATE_TIER_TWO,
+    canonicalize_paygate_tier,
+)
 from ..core.logger import debug_logger
 from .browser_cookie_utils import validate_flow_cookie_storage
 from .flow_cookies import FlowCookieJar
@@ -68,50 +76,42 @@ class ImageResultError(RuntimeError):
     outcome_unknown = True
 
 
-FLOW_PAYGATE_TIER_BY_NUMBER: Dict[int, str] = {
-    1: "PAYGATE_TIER_ONE",
-    2: "PAYGATE_TIER_TWO",
-    3: "PAYGATE_TIER_NOT_PAID",
-    8: "PAYGATE_TIER_TIER1P5",
+FLOW_PAYGATE_TIER_BY_NUMBER = {
+    1: PAYGATE_TIER_ONE,
+    2: PAYGATE_TIER_TWO,
+    3: PAYGATE_TIER_NOT_PAID,
+    8: PAYGATE_TIER_TIER1P5,
 }
 
 
-def _extract_nzlxg_paygate_tier(values: Any, credits: int) -> str:
-    """Decode nzlxg PaygateTier enum from values[1] when present, falling back to credits."""
-    if isinstance(values, list) and len(values) > 1:
-        raw_tier = values[1]
-        if isinstance(raw_tier, int) and not isinstance(raw_tier, bool):
-            mapped = FLOW_PAYGATE_TIER_BY_NUMBER.get(raw_tier)
-            if mapped:
-                return mapped
-        elif isinstance(raw_tier, str) and raw_tier.strip().upper().startswith(
-            "PAYGATE_TIER_"
-        ):
-            return raw_tier.strip().upper()
-    return "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
-
-
-def _extract_nzlxg_next_refresh_at(values: Any) -> Optional[int]:
-    """Extract next credit refresh Unix timestamp from nzlxg payload slot [6] when present."""
-    if not isinstance(values, list) or len(values) <= 6:
+def _nzlxg_integer(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
         return None
-    slot = values[6]
-    if (
-        isinstance(slot, list)
-        and slot
-        and isinstance(slot[0], (int, float))
-        and not isinstance(slot[0], bool)
-    ):
-        ts = int(slot[0])
-        if ts > 1_000_000_000:
-            return ts
-    if (
-        isinstance(slot, (int, float))
-        and not isinstance(slot, bool)
-        and int(slot) > 1_000_000_000
-    ):
-        return int(slot)
+    if isinstance(value, int) or (isinstance(value, float) and value.is_integer()):
+        return int(value)
+    if isinstance(value, str) and value.strip().isdecimal():
+        return int(value.strip())
     return None
+
+
+def _extract_nzlxg_paygate_tier(values: list, credits: int) -> str:
+    """Use the tier field when known, retaining the balance-based default for older replies."""
+    raw = values[1] if len(values) > 1 else None
+    tier = FLOW_PAYGATE_TIER_BY_NUMBER.get(_nzlxg_integer(raw))
+    if tier is None and isinstance(raw, str):
+        tier = canonicalize_paygate_tier(raw)
+    if tier in KNOWN_PAYGATE_TIERS:
+        return tier
+    return PAYGATE_TIER_ONE if credits > 0 else PAYGATE_TIER_NOT_PAID
+
+
+def _extract_nzlxg_next_refresh_at(values: list) -> Optional[int]:
+    """Read Unix seconds from a scalar or [seconds, nanoseconds] timestamp."""
+    slot = values[6] if len(values) > 6 else None
+    if isinstance(slot, list):
+        slot = slot[0] if slot else None
+    seconds = _nzlxg_integer(slot)
+    return seconds if seconds is not None and seconds > 1_000_000_000 else None
 
 
 class CurrentFlowClientMixin:
@@ -301,14 +301,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
         )
         values = payload if isinstance(payload, list) else []
-        credits = next(
-            (
-                int(value)
-                for value in values
-                if isinstance(value, (int, float)) and not isinstance(value, bool)
-            ),
-            0,
-        )
+        # Only slot zero is a balance. Later fields include tier and timestamp numbers.
+        credits = (_nzlxg_integer(values[0]) or 0) if values else 0
         return {
             "credits": credits,
             "userPaygateTier": _extract_nzlxg_paygate_tier(values, credits),

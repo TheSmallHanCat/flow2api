@@ -59,6 +59,31 @@ class NzlxgPaygateTierParsingTests(unittest.TestCase):
         self.assertEqual(result["nextRefreshAt"], 1767225600)
         self.assertEqual(result["frontendRpc"], "nzlxg")
 
+    def test_balance_tier_and_refresh_are_read_from_independent_fields(self):
+        cases = [
+            ([None, 8], 0, PAYGATE_TIER_TIER1P5),
+            (["25000", 2], 25000, PAYGATE_TIER_TWO),
+            ([25000, "8"], 25000, PAYGATE_TIER_TIER1P5),
+            ([0, "PAYGATE_TIER_ONE_POINT_FIVE"], 0, PAYGATE_TIER_TIER1P5),
+            ([False, True, 4000], 0, PAYGATE_TIER_NOT_PAID),
+            (["", 3, 9], 0, PAYGATE_TIER_NOT_PAID),
+            ([500, 99], 500, PAYGATE_TIER_ONE),
+            ([], 0, PAYGATE_TIER_NOT_PAID),
+        ]
+        for payload, credits, tier in cases:
+            with self.subTest(payload=payload):
+                result = asyncio.run(_DummyCurrentClient(payload).get_credits())
+                self.assertEqual(result["credits"], credits)
+                self.assertEqual(result["userPaygateTier"], tier)
+                self.assertIsNone(result["nextRefreshAt"])
+
+    def test_refresh_timestamp_accepts_numeric_string_seconds(self):
+        for slot in ("1767225600", ["1767225600", 123]):
+            self.assertEqual(
+                _extract_nzlxg_next_refresh_at([0, 3, None, None, None, None, slot]),
+                1767225600,
+            )
+
     def test_tier_alias_and_4k_entitlement(self):
         self.assertEqual(
             normalize_user_paygate_tier("PAYGATE_TIER_ONE_POINT_FIVE"),
