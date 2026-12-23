@@ -1,10 +1,14 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 import asyncio
 import base64
+import hashlib
 import json
+import os
+import uuid
 import mimetypes
 import re
 from urllib.parse import urlparse
@@ -20,7 +24,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, JSONResponse, Response, StreamingResponse
 
 from ..core.auth import AuthManager, verify_api_key_flexible
 from ..core.logger import debug_logger
@@ -1444,10 +1448,52 @@ class FlowUpsampleRequest(BaseModel):
     aspectRatio: Optional[str] = None
 
 
+_REF_SHA256_RE = re.compile(r"^(?:ref://)?([0-9a-fA-F]{64})$")
+_MAX_MEDIA_UPLOAD_BYTES = 32 * 1024 * 1024
+
+
+def _get_media_uploads_dir() -> Path:
+    base = Path(os.environ.get("FLOW2API_MEDIA_UPLOADS_DIR", "/app/tmp/media_uploads"))
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        base = Path("tmp/media_uploads")
+        base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _resolve_ref_upload_bytes(raw_ref: str) -> Optional[bytes]:
+    m = _REF_SHA256_RE.match(str(raw_ref or "").strip())
+    if not m:
+        return None
+    sha = m.group(1).lower()
+    target = _get_media_uploads_dir() / f"{sha}.bin"
+    if target.exists() and target.is_file():
+        return target.read_bytes()
+    return None
+
+
+def _sniff_image_mime(raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "application/octet-stream"
+
+
 async def _load_flow_tool_image_bytes(image_str: str) -> bytes:
     cleaned = str(image_str or "").strip()
     if not cleaned:
         raise HTTPException(status_code=400, detail="image cannot be empty")
+    if cleaned.lower().startswith("ref://"):
+        ref_bytes = _resolve_ref_upload_bytes(cleaned)
+        if ref_bytes is None:
+            raise HTTPException(status_code=404, detail=f"Media reference not found: {cleaned}")
+        return ref_bytes
     if (
         cleaned.startswith("data:")
         or cleaned.startswith("http://")
@@ -1776,6 +1822,131 @@ async def create_flow_project(
         "project_name": project_name,
         "token_id": token_id,
         "created": created,
+    }
+
+
+@router.post("/v1/media/upload")
+async def upload_media_ref(
+    http_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Store an image locally by SHA-256 and return a reusable ref://<sha256> handle (max 32MB)."""
+    content_type = str(http_request.headers.get("content-type") or "").lower()
+    raw_bytes: Optional[bytes] = None
+    if "application/json" in content_type:
+        body = await http_request.json()
+        img_field = body.get("image") if isinstance(body, dict) else None
+        if not img_field:
+            raise HTTPException(status_code=400, detail="Missing 'image' field in JSON body")
+        raw_bytes = await _load_flow_tool_image_bytes(str(img_field))
+    elif "multipart/form-data" in content_type:
+        form = await http_request.form()
+        upload = form.get("file") or form.get("image")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="Missing 'file' multipart upload")
+        raw_bytes = await upload.read()
+    else:
+        raw_bytes = await http_request.body()
+
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty upload payload")
+    if len(raw_bytes) > _MAX_MEDIA_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds maximum 32MB limit")
+
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    uploads_dir = _get_media_uploads_dir()
+    target = uploads_dir / f"{sha}.bin"
+    if not target.exists():
+        tmp_path = uploads_dir / f".{sha}.{uuid.uuid4().hex[:8]}.tmp"
+        await asyncio.to_thread(tmp_path.write_bytes, raw_bytes)
+        await asyncio.to_thread(tmp_path.replace, target)
+
+    return {
+        "id": f"ref://{sha}",
+        "sha256": sha,
+        "size_bytes": len(raw_bytes),
+        "mime_type": _sniff_image_mime(raw_bytes),
+    }
+
+
+@router.head("/v1/media/{ref_id:path}")
+async def head_media_ref(
+    ref_id: str,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Check whether a ref://<sha256> or <sha256> media object exists locally."""
+    m = _REF_SHA256_RE.match(str(ref_id or "").strip())
+    if not m:
+        raise HTTPException(status_code=400, detail="Invalid sha256 media identifier")
+    sha = m.group(1).lower()
+    target = _get_media_uploads_dir() / f"{sha}.bin"
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Media ref not found")
+    size = target.stat().st_size
+    return Response(
+        status_code=200,
+        headers={
+            "Content-Length": str(size),
+            "ETag": f'"{sha}"',
+            "X-Media-Ref": f"ref://{sha}",
+        },
+    )
+
+
+@router.get("/v1/usage")
+async def get_usage_summary(
+    refresh: bool = False,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Return active account credits/tiers, today's usage counts, and generation gate status."""
+    from ..core.account_tiers import get_paygate_tier_label, preserve_confirmed_paygate_tier
+    from ..services.generation_gate import get_image_generation_gate
+
+    handler = _ensure_generation_handler()
+    tokens = await handler.db.get_all_tokens()
+    active_tokens = [t for t in tokens if getattr(t, "is_active", False)]
+
+    accounts = []
+    for tok in active_tokens:
+        credits = int(getattr(tok, "credits", 0) or 0)
+        tier = getattr(tok, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID"
+        next_refresh_at = None
+        if refresh:
+            try:
+                live = await handler.flow_client.get_credits(
+                    tok.at,
+                    google_cookies=getattr(tok, "google_cookies", None),
+                    token_id=tok.id,
+                )
+                credits = int(live.get("credits", credits))
+                tier = (
+                    preserve_confirmed_paygate_tier(tier, live.get("userPaygateTier"))
+                    or tier
+                )
+                next_refresh_at = live.get("nextRefreshAt")
+                await handler.db.update_token(
+                    tok.id, credits=credits, user_paygate_tier=tier
+                )
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[USAGE] live refresh failed for token={tok.id}: {exc}"
+                )
+        accounts.append(
+            {
+                "token_id": tok.id,
+                "is_active": True,
+                "credits": credits,
+                "paygate_tier": tier,
+                "tier_label": get_paygate_tier_label(tier),
+                "next_refresh_at": next_refresh_at,
+            }
+        )
+
+    today_usage = await handler.db.get_today_usage_summary()
+    return {
+        "accounts": accounts,
+        "today_usage": today_usage,
+        "generation_gate": get_image_generation_gate().stats(),
     }
 
 
