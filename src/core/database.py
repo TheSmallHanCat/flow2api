@@ -1873,7 +1873,7 @@ class Database:
         if not cleaned or token_id is None:
             return
         now = int(time.time())
-        async with self._connect() as db:
+        async with self._connect(write=True) as db:
             await db.execute(
                 """
                 INSERT INTO media_origins (media_id, token_id, project_id, source, created_at)

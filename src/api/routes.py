@@ -1487,28 +1487,37 @@ async def _prepare_flow_image_tool_context(
     require_media: bool = False,
 ):
     handler = _ensure_generation_handler()
-    token = None
-    origin_project_id: Optional[str] = None
-    cleaned_media_id = (media_id or "").strip()
-    if cleaned_media_id and hasattr(handler.flow_client, "lookup_media_origin"):
+    required_token_id = None
+    origin_project_id = None
+    resolved_media_id = (media_id or "").strip() or None
+    if resolved_media_id and hasattr(handler.flow_client, "lookup_media_origin"):
         try:
-            origin = await handler.flow_client.lookup_media_origin(cleaned_media_id)
-            if origin and origin.get("token_id") is not None:
-                candidate = await handler.token_manager.get_token(int(origin["token_id"]))
-                if candidate is not None and getattr(candidate, "is_active", True):
-                    token = candidate
-                    origin_project_id = origin.get("project_id")
+            origin = await handler.flow_client.lookup_media_origin(resolved_media_id)
         except Exception as exc:
-            debug_logger.log_warning(f"[FLOW_TOOL] media_origin lookup failed: {exc}")
+            debug_logger.log_warning(f"[FLOW_TOOL] Media origin lookup failed: {type(exc).__name__}")
+            raise HTTPException(status_code=503, detail="无法查询图片来源") from exc
+        if origin:
+            required_token_id = origin["token_id"]
+            origin_project_id = origin["project_id"]
+            try:
+                project = await handler.token_manager.find_generation_project(
+                    origin_project_id, None
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="图片来源项目不可用") from exc
+            if not project or project.token_id != required_token_id:
+                raise HTTPException(status_code=409, detail="图片来源与项目归属不匹配")
 
-    if token is None:
-        token = await handler.load_balancer.select_token(
-            for_image_generation=True,
-            model=model_for_tier,
-            reserve=False,
-            enforce_concurrency_filter=False,
-            track_pending=False,
-        )
+    token = await handler.load_balancer.select_token(
+        for_image_generation=True,
+        model=model_for_tier,
+        reserve=False,
+        enforce_concurrency_filter=False,
+        track_pending=False,
+        required_token_id=required_token_id,
+    )
+    if required_token_id is not None and (not token or token.id != required_token_id):
+        raise HTTPException(status_code=503, detail="图片来源账号不可用")
     if not token:
         reason = None
         if hasattr(handler.load_balancer, "get_unavailable_reason"):
@@ -1523,7 +1532,6 @@ async def _prepare_flow_image_tool_context(
         raise HTTPException(status_code=503, detail="Failed to validate Flow token")
 
     project_id = origin_project_id or await handler.token_manager.ensure_project_exists(token.id)
-    resolved_media_id = (media_id or "").strip() or None
     if not resolved_media_id and image:
         image_bytes = await _load_flow_tool_image_bytes(image)
         upload_aspect = _normalize_tool_aspect_ratio(aspect_ratio) or "IMAGE_ASPECT_RATIO_LANDSCAPE"
