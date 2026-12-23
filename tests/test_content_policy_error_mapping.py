@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from src.core.models import Token
 from src.services import generation_handler as generation_handler_module
+from src.services.flow_current import is_content_policy_error
 from src.services.generation_handler import GenerationHandler
 
 
@@ -19,11 +20,11 @@ class TestContentPolicyErrorMapping(unittest.IsolatedAsyncioTestCase):
             "content_policy_violation",
         ):
             err = RuntimeError(msg)
-            self.assertTrue(handler._is_content_policy_error(err), msg)
+            self.assertTrue(is_content_policy_error(err), msg)
             self.assertFalse(handler._should_count_token_error(err), msg)
 
         generic_err = RuntimeError("HTTP 500 Internal Server Error")
-        self.assertFalse(handler._is_content_policy_error(generic_err))
+        self.assertFalse(is_content_policy_error(generic_err))
         self.assertTrue(handler._should_count_token_error(generic_err))
 
     def test_create_error_response_supports_error_code(self):

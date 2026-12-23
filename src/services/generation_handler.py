@@ -23,7 +23,7 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
-from .flow_current import ImageResultError
+from .flow_current import ImageResultError, is_content_policy_error
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -2384,24 +2384,24 @@ class GenerationHandler:
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
-                    is_content_policy_error = (
+                    policy_refused = (
                         generation_result.get("error_code") == "content_policy_violation"
-                        or self._is_content_policy_error(error_msg)
+                        or is_content_policy_error(error_msg)
                     )
                     failure_status = (
                         400
-                        if is_content_policy_error
+                        if policy_refused
                         else generation_result.get("status_code", 500)
                     )
                     failure_error_code = generation_result.get("error_code") or (
                         "content_policy_violation"
-                        if is_content_policy_error
+                        if policy_refused
                         else "generation_failed"
                     )
                     if (
                         token
                         and generation_result.get("count_token_error", True)
-                        and not is_content_policy_error
+                        and not policy_refused
                     ):
                         await self.token_manager.record_error(token.id)
                     duration = time.time() - start_time
@@ -2529,9 +2529,11 @@ class GenerationHandler:
             except Exception as e:
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
+                policy_refused = is_content_policy_error(e)
                 is_quota_error = self._is_quota_exhausted_error(e)
                 if (
                     token
+                    and not policy_refused
                     and (is_quota_error or self._is_unusual_activity_error(e))
                     # 提交结果不确定时换号可能导致重复生成
                     and not getattr(e, "submission_uncertain", False)
@@ -2582,11 +2584,10 @@ class GenerationHandler:
                         )
 
                 # 先将最终失败状态落库，再返回错误响应，避免日志停在 102。
-                is_content_policy_error = self._is_content_policy_error(e)
-                final_status_code = 400 if is_content_policy_error else 500
+                final_status_code = 400 if policy_refused else 500
                 final_error_code = (
                     "content_policy_violation"
-                    if is_content_policy_error
+                    if policy_refused
                     else "generation_failed"
                 )
                 duration = time.time() - start_time
@@ -2665,24 +2666,6 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
-    @staticmethod
-    def _is_content_policy_error(error: Any) -> bool:
-        """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
-        text = str(error or "").lower()
-        return any(
-            marker in text
-            for marker in (
-                "public_error_unsafe_generation",
-                "public_error_prominent_people_filter_failed",
-                "public_error_minor_detected",
-                "public_error_child_safety",
-                "public_error_sexual_content",
-                "public_error_violence",
-                "public_error_hate_speech",
-                "content_policy_violation",
-            )
-        )
-
     def _should_count_token_error(self, error: Any) -> bool:
         """判断失败是否应计入 token 连续错误。
 
@@ -2691,7 +2674,7 @@ class GenerationHandler:
         """
         if isinstance(error, (ImageResultError, TimeoutError, ConnectionError)):
             return False
-        if self._is_content_policy_error(error):
+        if is_content_policy_error(error):
             return False
 
         error_text = str(error or "").strip().lower()
@@ -2901,8 +2884,10 @@ class GenerationHandler:
                     native_2k_used = True
                     upsample_resolution = None
                 except Exception as native_err:
-                    if getattr(native_err, "outcome_unknown", False) or getattr(
-                        native_err, "submission_uncertain", False
+                    if (
+                        is_content_policy_error(native_err)
+                        or getattr(native_err, "outcome_unknown", False)
+                        or getattr(native_err, "submission_uncertain", False)
                     ):
                         raise
                     debug_logger.log_warning(
@@ -4556,8 +4541,8 @@ class GenerationHandler:
                     )
                     
                     is_content_policy = (
-                        self._is_content_policy_error(error_code)
-                        or self._is_content_policy_error(error_message)
+                        is_content_policy_error(error_code)
+                        or is_content_policy_error(error_message)
                     )
                     if is_content_policy:
                         friendly_error = f"视频生成失败: {error_message}"
