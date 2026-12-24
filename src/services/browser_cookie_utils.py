@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import unquote, urlparse
 
 DEFAULT_COOKIE_URL = "https://flow.google.com/"
@@ -104,6 +104,19 @@ def _normalize_same_site(value: Any) -> Optional[str]:
     return None
 
 
+def _is_secure_cookie_for_samesite_none(cookie: Mapping[str, Any]) -> bool:
+    """Return True when Playwright/Chromium accepts SameSite=None on this cookie.
+
+    Playwright's ``rewriteCookies`` derives ``secure`` from ``url.protocol === "https:"``
+    whenever ``url`` is present, overriding any explicit ``secure`` flag. Only fall back
+    to ``cookie["secure"]`` when ``url`` is absent or empty.
+    """
+    url = str(cookie.get("url") or "").strip()
+    if url:
+        return url.lower().startswith("https://")
+    return bool(cookie.get("secure"))
+
+
 def is_partitioned_cookie(cookie: Any) -> bool:
     """Detect browser partition scope that an ordinary Cookie jar cannot retain."""
     keys = ("partitionKey", "partition_key")
@@ -166,6 +179,16 @@ def _build_cookie_from_mapping(
         cookie["path"] = "/"
         origin = urlparse(cookie.get("url") or (f"https://{domain.lstrip('.')}/" if domain else default_url))
         cookie["url"] = f"https://{origin.netloc}/" if origin.netloc else default_url
+    # Chromium / RFC 6265bis silently drops any cookie with SameSite=None unless
+    # the effective Secure attribute is True (Playwright derives Secure from the
+    # url scheme when url is set, otherwise from cookie["secure"]). Browser
+    # exporters often emit sameSite="None"/"no_restriction" on non-secure Google
+    # session cookies (SID, HSID, APISID, SIDCC); strip invalid SameSite=None so
+    # Playwright/CDP stores the cookie instead of silently discarding auth state.
+    if cookie.get("sameSite") == "None" and not _is_secure_cookie_for_samesite_none(
+        cookie
+    ):
+        cookie.pop("sameSite", None)
     return cookie
 
 
