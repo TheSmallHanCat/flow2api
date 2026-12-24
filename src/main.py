@@ -119,6 +119,15 @@ async def lifespan(app: FastAPI):
         await db.check_and_migrate_db(config_dict)
         print("Database migration check completed.")
 
+    try:
+        orphaned_logs = await db.fail_orphaned_request_logs()
+        if orphaned_logs:
+            print(
+                f"Marked {orphaned_logs} orphaned processing request log(s) as failed after restart."
+            )
+    except Exception as exc:
+        print(f"Warning: orphaned request log startup sweep failed: {exc}")
+
     # 启动时统一把数据库配置同步到内存，避免 personal/brower 相关运行时配置遗漏。
     await db.reload_config_to_memory()
     generation_handler.file_cache.set_timeout(config.cache_timeout)

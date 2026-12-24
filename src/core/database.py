@@ -2493,6 +2493,56 @@ class Database:
             await db.execute("DELETE FROM request_logs")
             await db.commit()
 
+    async def fail_orphaned_request_logs(
+        self,
+        error_message: str = "Server restarted before request completed",
+    ) -> int:
+        """Mark lingering HTTP 102 (processing) request_logs rows as 503 on startup."""
+        msg = str(error_message or "Server restarted before request completed")
+        async with self._connect(write=True) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT id, response_body, status_text
+                FROM request_logs
+                WHERE status_code = 102
+                """
+            )
+            rows = await cursor.fetchall()
+            if not rows:
+                return 0
+            for row in rows:
+                payload: Dict[str, Any] = {}
+                raw_body = row["response_body"]
+                if isinstance(raw_body, str) and raw_body.strip():
+                    try:
+                        parsed = json.loads(raw_body)
+                        if isinstance(parsed, dict):
+                            payload = parsed
+                    except Exception:
+                        payload = {}
+                prev_stage = str(
+                    row["status_text"] or payload.get("status_text") or ""
+                ).strip()
+                if prev_stage:
+                    payload["interrupted_stage"] = prev_stage
+                payload["status"] = "failed"
+                payload["status_text"] = "interrupted_by_restart"
+                payload["error"] = msg
+                await db.execute(
+                    """
+                    UPDATE request_logs
+                    SET status_code = 503,
+                        status_text = 'interrupted_by_restart',
+                        response_body = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status_code = 102
+                    """,
+                    (json.dumps(payload, ensure_ascii=False), row["id"]),
+                )
+            await db.commit()
+            return len(rows)
+
     async def init_config_from_toml(
         self, config_dict: dict, is_first_startup: bool = True
     ):
