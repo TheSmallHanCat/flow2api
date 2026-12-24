@@ -3,7 +3,8 @@
 import asyncio
 import random
 import time
-from typing import Optional, Dict, Iterable
+import uuid
+from typing import Any, Optional, Dict, Iterable
 from ..core.models import Token
 from ..core.config import config
 from ..core.account_tiers import (
@@ -18,6 +19,13 @@ from ..core.logger import debug_logger
 # 配额耗尽 (PUBLIC_ERROR_USER_QUOTA_REACHED) 后降低该 token 优先级的最长时长；
 # 期间余额回升（充值/额度刷新）会提前解除
 QUOTA_COOLDOWN_SECONDS = 6 * 3600
+# 单模型每日配额耗尽 (PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED) 后的默认冷却时长；
+# 按 (token_id, scope:model_bucket) 隔离，不影响同账号下其他模型
+PER_MODEL_QUOTA_COOLDOWN_SECONDS = 600
+# 所有候选账号都处于配额冷却期时，允许单次探测恢复的最小间隔
+QUOTA_PROBE_INTERVAL_SECONDS = 300
+# 单次探测租约时长（避免并发请求同时探测同一个冷却账号）
+QUOTA_PROBE_LEASE_SECONDS = 120
 # 风控拒绝 (PUBLIC_ERROR_UNUSUAL_ACTIVITY) 后降低该 token 优先级的时长：
 # 连续被拒按倍数递增 (5m -> 15m -> 45m -> 60m)，成功一次即重置
 RISK_COOLDOWN_SECONDS = 300
@@ -42,10 +50,16 @@ class LoadBalancer:
             "default": None,
         }
         self._rr_lock = asyncio.Lock()
-        # (token_id, "image"/"video") -> monotonic expiry; quota-exhausted tokens sort last
+        # (token_id, "image"/"video" or "image:<bucket>"/"video:<bucket>") -> monotonic expiry
         self._quota_cooldown: Dict[tuple[int, str], float] = {}
         # 配额耗尽时记录的余额；余额高于该值说明已充值，解除冷却
         self._quota_credits: Dict[tuple[int, str], int] = {}
+        # 显式标记为配额耗尽的 key（区分于风控冷却）
+        self._quota_exhausted: set[tuple[int, str]] = set()
+        # 上次标记/探测配额恢复的 monotonic 时间戳
+        self._quota_last_probe: Dict[tuple[int, str], float] = {}
+        # 单次探测租约: key -> (lease_token, monotonic_expiry)，防止并发探测风暴及跨请求误释放
+        self._quota_probe_inflight: Dict[tuple[int, str], tuple[object, float]] = {}
         # 连续风控次数，用于递增风控冷却
         self._risk_streak: Dict[tuple[int, str], int] = {}
 
@@ -57,26 +71,364 @@ class LoadBalancer:
             return "video"
         return None
 
+    @staticmethod
+    def _normalize_model_bucket(model: Optional[str]) -> Optional[str]:
+        """将模型变体归一到共享的上游配额桶，避免同一模型的不同分辨率/比例变体互相绕过冷却。"""
+        cleaned = str(model or "").strip().lower()
+        if not cleaned:
+            return None
+        norm = cleaned.replace("_", "-")
+
+        if (
+            norm == "nano-banana-3"
+            or norm.startswith("nano-banana-3-")
+            or norm.startswith("gemini-3.1-flash-image-thinking")
+            or norm.startswith("beluga-thinking")
+        ):
+            return "nano-banana-3"
+        if (
+            norm.startswith("gemini-3.1-flash-lite-image")
+            or norm.startswith("nano-banana-2-lite")
+            or norm == "harbor-seal"
+        ):
+            return "nano-banana-2-lite"
+        if (
+            norm.startswith("gemini-3.1-flash-image")
+            or norm.startswith("nano-banana-2.1")
+            or norm == "beluga"
+        ):
+            return "nano-banana-2.1"
+        if (
+            norm.startswith("gemini-3.0-pro-image")
+            or norm.startswith("nano-banana-pro")
+            or norm == "gem-pix-2"
+        ):
+            return "nano-banana-pro"
+
+        if norm.startswith("gemini-flow-svg"):
+            return "flow-svg"
+        if norm.startswith("gemini-flow-layers"):
+            return "flow-layers"
+        if norm.startswith("gemini-flow-segments"):
+            return "flow-segments"
+        if (
+            norm.startswith("gemini-tts")
+            or norm.startswith("tts-")
+            or norm == "gemini-v4s-tts-flow"
+        ):
+            return "gemini-tts"
+
+        tokens = [tok for tok in norm.split("-") if tok]
+        token_set = set(tokens)
+
+        if norm.startswith("omni-1.1") or norm.startswith("abra"):
+            if "extend" in token_set or "extension" in token_set:
+                return "omni-1.1-extend"
+            return "omni-1.1"
+        if (
+            norm == "omni"
+            or norm.startswith("omni-1.2")
+            or norm.startswith("omni-portrait")
+            or norm.startswith("omni-landscape")
+            or norm.startswith("macaron-cookie")
+        ):
+            if "extend" in token_set or "extension" in token_set:
+                return "omni-1.2-extend"
+            return "omni-1.2"
+        if norm.startswith("omni-"):
+            version = (
+                tokens[1]
+                if len(tokens) > 1 and any(ch.isdigit() for ch in tokens[1])
+                else ""
+            )
+            base = f"omni-{version}" if version else "omni"
+            if "extend" in token_set or "extension" in token_set:
+                return f"{base}-extend"
+            return base
+
+        if norm == "veo":
+            return "veo"
+        if norm.startswith("veo-"):
+            op = ""
+            if "extend" in token_set or "extension" in token_set:
+                op = "extend"
+            elif "r2v" in token_set:
+                op = "r2v"
+
+            if "lite" in token_set:
+                tier = "lite"
+            elif "fast" in token_set:
+                tier = "fast-ultra" if "ultra" in token_set else "fast"
+            elif "quality" in token_set:
+                tier = "quality"
+            elif "ultra" in token_set:
+                tier = "ultra"
+            elif op and not (token_set & {"3.1", "3", "t2v", "i2v"}):
+                tier = ""
+            else:
+                tier = "quality"
+
+            parts = ["veo"]
+            if tier:
+                parts.append(tier)
+            if op:
+                parts.append(op)
+            return "-".join(parts)
+
+        return cleaned
+
+    @classmethod
+    def _quota_scope_key(
+        cls, token_id: int, scope: str, model: Optional[str] = None
+    ) -> tuple[int, str]:
+        bucket = cls._normalize_model_bucket(model)
+        if bucket:
+            return (token_id, f"{scope}:{bucket}")
+        return (token_id, scope)
+
+    def _matching_cooldown_keys(
+        self, token_id: int, scope: Optional[str], model: Optional[str] = None
+    ) -> list[tuple[int, str]]:
+        if scope is None:
+            return []
+        bucket = self._normalize_model_bucket(model)
+        if bucket:
+            return [(token_id, scope), (token_id, f"{scope}:{bucket}")]
+        return [(token_id, scope)]
+
+    def _expire_key(self, key: tuple[int, str]) -> None:
+        self._quota_cooldown.pop(key, None)
+        self._quota_credits.pop(key, None)
+        self._quota_exhausted.discard(key)
+        self._quota_last_probe.pop(key, None)
+        self._quota_probe_inflight.pop(key, None)
+
+    def _is_key_in_cooldown(
+        self, key: tuple[int, str], credits: Optional[int] = None
+    ) -> bool:
+        expires_at = self._quota_cooldown.get(key)
+        if expires_at is None:
+            return False
+        if time.monotonic() >= expires_at:
+            self._expire_key(key)
+            return False
+        exhausted_credits = self._quota_credits.get(key)
+        if (
+            exhausted_credits is not None
+            and credits is not None
+            and credits > exhausted_credits
+        ):
+            # 余额比耗尽时高，说明已充值或额度已刷新
+            self._expire_key(key)
+            return False
+        return True
+
+    def _get_active_quota_exhausted_keys(
+        self,
+        token_id: int,
+        scope: Optional[str],
+        credits: Optional[int] = None,
+        model: Optional[str] = None,
+    ) -> list[tuple[int, str]]:
+        if scope is None:
+            return []
+        return [
+            key
+            for key in self._matching_cooldown_keys(token_id, scope, model=model)
+            if self._is_key_in_cooldown(key, credits=credits)
+            and key in self._quota_exhausted
+        ]
+
+    def mark_token_quota_exhausted(
+        self,
+        token_id: int,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        seconds: Optional[float] = None,
+        credits: Optional[int] = None,
+    ) -> float:
+        """标记账号在指定媒体范围或模型配额桶上配额耗尽，在冷却期内跳过该账号。"""
+        duration = float(
+            PER_MODEL_QUOTA_COOLDOWN_SECONDS if seconds is None else seconds
+        )
+        key = self._quota_scope_key(token_id, scope, model=model)
+        now = time.monotonic()
+        self._quota_cooldown[key] = now + duration
+        self._quota_exhausted.add(key)
+        self._quota_last_probe[key] = now
+        self._quota_probe_inflight.pop(key, None)
+        if credits is None:
+            self._quota_credits.pop(key, None)
+        else:
+            self._quota_credits[key] = credits
+        debug_logger.log_warning(
+            f"[LOAD_BALANCER] Token {token_id} {key[1]} 配额耗尽 (余额: {credits})，"
+            f"冷却 {int(duration)}s 内优先使用其他账号"
+        )
+        return duration
+
+    def get_token_quota_exhausted_keys(
+        self,
+        token_id: int,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        credits: Optional[int] = None,
+    ) -> list[tuple[int, str]]:
+        """返回 token_id 在 (scope, model) 上当前生效的配额耗尽冷却 key 列表。"""
+        return self._get_active_quota_exhausted_keys(
+            token_id, scope, credits=credits, model=model
+        )
+
+    def is_token_quota_exhausted(
+        self,
+        token_id: int,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        credits: Optional[int] = None,
+    ) -> bool:
+        """检查 token_id 在 (scope, model) 上是否处于配额耗尽冷却期。"""
+        return bool(
+            self._get_active_quota_exhausted_keys(
+                token_id, scope, credits=credits, model=model
+            )
+        )
+
+    def clear_token_quota_exhausted(
+        self,
+        token_id: int,
+        scope: Optional[str] = None,
+        *,
+        model: Optional[str] = None,
+    ) -> bool:
+        """清除指定账号/范围/模型桶的配额与风控冷却状态。"""
+        bucket = self._normalize_model_bucket(model)
+
+        def _matches(key: tuple[int, str]) -> bool:
+            if key[0] != token_id:
+                return False
+            if scope is None:
+                return True
+            if bucket:
+                return key[1] == scope or key[1] == f"{scope}:{bucket}"
+            return key[1] == scope or key[1].startswith(f"{scope}:")
+
+        cleared_quota = False
+        for key in list(self._quota_exhausted):
+            if _matches(key):
+                cleared_quota = True
+                self._quota_exhausted.discard(key)
+
+        for state in (
+            self._quota_cooldown,
+            self._quota_credits,
+            self._quota_last_probe,
+            self._quota_probe_inflight,
+            self._risk_streak,
+        ):
+            for key in list(state):
+                if _matches(key):
+                    state.pop(key, None)
+        return cleared_quota
+
+    def _get_probe_lease(
+        self, key: tuple[int, str], now: Optional[float] = None
+    ) -> Optional[tuple[object, float]]:
+        entry = self._quota_probe_inflight.get(key)
+        if entry is None:
+            return None
+        if isinstance(entry, tuple) and len(entry) == 2:
+            lease_token, expires_at = entry
+        else:
+            lease_token, expires_at = None, float(entry)
+        current = time.monotonic() if now is None else now
+        if expires_at <= current:
+            self._quota_probe_inflight.pop(key, None)
+            return None
+        return lease_token, expires_at
+
+    def _release_claimed_probe_keys(
+        self, keys: Iterable[tuple[int, str]], lease_token: Optional[object]
+    ) -> None:
+        for qkey in keys:
+            entry = self._quota_probe_inflight.get(qkey)
+            if entry is None:
+                continue
+            if lease_token is not None:
+                stored_token = (
+                    entry[0] if isinstance(entry, tuple) and len(entry) == 2 else None
+                )
+                if stored_token != lease_token:
+                    continue
+            self._quota_probe_inflight.pop(qkey, None)
+
+    def is_quota_probe_active(
+        self,
+        token_id: int,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        lease_token: Optional[object] = None,
+    ) -> bool:
+        """检查 token_id 当前是否正在执行配额冷却恢复探测；传入 lease_token 时仅匹配对应租约。"""
+        now = time.monotonic()
+        for key in self._matching_cooldown_keys(token_id, scope, model=model):
+            entry = self._get_probe_lease(key, now=now)
+            if entry is None:
+                continue
+            if lease_token is None or entry[0] == lease_token:
+                return True
+        return False
+
+    def release_quota_probe(
+        self,
+        token_id: int,
+        scope: Optional[str] = None,
+        *,
+        model: Optional[str] = None,
+        lease_token: Optional[object] = None,
+        qkeys: Optional[Iterable[tuple[int, str]]] = None,
+    ) -> None:
+        """释放配额冷却恢复探测的租约；传入 lease_token 时仅释放匹配的租约。"""
+        if qkeys is not None:
+            target_keys = [key for key in qkeys if key[0] == token_id]
+        else:
+            bucket = self._normalize_model_bucket(model)
+            target_keys = []
+            for key in list(self._quota_probe_inflight):
+                if key[0] != token_id:
+                    continue
+                if scope is None:
+                    target_keys.append(key)
+                elif bucket and key[1] in {scope, f"{scope}:{bucket}"}:
+                    target_keys.append(key)
+                elif not bucket and (key[1] == scope or key[1].startswith(f"{scope}:")):
+                    target_keys.append(key)
+        self._release_claimed_probe_keys(target_keys, lease_token)
+
     def mark_quota_cooldown(
         self,
         token_id: int,
         scope: str,
         seconds: float = QUOTA_COOLDOWN_SECONDS,
         credits: Optional[int] = None,
-    ):
-        """配额耗尽后让该 token 排在候选末尾（不剔除，避免全部冷却时无号可用）。
+        model: Optional[str] = None,
+    ) -> float:
+        """标记账号配额耗尽并进入冷却期（委托给 ``mark_token_quota_exhausted``）。
 
+        默认 ``skip_quota_exhausted=False`` 时该 token 会排在候选末尾作为兜底；
+        当调用方传入 ``skip_quota_exhausted=True`` 时会在冷却期内跳过该 token，
+        且仅在所有候选均冷却并满足探测间隔（``allow_quota_probe=True``）时允许单次探测恢复。
         传入当时的余额后，余额回升即提前解除冷却。
         """
-        key = (token_id, scope)
-        self._quota_cooldown[key] = time.monotonic() + seconds
-        if credits is None:
-            self._quota_credits.pop(key, None)
-        else:
-            self._quota_credits[key] = credits
-        debug_logger.log_warning(
-            f"[LOAD_BALANCER] Token {token_id} {scope} 配额耗尽 (余额: {credits})，"
-            f"冷却 {int(seconds)}s 内优先使用其他账号"
+        return self.mark_token_quota_exhausted(
+            token_id,
+            scope,
+            model=model,
+            seconds=seconds,
+            credits=credits,
         )
 
     def mark_risk_cooldown(
@@ -100,36 +452,27 @@ class LoadBalancer:
         )
         return seconds
 
-    def clear_quota_cooldown(self, token_id: int, scope: Optional[str] = None):
-        for state in (self._quota_cooldown, self._quota_credits, self._risk_streak):
-            for key in list(state):
-                if key[0] == token_id and (scope is None or key[1] == scope):
-                    state.pop(key, None)
+    def clear_quota_cooldown(
+        self,
+        token_id: int,
+        scope: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> bool:
+        return self.clear_token_quota_exhausted(token_id, scope=scope, model=model)
 
     def _in_quota_cooldown(
-        self, token_id: int, scope: Optional[str], credits: Optional[int] = None
+        self,
+        token_id: int,
+        scope: Optional[str],
+        credits: Optional[int] = None,
+        model: Optional[str] = None,
     ) -> bool:
         if scope is None:
             return False
-        key = (token_id, scope)
-        expires_at = self._quota_cooldown.get(key)
-        if expires_at is None:
-            return False
-        if time.monotonic() >= expires_at:
-            self._quota_cooldown.pop(key, None)
-            self._quota_credits.pop(key, None)
-            return False
-        exhausted_credits = self._quota_credits.get(key)
-        if (
-            exhausted_credits is not None
-            and credits is not None
-            and credits > exhausted_credits
-        ):
-            # 余额比耗尽时高，说明已充值或额度已刷新
-            self._quota_cooldown.pop(key, None)
-            self._quota_credits.pop(key, None)
-            return False
-        return True
+        return any(
+            self._is_key_in_cooldown(key, credits=credits)
+            for key in self._matching_cooldown_keys(token_id, scope, model=model)
+        )
 
     async def _get_pending_count(
         self, token_id: int, for_image_generation: bool, for_video_generation: bool
@@ -274,6 +617,9 @@ class LoadBalancer:
         exclude_token_ids: Optional[Iterable[int]] = None,
         preferred_token_id: Optional[int] = None,
         required_token_id: Optional[int] = None,
+        skip_quota_exhausted: bool = False,
+        allow_quota_probe: bool = False,
+        probe_lease_out: Optional[Dict[str, Any]] = None,
     ) -> Optional[Token]:
         """
         Select a token using load-aware balancing
@@ -281,7 +627,7 @@ class LoadBalancer:
         Args:
             for_image_generation: If True, only select tokens with image_enabled=True
             for_video_generation: If True, only select tokens with video_enabled=True
-            model: Model name (used to filter tokens for specific models)
+            model: Model name (used to filter tokens and isolate per-model quota cooldowns)
             reserve: Whether to atomically reserve one concurrency slot for the selected token
             enforce_concurrency_filter:
                 Whether to pre-filter tokens by current inflight/remaining capacity.
@@ -291,11 +637,22 @@ class LoadBalancer:
                 Whether to count the selected token as a queued request immediately.
                 This smooths burst distribution before the hard concurrency slot is acquired.
             exclude_token_ids: Tokens to skip (e.g. ones that already failed this request).
+            preferred_token_id: Prefer this token if available.
             required_token_id: Only consider the account that owns the selected project.
+            skip_quota_exhausted: If True, skip tokens currently in quota cooldown for (scope, model).
+            allow_quota_probe:
+                When skip_quota_exhausted=True and all candidates are in quota cooldown,
+                allow selecting one due candidate to probe quota recovery.
+            probe_lease_out:
+                Optional dict populated with ``{"qkey", "qkeys", "lease_token"}`` if and
+                only if this call claimed a quota recovery probe lease.
 
         Returns:
             Selected token or None if no available tokens
         """
+        if probe_lease_out is not None:
+            probe_lease_out.clear()
+
         debug_logger.log_info(
             f"[LOAD_BALANCER] 开始选择Token (图片生成={for_image_generation}, "
             f"视频生成={for_video_generation}, 模型={model}, 预占槽位={reserve})"
@@ -369,15 +726,22 @@ class LoadBalancer:
                 for_image_generation=for_image_generation,
                 for_video_generation=for_video_generation,
             )
+            credits = getattr(token, "credits", None)
+            quota_exhausted_keys = self._get_active_quota_exhausted_keys(
+                token.id, scope, credits=credits, model=model
+            )
+            in_cooldown = bool(quota_exhausted_keys) or self._in_quota_cooldown(
+                token.id, scope, credits=credits, model=model
+            )
             available_tokens.append(
                 {
-                "token": token,
-                "inflight": inflight,
-                "remaining": remaining,
-                "needs_refresh": self.token_manager.needs_at_refresh(token),
-                    "quota_cooldown": self._in_quota_cooldown(
-                        token.id, scope, getattr(token, "credits", None)
-                    ),
+                    "token": token,
+                    "inflight": inflight,
+                    "remaining": remaining,
+                    "needs_refresh": self.token_manager.needs_at_refresh(token),
+                    "quota_cooldown": in_cooldown,
+                    "quota_exhausted": bool(quota_exhausted_keys),
+                    "quota_exhausted_keys": quota_exhausted_keys,
                     "random": random.random(),
                 }
             )
@@ -393,54 +757,102 @@ class LoadBalancer:
             )
             return None
 
-        # 最低 in-flight 优先；有并发上限时，剩余槽位更多的 token 优先；最后随机打散
-        call_mode = config.call_logic_mode
-        if call_mode == "polling":
-            scenario = "default"
-            if for_image_generation:
-                scenario = "image"
-            elif for_video_generation:
-                scenario = "video"
-
-            ordered_candidates = []
-            round_robin_candidates = [
-                item for item in available_tokens if not item["quota_cooldown"]
-            ] or available_tokens
-            first_candidate = await self._select_round_robin(
-                round_robin_candidates, scenario
-            )
-            if first_candidate is not None:
-                ordered_candidates.append(first_candidate)
-                ordered_candidates.extend(
-                    item
-                    for item in sorted(
-                        available_tokens, key=lambda item: item["token"].id or 0
+        quota_probe_mode = False
+        if skip_quota_exhausted:
+            non_exhausted = [
+                item for item in available_tokens if not item["quota_exhausted"]
+            ]
+            if non_exhausted:
+                available_tokens = non_exhausted
+            elif allow_quota_probe:
+                now = time.monotonic()
+                eligible_probes = []
+                for item in available_tokens:
+                    if any(
+                        self._get_probe_lease(k, now=now) is not None
+                        for k in item["quota_exhausted_keys"]
+                    ):
+                        continue
+                    last_probe = max(
+                        (
+                            self._quota_last_probe.get(k, 0.0)
+                            for k in item["quota_exhausted_keys"]
+                        ),
+                        default=0.0,
                     )
-                    if item["token"].id != first_candidate["token"].id
+                    if now - last_probe >= QUOTA_PROBE_INTERVAL_SECONDS:
+                        eligible_probes.append((last_probe, item))
+                if not eligible_probes:
+                    debug_logger.log_info(
+                        f"[LOAD_BALANCER] ❌ 所有候选Token均处于配额冷却期且未到探测间隔 "
+                        f"(model={model}, scope={scope})"
+                    )
+                    return None
+                eligible_probes.sort(
+                    key=lambda pair: (pair[0], pair[1]["token"].id or 0)
                 )
-            available_tokens = ordered_candidates
-        else:
-            available_tokens.sort(
-                key=lambda item: (
-                    1 if item["needs_refresh"] else 0,
-                    item["inflight"],
-                    0 if item["remaining"] is None else 1,
-                    -(item["remaining"] or 0),
-                    item["random"],
+                available_tokens = [pair[1] for pair in eligible_probes]
+                quota_probe_mode = True
+                debug_logger.log_info(
+                    f"[LOAD_BALANCER] 🔎 所有候选Token均处于配额冷却期，放行 {len(available_tokens)} 个到期探测候选 "
+                    f"(model={model}, scope={scope})"
                 )
-            )
+            else:
+                debug_logger.log_info(
+                    f"[LOAD_BALANCER] ❌ 剩余候选Token均处于配额冷却期，跳过无效重试 "
+                    f"(model={model}, scope={scope})"
+                )
+                return None
 
-        ready_candidates = [
-            item for item in available_tokens if not item["needs_refresh"]
-        ]
-        refresh_candidates = [
-            item for item in available_tokens if item["needs_refresh"]
-        ]
-        if ready_candidates and refresh_candidates:
-            available_tokens = ready_candidates + refresh_candidates
+        # 最低 in-flight 优先；有并发上限时，剩余槽位更多的 token 优先；最后随机打散
+        if not quota_probe_mode:
+            call_mode = config.call_logic_mode
+            if call_mode == "polling":
+                scenario = "default"
+                if for_image_generation:
+                    scenario = "image"
+                elif for_video_generation:
+                    scenario = "video"
 
-        # 配额冷却中的 token 排到最后（稳定排序，保持上面的顺序）
-        available_tokens.sort(key=lambda item: 1 if item["quota_cooldown"] else 0)
+                ordered_candidates = []
+                round_robin_candidates = [
+                    item for item in available_tokens if not item["quota_cooldown"]
+                ] or available_tokens
+                first_candidate = await self._select_round_robin(
+                    round_robin_candidates, scenario
+                )
+                if first_candidate is not None:
+                    ordered_candidates.append(first_candidate)
+                    ordered_candidates.extend(
+                        item
+                        for item in sorted(
+                            available_tokens, key=lambda item: item["token"].id or 0
+                        )
+                        if item["token"].id != first_candidate["token"].id
+                    )
+                available_tokens = ordered_candidates
+            else:
+                available_tokens.sort(
+                    key=lambda item: (
+                        1 if item["needs_refresh"] else 0,
+                        item["inflight"],
+                        0 if item["remaining"] is None else 1,
+                        -(item["remaining"] or 0),
+                        item["random"],
+                    )
+                )
+
+            ready_candidates = [
+                item for item in available_tokens if not item["needs_refresh"]
+            ]
+            refresh_candidates = [
+                item for item in available_tokens if item["needs_refresh"]
+            ]
+            if ready_candidates and refresh_candidates:
+                available_tokens = ready_candidates + refresh_candidates
+
+            # 配额冷却中的 token 排到最后（稳定排序，保持上面的顺序）
+            available_tokens.sort(key=lambda item: 1 if item["quota_cooldown"] else 0)
         if preferred_token_id is not None:
             available_tokens.sort(
                 key=lambda item: 0 if item["token"].id == preferred_token_id else 1
@@ -461,26 +873,78 @@ class LoadBalancer:
         for item in available_tokens:
             token = item["token"]
             token_id = token.id
+            claimed_probe_keys: list[tuple[int, str]] = []
+            claimed_lease_token: Optional[str] = None
 
-            token = await self.token_manager.ensure_valid_token(token)
-            if not token:
-                debug_logger.log_info(
-                    f"[LOAD_BALANCER] 跳过 Token {token_id}: AT无效或已过期"
-                )
-                continue
+            if quota_probe_mode and item.get("quota_exhausted_keys"):
+                lease_now = time.monotonic()
+                if any(
+                    self._get_probe_lease(qkey, now=lease_now) is not None
+                    for qkey in item["quota_exhausted_keys"]
+                ):
+                    continue
+                claimed_lease_token = uuid.uuid4().hex
+                lease_until = lease_now + QUOTA_PROBE_LEASE_SECONDS
+                for qkey in item["quota_exhausted_keys"]:
+                    self._quota_probe_inflight[qkey] = (
+                        claimed_lease_token,
+                        lease_until,
+                    )
+                    claimed_probe_keys.append(qkey)
 
-            if reserve and not await self._reserve_slot(
-                token.id, for_image_generation, for_video_generation
-            ):
-                debug_logger.log_info(
-                    f"[LOAD_BALANCER] 跳过 Token {token.id}: 预占槽位失败"
-                )
-                continue
+            try:
+                token = await self.token_manager.ensure_valid_token(token)
+                if not token:
+                    self._release_claimed_probe_keys(
+                        claimed_probe_keys, claimed_lease_token
+                    )
+                    debug_logger.log_info(
+                        f"[LOAD_BALANCER] 跳过 Token {token_id}: AT无效或已过期"
+                    )
+                    continue
 
-            if track_pending:
-                await self._add_pending(
+                if reserve and not await self._reserve_slot(
                     token.id, for_image_generation, for_video_generation
+                ):
+                    self._release_claimed_probe_keys(
+                        claimed_probe_keys, claimed_lease_token
+                    )
+                    debug_logger.log_info(
+                        f"[LOAD_BALANCER] 跳过 Token {token.id}: 预占槽位失败"
+                    )
+                    continue
+
+                if track_pending:
+                    await self._add_pending(
+                        token.id, for_image_generation, for_video_generation
+                    )
+            except BaseException:
+                self._release_claimed_probe_keys(
+                    claimed_probe_keys, claimed_lease_token
                 )
+                raise
+
+            if quota_probe_mode and claimed_probe_keys:
+                now_selected = time.monotonic()
+                still_owned_keys = [
+                    qkey
+                    for qkey in claimed_probe_keys
+                    if qkey in self._quota_exhausted
+                    and (
+                        self._quota_probe_inflight.get(qkey, (None, 0.0))[0]
+                        == claimed_lease_token
+                    )
+                ]
+                for qkey in still_owned_keys:
+                    self._quota_last_probe[qkey] = now_selected
+                if (
+                    probe_lease_out is not None
+                    and still_owned_keys
+                    and claimed_lease_token is not None
+                ):
+                    probe_lease_out["qkey"] = still_owned_keys[0]
+                    probe_lease_out["qkeys"] = list(still_owned_keys)
+                    probe_lease_out["lease_token"] = claimed_lease_token
 
             debug_logger.log_info(
                 f"[LOAD_BALANCER] ✅ 已选择Token {token.id} ({token.email}) - "
@@ -530,5 +994,23 @@ class LoadBalancer:
                 return "当前有符合档位的账号，但图片生成功能已全部禁用。"
             if for_video_generation:
                 return "当前有符合档位的账号，但视频生成功能已全部禁用。"
+
+        scope = self._scope(for_image_generation, for_video_generation)
+        if capability_tokens and scope is not None:
+            all_exhausted = all(
+                self.is_token_quota_exhausted(
+                    token.id,
+                    scope,
+                    model=model,
+                    credits=getattr(token, "credits", None),
+                )
+                for token in capability_tokens
+            )
+            if all_exhausted:
+                if model:
+                    return (
+                        f"当前所有可用账号在模型 {model} 上均处于配额/每日限额冷却期，请稍后重试。"
+                    )
+                return "当前所有可用账号均处于配额冷却期，请稍后重试。"
 
         return None
