@@ -203,10 +203,14 @@
     const page = document.documentElement.dataset.i18nPage;
     const catalogs = ['common', 'backend'];
     if (['login', 'manage', 'test'].includes(page)) catalogs.push(page);
+    const scriptSrc = document.currentScript && document.currentScript.src;
+    const localesBase = scriptSrc
+        ? new URL('./locales/', scriptSrc).href
+        : '/static/locales/';
 
     const catalogReady = Promise.all(catalogs.map(async name => {
         try {
-            const response = await fetch(`/static/locales/${name}.json`, { cache: 'no-cache' });
+            const response = await fetch(`${localesBase}${name}.json`, { cache: 'no-cache' });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             return await response.json();
         } catch (error) {
