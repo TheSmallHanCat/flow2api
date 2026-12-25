@@ -1,8 +1,12 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
+import contextvars
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+import inspect
+import math
+import os
+from typing import Any, Dict, List, Optional, Tuple
 import asyncio
 import base64
 import json
@@ -10,6 +14,11 @@ import mimetypes
 import re
 import time
 from urllib.parse import urlparse
+
+try:
+    import anyio
+except ImportError:  # pragma: no cover - optional fallback outside Starlette runtime
+    anyio = None
 
 from curl_cffi.requests import AsyncSession
 from pydantic import BaseModel
@@ -91,6 +100,7 @@ GEMINI_STATUS_MAP = {
     409: "ABORTED",
     410: "FAILED_PRECONDITION",
     429: "RESOURCE_EXHAUSTED",
+    499: "CANCELLED",
     500: "INTERNAL",
     502: "UNAVAILABLE",
     503: "UNAVAILABLE",
@@ -102,6 +112,149 @@ generation_handler: GenerationHandler = None
 _MODEL_CATALOG_CACHE: Dict[str, Any] = {"signature": None}
 _SHARED_MEDIA_SESSION: Optional[AsyncSession] = None
 _SHARED_MEDIA_SESSION_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def _parse_positive_float_env_chain(names: Tuple[str, ...], default: float) -> float:
+    for name in names:
+        raw = os.getenv(name)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            value = float(raw.strip())
+        except ValueError:
+            continue
+        if math.isfinite(value) and value > 0:
+            return value
+    return default
+
+
+# SSE keepalive heartbeat interval (seconds)
+_DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS = _parse_positive_float_env(
+    "FLOW2API_SSE_KEEPALIVE_SECONDS", 15.0
+)
+SSE_KEEPALIVE_INTERVAL_SECONDS = _DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS
+
+# Client disconnect poll interval (seconds), shared by streaming and non-streaming routes
+_DISCONNECT_CHECK_ENV_NAMES = (
+    "FLOW2API_DISCONNECT_CHECK_SECONDS",
+    "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS",
+)
+_DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS = _parse_positive_float_env_chain(
+    _DISCONNECT_CHECK_ENV_NAMES, 1.0
+)
+DISCONNECT_CHECK_INTERVAL_SECONDS = _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS
+NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS = (
+    _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS
+)
+
+_CLEANUP_SHIELD_TIMEOUT_SECONDS = 5.0
+
+
+def _shield_cancel_scope():
+    if anyio is not None:
+        return anyio.CancelScope(shield=True)
+    return nullcontext()
+
+
+async def _run_shielded_cleanup(
+    coro,
+    timeout: Optional[float] = _CLEANUP_SHIELD_TIMEOUT_SECONDS,
+):
+    """Run async cleanup shielded from an active cancelled anyio.CancelScope."""
+    with _shield_cancel_scope():
+        if timeout is None:
+            return await coro
+        return await asyncio.wait_for(coro, timeout=timeout)
+
+
+def _ignore_unretrieved_task_exception(fut: asyncio.Future) -> None:
+    if not fut.cancelled():
+        try:
+            fut.exception()
+        except Exception:
+            pass
+
+
+async def _cancel_and_await_task(
+    task: Optional[asyncio.Task],
+    timeout: float = _CLEANUP_SHIELD_TIMEOUT_SECONDS,
+) -> None:
+    """Cancel a task and await its cleanup under a bounded cancel shield without swallowing caller cancellation."""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    current = asyncio.current_task()
+    cancelling_before = current.cancelling() if current is not None else 0
+    with _shield_cancel_scope():
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.CancelledError:
+            cancelling_now = current.cancelling() if current is not None else 0
+            if task.cancelled() and cancelling_now <= cancelling_before:
+                return
+            raise
+        except asyncio.TimeoutError:
+            if not task.done():
+                task.add_done_callback(_ignore_unretrieved_task_exception)
+            return
+        except (StopAsyncIteration, Exception):
+            return
+
+
+def _get_sse_keepalive_interval() -> float:
+    if SSE_KEEPALIVE_INTERVAL_SECONDS != _DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS:
+        value = float(SSE_KEEPALIVE_INTERVAL_SECONDS)
+        return value if math.isfinite(value) and value > 0 else 15.0
+    return _parse_positive_float_env(
+        "FLOW2API_SSE_KEEPALIVE_SECONDS", _DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS
+    )
+
+
+def _get_disconnect_check_interval() -> float:
+    if DISCONNECT_CHECK_INTERVAL_SECONDS != _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS:
+        value = float(DISCONNECT_CHECK_INTERVAL_SECONDS)
+        return value if math.isfinite(value) and value > 0 else 1.0
+    if (
+        NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS
+        != _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS
+    ):
+        value = float(NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS)
+        return value if math.isfinite(value) and value > 0 else 1.0
+    return _parse_positive_float_env_chain(
+        _DISCONNECT_CHECK_ENV_NAMES,
+        _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS,
+    )
+
+
+def _get_non_stream_disconnect_check_interval() -> float:
+    return _get_disconnect_check_interval()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """StreamingResponse that eagerly closes body_iterator outside Starlette's cancel scope."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                try:
+                    await _run_shielded_cleanup(aclose())
+                except Exception:
+                    pass
 
 
 def _get_shared_media_session() -> AsyncSession:
@@ -836,6 +989,28 @@ def _allow_empty_prompt(normalized: NormalizedGenerationRequest) -> bool:
     return False
 
 
+def _has_disconnect_checker(raw_request: Optional[Request]) -> bool:
+    return raw_request is not None and callable(
+        getattr(raw_request, "is_disconnected", None)
+    )
+
+
+async def _is_request_disconnected(raw_request: Optional[Request]) -> bool:
+    """Safely check if an ASGI client disconnected without tripping on test mocks."""
+    if raw_request is None:
+        return False
+    checker = getattr(raw_request, "is_disconnected", None)
+    if not callable(checker):
+        return False
+    try:
+        res = checker()
+        if inspect.isawaitable(res):
+            res = await res
+        return res is True
+    except Exception:
+        return False
+
+
 async def _collect_non_stream_result(
     model: str,
     prompt: str,
@@ -849,6 +1024,7 @@ async def _collect_non_stream_result(
     project_id_override: Optional[str] = None,
     project_name_override: Optional[str] = None,
     source_videos: Optional[List[bytes]] = None,
+    raw_request: Optional[Request] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
@@ -868,7 +1044,11 @@ async def _collect_non_stream_result(
     if project_name_override is not None:
         extra_kwargs["project_name_override"] = project_name_override
 
-    async for chunk in handler.handle_generation(
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    if watch_disconnect and await _is_request_disconnected(raw_request):
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    gen = handler.handle_generation(
         model=model,
         prompt=prompt,
         images=images if images else None,
@@ -876,8 +1056,52 @@ async def _collect_non_stream_result(
         base_url_override=base_url_override,
         video_media_id=video_media_id,
         **extra_kwargs,
-    ):
-        result = chunk
+    )
+
+    if not watch_disconnect:
+        if hasattr(gen, "aclose"):
+            async with aclosing(gen):
+                async for chunk in gen:
+                    result = chunk
+        else:
+            async for chunk in gen:
+                result = chunk
+    else:
+        poll_interval = _get_disconnect_check_interval()
+
+        async def _consume() -> Optional[str]:
+            last_chunk: Optional[str] = None
+            try:
+                async for chunk in gen:
+                    last_chunk = chunk
+            finally:
+                aclose = getattr(gen, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await _run_shielded_cleanup(aclose())
+                    except Exception:
+                        pass
+            return last_chunk
+
+        consumer: asyncio.Task = asyncio.create_task(_consume())
+        consumer_cancelled = False
+        try:
+            while not consumer.done():
+                done, _ = await asyncio.wait({consumer}, timeout=poll_interval)
+                if done:
+                    break
+                if await _is_request_disconnected(raw_request):
+                    consumer_cancelled = True
+                    await _cancel_and_await_task(consumer)
+                    raise HTTPException(status_code=499, detail="Client disconnected")
+            result = consumer.result()
+        finally:
+            if not consumer.done():
+                if not consumer_cancelled:
+                    consumer_cancelled = True
+                    await _cancel_and_await_task(consumer)
+                else:
+                    consumer.add_done_callback(_ignore_unretrieved_task_exception)
 
     if result is None:
         raise HTTPException(status_code=500, detail="Generation failed: No response")
@@ -1141,7 +1365,128 @@ async def _convert_openai_stream_chunk_to_gemini_event(
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
 
-async def _iterate_generation_stream(
+async def _iter_with_keepalive(
+    gen,
+    raw_request: Optional[Request] = None,
+    keepalive_interval: Optional[float] = None,
+    disconnect_check_interval: Optional[float] = None,
+    disconnect_state: Optional[Dict[str, bool]] = None,
+):
+    """Iterate an async generator while emitting SSE keepalives and respecting client disconnects."""
+    interval = (
+        float(keepalive_interval)
+        if keepalive_interval is not None
+        else _get_sse_keepalive_interval()
+    )
+    if not math.isfinite(interval) or interval <= 0:
+        interval = 15.0
+
+    check_interval = (
+        float(disconnect_check_interval)
+        if disconnect_check_interval is not None
+        else _get_disconnect_check_interval()
+    )
+    if not math.isfinite(check_interval) or check_interval <= 0:
+        check_interval = 1.0
+
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    gen_ctx = contextvars.copy_context()
+
+    def _create_ctx_task(coro) -> asyncio.Task:
+        try:
+            return asyncio.create_task(coro, context=gen_ctx)
+        except TypeError:
+            return asyncio.create_task(coro)
+
+    async def _cancel_pending(task: Optional[asyncio.Task]) -> None:
+        await _cancel_and_await_task(task)
+
+    loop = asyncio.get_running_loop()
+    pending: Optional[asyncio.Task] = None
+    try:
+        while True:
+            if watch_disconnect and await _is_request_disconnected(raw_request):
+                if disconnect_state is not None:
+                    disconnect_state["disconnected"] = True
+                return
+
+            pending = _create_ctx_task(gen.__anext__())
+            next_keepalive_at = loop.time() + interval
+            while not pending.done():
+                remaining = next_keepalive_at - loop.time()
+                if remaining <= 0:
+                    if watch_disconnect and await _is_request_disconnected(raw_request):
+                        if disconnect_state is not None:
+                            disconnect_state["disconnected"] = True
+                        return
+                    if pending.done():
+                        break
+                    yield (True, ": keepalive\n\n")
+                    next_keepalive_at = loop.time() + interval
+                    continue
+
+                wait_timeout = (
+                    min(remaining, check_interval) if watch_disconnect else remaining
+                )
+                done, _ = await asyncio.wait({pending}, timeout=wait_timeout)
+                if done:
+                    break
+                if watch_disconnect and await _is_request_disconnected(raw_request):
+                    if disconnect_state is not None:
+                        disconnect_state["disconnected"] = True
+                    return
+                if pending.done():
+                    break
+                if wait_timeout == remaining or loop.time() >= next_keepalive_at:
+                    yield (True, ": keepalive\n\n")
+                    next_keepalive_at = loop.time() + interval
+
+            task = pending
+            pending = None
+            try:
+                item = task.result()
+            except StopAsyncIteration:
+                return
+            yield (False, item)
+    finally:
+        pending_task = pending
+        pending = None
+        if pending_task is not None:
+            await _cancel_pending(pending_task)
+        if pending_task is None or pending_task.done():
+            aclose = getattr(gen, "aclose", None)
+            if callable(aclose):
+                aclose_task = _create_ctx_task(aclose())
+                current = asyncio.current_task()
+                cancelling_before = current.cancelling() if current is not None else 0
+                with _shield_cancel_scope():
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(aclose_task),
+                            timeout=_CLEANUP_SHIELD_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.CancelledError:
+                        cancelling_now = (
+                            current.cancelling() if current is not None else 0
+                        )
+                        if (
+                            aclose_task.cancelled()
+                            and cancelling_now <= cancelling_before
+                        ):
+                            pass
+                        else:
+                            raise
+                    except asyncio.TimeoutError:
+                        if not aclose_task.done():
+                            aclose_task.cancel()
+                            aclose_task.add_done_callback(
+                                _ignore_unretrieved_task_exception
+                            )
+                    except Exception:
+                        pass
+
+
+def _open_generation_stream(
     normalized: NormalizedGenerationRequest,
     base_url_override: Optional[str] = None,
 ):
@@ -1162,7 +1507,7 @@ async def _iterate_generation_stream(
     if normalized.project_name is not None:
         extra_kwargs["project_name_override"] = normalized.project_name
 
-    async for chunk in handler.handle_generation(
+    return handler.handle_generation(
         model=normalized.model,
         prompt=normalized.prompt,
         images=normalized.images if normalized.images else None,
@@ -1170,8 +1515,7 @@ async def _iterate_generation_stream(
         base_url_override=base_url_override,
         video_media_id=normalized.video_media_id,
         **extra_kwargs,
-    ):
-        yield chunk
+    )
 
 
 def _parse_stream_payload(chunk: str, normalized: NormalizedGenerationRequest):
@@ -1183,35 +1527,61 @@ def _parse_stream_payload(chunk: str, normalized: NormalizedGenerationRequest):
 async def _iterate_openai_stream(
     normalized: NormalizedGenerationRequest,
     base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
 ):
-    async for chunk in _iterate_generation_stream(normalized, base_url_override):
-        if chunk.startswith("data: ") and not normalized.separate_image_choices:
-            yield chunk
-            continue
-        payload = _parse_stream_payload(chunk, normalized)
-        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    gen = _open_generation_stream(normalized, base_url_override)
+    disconnect_state = {"disconnected": False}
+    async with aclosing(
+        _iter_with_keepalive(
+            gen, raw_request=raw_request, disconnect_state=disconnect_state
+        )
+    ) as keepalive_stream:
+        async for is_keepalive, chunk in keepalive_stream:
+            if is_keepalive:
+                yield chunk
+                continue
+            if chunk.startswith("data: ") and not normalized.separate_image_choices:
+                yield chunk
+                continue
+            payload = _parse_stream_payload(chunk, normalized)
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-    yield "data: [DONE]\n\n"
+    if not disconnect_state["disconnected"] and not await _is_request_disconnected(
+        raw_request
+    ):
+        yield "data: [DONE]\n\n"
 
 
 async def _iterate_gemini_stream(
     normalized: NormalizedGenerationRequest,
     response_model: str,
     base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
 ):
-    async for chunk in _iterate_generation_stream(normalized, base_url_override):
-        payload = _parse_stream_payload(chunk, normalized)
-        if "error" in payload:
-            error = _build_gemini_error_payload(
-                _get_error_status_code(payload),
-                payload["error"].get("message", "Generation failed"),
-            )
-            yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
-            return
+    gen = _open_generation_stream(normalized, base_url_override)
+    async with aclosing(
+        _iter_with_keepalive(gen, raw_request=raw_request)
+    ) as keepalive_stream:
+        async for is_keepalive, chunk in keepalive_stream:
+            if is_keepalive:
+                yield chunk
+                continue
+            if chunk.startswith("data: ") and chunk[6:].strip() == "[DONE]":
+                continue
+            payload = _parse_stream_payload(chunk, normalized)
+            if "error" in payload:
+                error = _build_gemini_error_payload(
+                    _get_error_status_code(payload),
+                    payload["error"].get("message", "Generation failed"),
+                )
+                yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                return
 
-        event = await _convert_openai_stream_chunk_to_gemini_event(payload, response_model)
-        if event:
-            yield event
+            event = await _convert_openai_stream_chunk_to_gemini_event(
+                payload, response_model
+            )
+            if event:
+                yield event
 
 
 @router.get("/v1/models")
@@ -1289,8 +1659,10 @@ async def create_chat_completion(
         request_base_url = _get_request_base_url(raw_request)
 
         if request.stream:
-            return StreamingResponse(
-                _iterate_openai_stream(normalized, request_base_url),
+            return _ClosingStreamingResponse(
+                _iterate_openai_stream(
+                    normalized, request_base_url, raw_request=raw_request
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1313,6 +1685,7 @@ async def create_chat_completion(
                 image_count=normalized.image_count,
                 project_id_override=normalized.project_id,
                 project_name_override=normalized.project_name,
+                raw_request=raw_request,
             )
         )
         _expand_image_choices(payload, normalized)
@@ -1362,6 +1735,7 @@ async def generate_content(
                     image_count=normalized.image_count,
                     project_id_override=normalized.project_id,
                     project_name_override=normalized.project_name,
+                    raw_request=raw_request,
                 )
             )
         )
@@ -1409,8 +1783,10 @@ async def stream_generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
-        return StreamingResponse(
-            _iterate_gemini_stream(normalized, normalized.model, request_base_url),
+        return _ClosingStreamingResponse(
+            _iterate_gemini_stream(
+                normalized, normalized.model, request_base_url, raw_request=raw_request
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
