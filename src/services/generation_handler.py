@@ -2,10 +2,14 @@
 
 import asyncio
 import base64
+from collections import OrderedDict
+import hashlib
 import json
 import math
+import os
 import re
 import time
+import weakref
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple
 from ..core.logger import debug_logger
@@ -23,12 +27,195 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
+from .flow_cookies import FlowCookieJar
 from .flow_current import ImageResultError, is_content_policy_error
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
 _VIDEO_MEDIA_ORIGINS: Dict[str, Tuple[Optional[int], str]] = {}
 _VIDEO_MEDIA_ORIGINS_MAX = 5000
+
+# L1 LRU cache + singleflight table for uploaded reference images:
+# (token_id, project_id, sha256) -> (media_id, updated_at)
+_UPLOADED_IMAGE_CACHE: "OrderedDict[Tuple[int, str, str], Tuple[str, float]]" = (
+    OrderedDict()
+)
+_UPLOADED_IMAGE_CACHE_MAX = 4000
+_UPLOADED_IMAGE_CACHE_DEFAULT_TTL_SECONDS = 1800
+_UPLOADED_IMAGE_INFLIGHT: Dict[Tuple[int, str, str], asyncio.Future] = {}
+_SINGLEFLIGHT_OWNER_CANCELLED = object()
+_UPLOAD_COOKIE_PERSIST_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _upload_image_digest(token, image_bytes: bytes) -> str:
+    """Scope cached assets to the account even when a token row is reassigned."""
+    digest = hashlib.sha256()
+    for field in ("email", "login_account"):
+        identity = str(getattr(token, field, None) or "").strip().casefold()
+        digest.update(identity.encode("utf-8"))
+        digest.update(b"\0")
+    digest.update(image_bytes)
+    return digest.hexdigest()
+
+
+def _merge_upload_cookie_changes(original: str, updated: str, current: str) -> str:
+    """Apply only this upload's changes to scopes untouched by earlier uploads."""
+
+    def grouped(snapshot: str) -> dict:
+        groups = {}
+        for item in json.loads(FlowCookieJar(snapshot).export_storage()):
+            key = (item["domain"], item["path"], item["name"])
+            groups.setdefault(key, []).append(item)
+        return groups
+
+    base, incoming, merged = map(grouped, (original, updated, current))
+    for key in base | incoming:
+        if incoming.get(key) != base.get(key) and merged.get(key) == base.get(key):
+            merged[key] = incoming.get(key, [])
+    return json.dumps(
+        [item for group in merged.values() for item in group],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _get_upload_cookie_persist_lock(token_id: int) -> asyncio.Lock:
+    """Return a per-event-loop, per-token lock serializing rotated cookie CAS writes."""
+    loop = asyncio.get_running_loop()
+    loop_locks = _UPLOAD_COOKIE_PERSIST_LOCKS.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _UPLOAD_COOKIE_PERSIST_LOCKS[loop] = loop_locks
+    normalized_id = int(token_id)
+    lock = loop_locks.get(normalized_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[normalized_id] = lock
+    return lock
+
+
+def evict_uploaded_image_cache_for_token(token_id: int) -> int:
+    """Evict all L1 cached uploaded reference image entries belonging to token_id."""
+    try:
+        normalized_id = int(token_id)
+    except (TypeError, ValueError):
+        return 0
+    stale_keys = [
+        key for key in _UPLOADED_IMAGE_CACHE.keys() if key[0] == normalized_id
+    ]
+    for key in stale_keys:
+        _UPLOADED_IMAGE_CACHE.pop(key, None)
+    for loop_locks in list(_UPLOAD_COOKIE_PERSIST_LOCKS.values()):
+        lock = loop_locks.get(normalized_id)
+        if lock is not None and not lock.locked():
+            loop_locks.pop(normalized_id, None)
+    return len(stale_keys)
+
+
+def evict_uploaded_image_cache_for_project(project_id: str) -> int:
+    """Evict all L1 cached uploaded reference image entries belonging to project_id."""
+    normalized_project_id = str(project_id or "").strip()
+    if not normalized_project_id:
+        return 0
+    stale_keys = [
+        key
+        for key in _UPLOADED_IMAGE_CACHE.keys()
+        if key[1] == normalized_project_id
+    ]
+    for key in stale_keys:
+        _UPLOADED_IMAGE_CACHE.pop(key, None)
+    return len(stale_keys)
+
+
+_STALE_MEDIA_HTTP_EXCLUDE_RE = re.compile(r"\b(?:401|403|429)\b")
+_STALE_MEDIA_GRPC_NOT_FOUND_RE = re.compile(r"code\s*=\s*\[\s*5(?:\b|,|\])")
+
+_STALE_MEDIA_EXCLUDE_MARKERS: Tuple[str, ...] = (
+    "unauthenticated",
+    "unauthorized",
+    "permission_denied",
+    "permission denied",
+    "invalid_credentials",
+    "invalid_grant",
+    "access token",
+    "session expired",
+    "token expired",
+    "cookie",
+    "quota",
+    "public_error_user_quota_reached",
+    "public_error_unusual_activity",
+    "resource_exhausted",
+    "too much traffic",
+    "rate limit",
+    "credit",
+    "insufficient",
+    "recaptcha",
+    "captcha",
+    "yescaptcha",
+    "capsolver",
+    "captcharun",
+    "twocaptcha",
+    "2captcha",
+    "capmonster",
+    "ezcaptcha",
+    "打码",
+    "deprecated_model_key",
+    "flow_sdk_required",
+    "model_requirement_mismatch",
+    "outcome_unknown",
+    "submission_uncertain",
+)
+
+
+def _get_upload_cache_ttl_seconds() -> int:
+    raw = os.environ.get("FLOW2API_UPLOAD_CACHE_TTL_SECONDS")
+    if raw is None or not str(raw).strip():
+        return _UPLOADED_IMAGE_CACHE_DEFAULT_TTL_SECONDS
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return _UPLOADED_IMAGE_CACHE_DEFAULT_TTL_SECONDS
+    return max(0, value)
+
+
+def _get_upload_concurrency() -> int:
+    raw = os.environ.get("FLOW2API_UPLOAD_CONCURRENCY")
+    if raw is not None and str(raw).strip():
+        try:
+            value = int(str(raw).strip())
+        except ValueError:
+            return 4
+        return max(1, min(8, value))
+    return 4
+
+
+def _is_non_retryable_submission_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return bool(
+        getattr(exc, "outcome_unknown", False)
+        or getattr(exc, "submission_uncertain", False)
+        or is_content_policy_error(exc)
+        or any(marker in text for marker in _STALE_MEDIA_EXCLUDE_MARKERS)
+        or _STALE_MEDIA_HTTP_EXCLUDE_RE.search(text)
+        or re.search(r"code\s*=\s*\[\s*(?:5\s*,|7\b|8\b|16\b)", text)
+    )
+
+
+def _is_stale_uploaded_media_error(exc: Exception) -> bool:
+    """Require a missing media record or an explicitly invalid media ID."""
+    if _is_non_retryable_submission_error(exc):
+        return False
+    text = str(exc).lower().replace("_", " ")
+    return bool(
+        re.search(r"\bmedia(?: id)? (?:not found|is missing)\b", text)
+        or re.search(r"\bnot found: media [\w-]+ missing\b", text)
+        or (
+            "invalid argument" in text
+            and re.search(r"\b(?:invalid media id|media id is invalid)\b", text)
+        )
+    )
 
 
 def _video_poll_attempt_budget(
@@ -2726,6 +2913,268 @@ class GenerationHandler:
 
         return True
 
+    @staticmethod
+    def _cache_uploaded_image_l1(
+        cache_key: Tuple[int, str, str],
+        media_id: str,
+        *,
+        now: Optional[float] = None,
+    ) -> None:
+        ts = time.time() if now is None else float(now)
+        _UPLOADED_IMAGE_CACHE.pop(cache_key, None)
+        _UPLOADED_IMAGE_CACHE[cache_key] = (media_id, ts)
+        while len(_UPLOADED_IMAGE_CACHE) > _UPLOADED_IMAGE_CACHE_MAX:
+            _UPLOADED_IMAGE_CACHE.popitem(last=False)
+
+    async def _persist_rotated_upload_cookies(
+        self,
+        *,
+        token,
+        original_cookies: str,
+        batch_snapshots: Optional[set[str]] = None,
+    ) -> None:
+        token_id = getattr(token, "id", None)
+        getter = getattr(self.flow_client, "get_updated_flow_cookies", None)
+        if not token_id or not original_cookies or getter is None:
+            return
+        try:
+            updated = str(getter(original_cookies) or "").strip()
+            if not updated or updated == original_cookies:
+                return
+            async with _get_upload_cookie_persist_lock(token_id):
+                current = str(token.google_cookies or "").strip()
+                if current == updated:
+                    return
+                if current != original_cookies:
+                    # Never rebase onto a snapshot supplied outside this upload batch.
+                    if not batch_snapshots or current not in batch_snapshots:
+                        return
+                    updated = _merge_upload_cookie_changes(
+                        original_cookies, updated, current
+                    )
+                    if updated == current:
+                        return
+                    self.flow_client._flow_cookie_storage_ctx.set((current, updated))
+                saved = await self.token_manager.persist_rotated_cookies(
+                    token, original_cookies=current
+                )
+                if saved and batch_snapshots is not None:
+                    batch_snapshots.add(saved)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[UPLOAD_CACHE] 保存轮换 Cookie 失败: {type(exc).__name__}"
+            )
+
+    async def _upload_image_cached(
+        self,
+        *,
+        token,
+        project_id: str,
+        image_bytes: bytes,
+        aspect_ratio: str,
+        bypass_cache: bool = False,
+        batch_snapshots: Optional[set[str]] = None,
+    ) -> Tuple[str, bool]:
+        """Upload one reference image with L1 LRU + L2 SQLite cache + singleflight dedup."""
+        ttl_seconds = _get_upload_cache_ttl_seconds()
+        token_id = getattr(token, "id", None)
+        normalized_project_id = str(project_id or "").strip()
+        can_key = token_id is not None and bool(normalized_project_id)
+        cache_enabled = can_key and ttl_seconds > 0
+        image_sha256 = _upload_image_digest(token, image_bytes) if can_key else ""
+        cache_key: Optional[Tuple[int, str, str]] = (
+            (int(token_id), normalized_project_id, image_sha256) if can_key else None
+        )
+        loop = asyncio.get_running_loop()
+
+        future = None
+        if not bypass_cache and cache_key is not None:
+            while True:
+                if cache_enabled:
+                    cached = _UPLOADED_IMAGE_CACHE.get(cache_key)
+                    if cached is not None:
+                        media_id, cached_at = cached
+                        if time.time() - cached_at <= ttl_seconds:
+                            _UPLOADED_IMAGE_CACHE.move_to_end(cache_key)
+                            return media_id, True
+                        _UPLOADED_IMAGE_CACHE.pop(cache_key)
+
+                inflight = _UPLOADED_IMAGE_INFLIGHT.get(cache_key)
+                if inflight is None or inflight.get_loop() is not loop:
+                    # Reserve before reading SQLite so concurrent callers share the lookup too.
+                    future = loop.create_future()
+                    _UPLOADED_IMAGE_INFLIGHT[cache_key] = future
+                    break
+                media_id = await asyncio.shield(inflight)
+                if media_id is not _SINGLEFLIGHT_OWNER_CANCELLED:
+                    return media_id, True
+
+        db = getattr(self, "db", None)
+        original_cookies = None
+        try:
+            if cache_enabled and not bypass_cache and hasattr(db, "get_uploaded_image_cache"):
+                try:
+                    entry = await db.get_uploaded_image_cache(
+                        *cache_key, max_age_seconds=ttl_seconds, include_updated_at=True
+                    )
+                except Exception as exc:
+                    debug_logger.log_warning(
+                        f"[UPLOAD_CACHE] 读取上传缓存失败，将重新上传: {type(exc).__name__}"
+                    )
+                else:
+                    if entry:
+                        media_id, updated_at = entry
+                        self._cache_uploaded_image_l1(cache_key, media_id, now=updated_at)
+                        future.set_result(media_id)
+                        return media_id, True
+
+            original_cookies = str(getattr(token, "google_cookies", None) or "").strip()
+            media_id = await self.flow_client.upload_image(
+                token.at,
+                image_bytes,
+                aspect_ratio,
+                project_id=project_id,
+                token_id=token_id,
+                google_cookies=original_cookies or None,
+            )
+            if cache_enabled and cache_key is not None and media_id:
+                self._cache_uploaded_image_l1(cache_key, media_id)
+                if hasattr(db, "upsert_uploaded_image_cache"):
+                    try:
+                        await db.upsert_uploaded_image_cache(
+                            int(token_id),
+                            normalized_project_id,
+                            image_sha256,
+                            media_id,
+                        )
+                    except Exception as exc:
+                        debug_logger.log_warning(
+                            f"[UPLOAD_CACHE] 写入上传缓存失败: {type(exc).__name__}"
+                        )
+            if future is not None:
+                future.set_result(media_id)
+            return media_id, False
+        except asyncio.CancelledError:
+            if future is not None:
+                future.set_result(_SINGLEFLIGHT_OWNER_CANCELLED)
+            raise
+        except Exception as exc:
+            if future is not None:
+                future.set_exception(exc)
+                future.exception()  # There may be no other caller awaiting this upload.
+            raise
+        finally:
+            if future is not None and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future:
+                _UPLOADED_IMAGE_INFLIGHT.pop(cache_key)
+            if original_cookies:
+                await self._persist_rotated_upload_cookies(
+                    token=token,
+                    original_cookies=original_cookies,
+                    batch_snapshots=batch_snapshots,
+                )
+
+    async def _upload_images_parallel(
+        self,
+        *,
+        token,
+        project_id: str,
+        images: List[bytes],
+        aspect_ratio: str,
+        bypass_cache: bool = False,
+        concurrency_override: Optional[int] = None,
+        stats: Optional[Dict[str, int]] = None,
+    ) -> Tuple[List[str], int, int]:
+        """Upload images concurrently with bounded semaphore & in-request sha256 dedup
+        while strictly preserving input index order."""
+        if not images:
+            if stats is not None:
+                stats["cache_hits"] = 0
+                stats["cache_misses"] = 0
+                stats["in_request_dedup_hits"] = 0
+            return [], 0, 0
+
+        concurrency = (
+            max(1, min(8, int(concurrency_override)))
+            if concurrency_override is not None
+            else _get_upload_concurrency()
+        )
+        semaphore = asyncio.Semaphore(concurrency)
+
+        batch_snapshots = set()
+
+        async def _upload_unique(image_bytes: bytes) -> Tuple[str, bool]:
+            async with semaphore:
+                return await self._upload_image_cached(
+                    token=token,
+                    project_id=project_id,
+                    image_bytes=image_bytes,
+                    aspect_ratio=aspect_ratio,
+                    bypass_cache=bypass_cache,
+                    batch_snapshots=batch_snapshots,
+                )
+
+        unique_tasks = {
+            image: asyncio.create_task(_upload_unique(image))
+            for image in dict.fromkeys(images)
+        }
+
+        # Each task persists its own changes. Never promote a rejected snapshot
+        # from a child into the caller's request context.
+        tasks = list(unique_tasks.values())
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        by_image = dict(zip(unique_tasks, results))
+        media_ids = [by_image[image][0] for image in images]
+        cache_hits = sum(hit for _, hit in results)
+        cache_misses = len(results) - cache_hits
+        if stats is not None:
+            stats["cache_hits"] = cache_hits
+            stats["cache_misses"] = cache_misses
+            stats["in_request_dedup_hits"] = len(images) - len(results)
+        return media_ids, cache_hits, cache_misses
+
+    async def _invalidate_uploaded_images(
+        self,
+        token,
+        project_id: str,
+        images: List[bytes],
+    ) -> None:
+        """Evict cached L1 and L2 entries for the given images on (token_id, project_id)."""
+        token_id = getattr(token, "id", None)
+        if token_id is None or not project_id or not images:
+            return
+        normalized_token_id = int(token_id)
+        normalized_project_id = str(project_id).strip()
+        if not normalized_project_id:
+            return
+
+        image_sha256s = list(
+            dict.fromkeys(_upload_image_digest(token, img) for img in images)
+        )
+        for image_sha256 in image_sha256s:
+            _UPLOADED_IMAGE_CACHE.pop(
+                (normalized_token_id, normalized_project_id, image_sha256), None
+            )
+
+        db = getattr(self, "db", None)
+        if db is not None and hasattr(db, "delete_uploaded_image_cache"):
+            try:
+                await db.delete_uploaded_image_cache(
+                    normalized_token_id,
+                    normalized_project_id,
+                    image_sha256s,
+                )
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[UPLOAD_CACHE] 清理上传缓存失败: {type(exc).__name__}"
+                )
+
     async def _handle_image_generation(
         self,
         token,
@@ -2777,41 +3226,60 @@ class GenerationHandler:
         try:
             # 上传图片 (如果有)
             upload_started_at = time.time()
-            image_inputs = []
+            upload_concurrency = _get_upload_concurrency()
+            upload_cache_hits = 0
+            upload_cache_misses = 0
+            upload_in_request_dedup_hits = 0
+            image_inputs: List[Dict[str, str]] = []
+
+            def _build_image_inputs(media_ids: List[str]) -> List[Dict[str, str]]:
+                return [
+                    {
+                        "name": media_id,
+                        "imageInputType": (
+                            "IMAGE_INPUT_TYPE_SOURCE"
+                            if (segment_edits and idx == 0)
+                            else "IMAGE_INPUT_TYPE_REFERENCE"
+                        ),
+                    }
+                    for idx, media_id in enumerate(media_ids)
+                ]
+
             if images and len(images) > 0:
                 if stream:
                     yield self._create_stream_chunk(
                         f"上传 {len(images)} 张参考图片...\n"
                     )
 
-                # 支持多图输入
-                for idx, image_bytes in enumerate(images):
-                    media_id = await self.flow_client.upload_image(
-                        token.at,
-                        image_bytes,
-                        model_config["aspect_ratio"],
+                upload_stats: Dict[str, int] = {}
+                media_ids, upload_cache_hits, upload_cache_misses = (
+                    await self._upload_images_parallel(
+                        token=token,
                         project_id=project_id,
-                        token_id=token.id,
-                        google_cookies=getattr(token, "google_cookies", None),
+                        images=images,
+                        aspect_ratio=model_config["aspect_ratio"],
+                        concurrency_override=upload_concurrency,
+                        stats=upload_stats,
                     )
-                    image_inputs.append(
-                        {
-                            "name": media_id,
-                            "imageInputType": (
-                                "IMAGE_INPUT_TYPE_SOURCE"
-                                if (segment_edits and idx == 0)
-                                else "IMAGE_INPUT_TYPE_REFERENCE"
-                            ),
-                        }
+                )
+                upload_in_request_dedup_hits = int(
+                    upload_stats.get("in_request_dedup_hits") or 0
+                )
+                image_inputs = _build_image_inputs(media_ids)
+                if stream:
+                    yield self._create_stream_chunk(
+                        f"已完成 {len(images)} 张参考图片准备 (缓存命中 {upload_cache_hits}/{len(images)})\n"
                     )
-                    if stream:
-                        yield self._create_stream_chunk(
-                            f"已上传第 {idx + 1}/{len(images)} 张图片\n"
-                        )
             if image_trace is not None:
                 image_trace["upload_images_ms"] = int(
                     (time.time() - upload_started_at) * 1000
                 )
+                image_trace["upload_cache_hits"] = upload_cache_hits
+                image_trace["upload_cache_misses"] = upload_cache_misses
+                image_trace["upload_in_request_dedup_hits"] = (
+                    upload_in_request_dedup_hits
+                )
+                image_trace["upload_concurrency"] = upload_concurrency
 
             # 调用生成API
             if stream:
@@ -2860,74 +3328,114 @@ class GenerationHandler:
                 extra_gen_kwargs["image_count"] = normalized_image_count
 
             native_2k_used = False
-            generate_started_at = time.time()
-            if use_native_2k:
-                try:
-                    (
-                        result,
-                        generation_session_id,
-                        upstream_trace,
-                    ) = await self.flow_client.generate_image(
-                        at=token.at,
-                        project_id=project_id,
-                        prompt=prompt,
-                        model_name=model_config["model_name"],
-                        aspect_ratio=model_config["aspect_ratio"],
-                        image_inputs=image_inputs,
-                        token_id=token.id,
-                        token_image_concurrency=token.image_concurrency,
-                        progress_callback=_image_progress_callback,
-                        google_cookies=getattr(token, "google_cookies", None),
-                        image_resolution="2k",
-                        **extra_gen_kwargs,
-                    )
-                    native_2k_used = True
-                    upsample_resolution = None
-                except Exception as native_err:
-                    if (
-                        is_content_policy_error(native_err)
-                        or getattr(native_err, "outcome_unknown", False)
-                        or getattr(native_err, "submission_uncertain", False)
-                    ):
-                        raise
-                    debug_logger.log_warning(
-                        f"[GENERATION] 原生 2K 生图失败，回退默认生图 + SPrCad 2K 放大: {native_err}"
-                    )
-                    (
-                        result,
-                        generation_session_id,
-                        upstream_trace,
-                    ) = await self.flow_client.generate_image(
-                        at=token.at,
-                        project_id=project_id,
-                        prompt=prompt,
-                        model_name=model_config["model_name"],
-                        aspect_ratio=model_config["aspect_ratio"],
-                        image_inputs=image_inputs,
-                        token_id=token.id,
-                        token_image_concurrency=token.image_concurrency,
-                        progress_callback=_image_progress_callback,
-                        google_cookies=getattr(token, "google_cookies", None),
-                        **extra_gen_kwargs,
-                    )
-            else:
-                (
-                    result,
-                    generation_session_id,
-                    upstream_trace,
-                ) = await self.flow_client.generate_image(
+            async def _invoke_generate_image(
+                current_image_inputs: List[Dict[str, str]],
+            ):
+                nonlocal native_2k_used, upsample_resolution
+                if use_native_2k:
+                    try:
+                        res = await self.flow_client.generate_image(
+                            at=token.at,
+                            project_id=project_id,
+                            prompt=prompt,
+                            model_name=model_config["model_name"],
+                            aspect_ratio=model_config["aspect_ratio"],
+                            image_inputs=current_image_inputs,
+                            token_id=token.id,
+                            token_image_concurrency=token.image_concurrency,
+                            progress_callback=_image_progress_callback,
+                            google_cookies=getattr(token, "google_cookies", None),
+                            image_resolution="2k",
+                            **extra_gen_kwargs,
+                        )
+                        native_2k_used = True
+                        upsample_resolution = None
+                        return res
+                    except Exception as native_err:
+                        if (
+                            _is_non_retryable_submission_error(native_err)
+                            or "not found" in str(native_err).lower().replace("_", " ")
+                            or _STALE_MEDIA_GRPC_NOT_FOUND_RE.search(str(native_err).lower())
+                            or _is_stale_uploaded_media_error(native_err)
+                        ):
+                            raise
+                        debug_logger.log_warning(
+                            f"[GENERATION] 原生 2K 生图失败，回退默认生图 + SPrCad 2K 放大: {native_err}"
+                        )
+                        return await self.flow_client.generate_image(
+                            at=token.at,
+                            project_id=project_id,
+                            prompt=prompt,
+                            model_name=model_config["model_name"],
+                            aspect_ratio=model_config["aspect_ratio"],
+                            image_inputs=current_image_inputs,
+                            token_id=token.id,
+                            token_image_concurrency=token.image_concurrency,
+                            progress_callback=_image_progress_callback,
+                            google_cookies=getattr(token, "google_cookies", None),
+                            **extra_gen_kwargs,
+                        )
+                return await self.flow_client.generate_image(
                     at=token.at,
                     project_id=project_id,
                     prompt=prompt,
                     model_name=model_config["model_name"],
                     aspect_ratio=model_config["aspect_ratio"],
-                    image_inputs=image_inputs,
+                    image_inputs=current_image_inputs,
                     token_id=token.id,
                     token_image_concurrency=token.image_concurrency,
                     progress_callback=_image_progress_callback,
                     google_cookies=getattr(token, "google_cookies", None),
                     **extra_gen_kwargs,
                 )
+
+            generate_started_at = time.time()
+            try:
+                (
+                    result,
+                    generation_session_id,
+                    upstream_trace,
+                ) = await _invoke_generate_image(image_inputs)
+            except Exception as gen_err:
+                if (
+                    images
+                    and upload_cache_hits > 0
+                    and _is_stale_uploaded_media_error(gen_err)
+                ):
+                    debug_logger.log_warning(
+                        "[UPLOAD_CACHE] 参考图已失效，清理缓存并重新上传一次"
+                    )
+                    await self._invalidate_uploaded_images(
+                        token, project_id, images
+                    )
+                    reupload_started_at = time.time()
+                    fresh_media_ids, _, fresh_misses = (
+                        await self._upload_images_parallel(
+                            token=token,
+                            project_id=project_id,
+                            images=images,
+                            aspect_ratio=model_config["aspect_ratio"],
+                            bypass_cache=True,
+                            concurrency_override=upload_concurrency,
+                        )
+                    )
+                    image_inputs = _build_image_inputs(fresh_media_ids)
+                    if image_trace is not None:
+                        image_trace["upload_images_ms"] = int(
+                            image_trace.get("upload_images_ms") or 0
+                        ) + int((time.time() - reupload_started_at) * 1000)
+                        image_trace["upload_cache_stale_retries"] = 1
+                        image_trace["upload_cache_misses"] = (
+                            int(image_trace.get("upload_cache_misses") or 0)
+                            + fresh_misses
+                        )
+                    (
+                        result,
+                        generation_session_id,
+                        upstream_trace,
+                    ) = await _invoke_generate_image(image_inputs)
+                else:
+                    raise
             if image_trace is not None:
                 image_trace["generate_api_ms"] = int(
                     (time.time() - generate_started_at) * 1000
@@ -3677,6 +4185,7 @@ class GenerationHandler:
             start_media_id = None
             end_media_id = None
             reference_images = []
+            uploaded_video_images: List[bytes] = []
 
             # Omni video edit: 先上传源视频，参考图随后按 Omni 参考图流程上传
             source_video: Optional[Dict[str, Any]] = None
@@ -3695,122 +4204,121 @@ class GenerationHandler:
                     f"({source_video['durationSeconds']:.2f}s)"
                 )
 
-            # I2V: 首尾帧处理
-            if video_type == "i2v" and images:
-                if image_count == 1:
-                    # 只有1张图: 仅作为首帧
-                    if stream:
-                        yield self._create_stream_chunk("上传首帧图片...\n")
-                    start_media_id = await self.flow_client.upload_image(
-                        token.at,
-                        images[0],
-                        model_config["aspect_ratio"],
-                        project_id=project_id,
-                        token_id=token.id,
-                        google_cookies=getattr(token, "google_cookies", None),
-                    )
-                    debug_logger.log_info(f"[I2V] 仅上传首帧: {start_media_id}")
+            async def _prepare_video_uploads(*, bypass_cache: bool = False) -> int:
+                nonlocal start_media_id, end_media_id, reference_images, uploaded_video_images
+                start_media_id = None
+                end_media_id = None
+                reference_images = []
+                uploaded_video_images = []
+                hits = 0
 
-                elif image_count == 2:
-                    # 2张图: 首帧+尾帧
-                    if stream:
-                        yield self._create_stream_chunk("上传首帧和尾帧图片...\n")
-                    start_media_id = await self.flow_client.upload_image(
-                        token.at,
-                        images[0],
-                        model_config["aspect_ratio"],
+                # I2V: 首尾帧处理
+                if video_type == "i2v" and images:
+                    if image_count == 1:
+                        uploaded_video_images = [images[0]]
+                        media_ids, hits, _ = await self._upload_images_parallel(
+                            token=token,
+                            project_id=project_id,
+                            images=uploaded_video_images,
+                            aspect_ratio=model_config["aspect_ratio"],
+                            bypass_cache=bypass_cache,
+                        )
+                        start_media_id = media_ids[0]
+                        debug_logger.log_info(f"[I2V] 仅上传首帧: {start_media_id}")
+                    elif image_count == 2:
+                        uploaded_video_images = list(images[:2])
+                        media_ids, hits, _ = await self._upload_images_parallel(
+                            token=token,
+                            project_id=project_id,
+                            images=uploaded_video_images,
+                            aspect_ratio=model_config["aspect_ratio"],
+                            bypass_cache=bypass_cache,
+                        )
+                        start_media_id, end_media_id = media_ids[0], media_ids[1]
+                        debug_logger.log_info(
+                            f"[I2V] 上传首尾帧: {start_media_id}, {end_media_id}"
+                        )
+
+                # R2V: 多图处理
+                elif video_type == "r2v" and images:
+                    uploaded_video_images = list(images)
+                    media_ids, hits, _ = await self._upload_images_parallel(
+                        token=token,
                         project_id=project_id,
-                        token_id=token.id,
-                        google_cookies=getattr(token, "google_cookies", None),
+                        images=uploaded_video_images,
+                        aspect_ratio=model_config["aspect_ratio"],
+                        bypass_cache=bypass_cache,
                     )
-                    end_media_id = await self.flow_client.upload_image(
-                        token.at,
-                        images[1],
-                        model_config["aspect_ratio"],
-                        project_id=project_id,
-                        token_id=token.id,
-                        google_cookies=getattr(token, "google_cookies", None),
-                    )
+                    reference_images = [
+                        {
+                            "imageUsageType": "IMAGE_USAGE_TYPE_ASSET",
+                            "mediaId": media_id,
+                        }
+                        for media_id in media_ids
+                    ]
                     debug_logger.log_info(
-                        f"[I2V] 上传首尾帧: {start_media_id}, {end_media_id}"
+                        f"[R2V] 上传了 {len(reference_images)} 张参考图片"
                     )
 
-            # R2V: 多图处理
-            elif video_type == "r2v" and images:
-                if stream:
-                    yield self._create_stream_chunk(
-                        f"上传 {image_count} 张参考图片...\n"
-                    )
-
-                for img in images:
-                    media_id = await self.flow_client.upload_image(
-                        token.at,
-                        img,
-                        model_config["aspect_ratio"],
+                # Omni R2V / Edit: 参考图上传到 project，随后走当前参考图/编辑视频 RPC
+                elif video_type == "omni" and images:
+                    uploaded_video_images = list(images)
+                    media_ids, hits, _ = await self._upload_images_parallel(
+                        token=token,
                         project_id=project_id,
-                        token_id=token.id,
-                        google_cookies=getattr(token, "google_cookies", None),
+                        images=uploaded_video_images,
+                        aspect_ratio=model_config["aspect_ratio"],
+                        bypass_cache=bypass_cache,
                     )
-                    reference_images.append(
+                    reference_images = [
                         {
-                        "imageUsageType": "IMAGE_USAGE_TYPE_ASSET",
+                            "imageUsageType": "IMAGE_USAGE_TYPE_ASSET",
                             "mediaId": media_id,
                         }
+                        for media_id in media_ids
+                    ]
+                    debug_logger.log_info(
+                        f"[VIDEO OMNI-R2V] 上传了 {len(reference_images)} 张参考图片"
                     )
-                debug_logger.log_info(
-                    f"[R2V] 上传了 {len(reference_images)} 张参考图片"
+                return hits
+
+            if video_type == "i2v" and images and stream:
+                if image_count == 1:
+                    yield self._create_stream_chunk("上传首帧图片...\n")
+                elif image_count == 2:
+                    yield self._create_stream_chunk("上传首帧和尾帧图片...\n")
+            elif video_type == "r2v" and images and stream:
+                yield self._create_stream_chunk(f"上传 {image_count} 张参考图片...\n")
+            elif video_type == "omni" and images and stream:
+                yield self._create_stream_chunk(
+                    f"上传 {image_count} 张 Omni 参考图片...\n"
                 )
 
-            # Omni R2V: 参考图上传到 project，随后走当前参考图视频 RPC
-            elif video_type == "omni" and images:
-                if stream:
-                    yield self._create_stream_chunk(
-                        f"上传 {image_count} 张 Omni 参考图片...\n"
-                    )
-
-                for img in images:
-                    media_id = await self.flow_client.upload_image(
-                        token.at,
-                        img,
-                        model_config["aspect_ratio"],
-                        project_id=project_id,
-                        token_id=token.id,
-                        google_cookies=getattr(token, "google_cookies", None),
-                    )
-                    reference_images.append(
-                        {
-                        "imageUsageType": "IMAGE_USAGE_TYPE_ASSET",
-                            "mediaId": media_id,
-                        }
-                    )
-                debug_logger.log_info(
-                    f"[VIDEO OMNI-R2V] 上传了 {len(reference_images)} 张参考图片"
-                )
+            video_upload_cache_hits = await _prepare_video_uploads(bypass_cache=False)
 
             # ========== 调用生成API ==========
             if stream:
                 yield self._create_stream_chunk("提交视频生成任务...\n")
             submit_started_at = time.time()
 
-            # I2V: 首尾帧生成
-            if video_type == "i2v" and start_media_id:
-                if end_media_id:
-                    # 有首尾帧
-                    result = await self.flow_client.generate_video_start_end(
-                        at=token.at,
-                        project_id=project_id,
-                        prompt=prompt,
-                        model_key=model_config["model_key"],
-                        aspect_ratio=model_config["aspect_ratio"],
-                        start_media_id=start_media_id,
-                        end_media_id=end_media_id,
-                        use_v2_model_config=use_v2_model_config,
-                        user_paygate_tier=normalized_tier,
-                        token_id=token.id,
-                        token_video_concurrency=token.video_concurrency,
-                        google_cookies=getattr(token, "google_cookies", None),
-                    )
-                else:
+            async def _submit_video_with_images():
+                # I2V: 首尾帧生成
+                if video_type == "i2v" and start_media_id:
+                    if end_media_id:
+                        return await self.flow_client.generate_video_start_end(
+                            at=token.at,
+                            project_id=project_id,
+                            prompt=prompt,
+                            model_key=model_config["model_key"],
+                            aspect_ratio=model_config["aspect_ratio"],
+                            start_media_id=start_media_id,
+                            end_media_id=end_media_id,
+                            use_v2_model_config=use_v2_model_config,
+                            user_paygate_tier=normalized_tier,
+                            token_id=token.id,
+                            token_video_concurrency=token.video_concurrency,
+                            google_cookies=getattr(token, "google_cookies", None),
+                        )
                     # 只有首帧 - 需要去掉 model_key 中的 _fl
                     # 情况1: _fl_ 在中间 (如 veo_3_1_i2v_s_fast_fl_ultra_relaxed -> veo_3_1_i2v_s_fast_ultra_relaxed)
                     # 情况2: _fl 在结尾 (如 veo_3_1_i2v_s_fast_ultra_fl -> veo_3_1_i2v_s_fast_ultra)
@@ -3820,7 +4328,7 @@ class GenerationHandler:
                     debug_logger.log_info(
                         f"[I2V] 单帧模式，model_key: {model_config['model_key']} -> {actual_model_key}"
                     )
-                    result = await self.flow_client.generate_video_start_image(
+                    return await self.flow_client.generate_video_start_image(
                         at=token.at,
                         project_id=project_id,
                         prompt=prompt,
@@ -3834,56 +4342,88 @@ class GenerationHandler:
                         google_cookies=getattr(token, "google_cookies", None),
                     )
 
-            # R2V: 多图生成
-            elif video_type == "r2v" and reference_images:
-                result = await self.flow_client.generate_video_reference_images(
-                    at=token.at,
-                    project_id=project_id,
-                    prompt=prompt,
-                    model_key=model_config["model_key"],
-                    aspect_ratio=model_config["aspect_ratio"],
-                    reference_images=reference_images,
-                    user_paygate_tier=normalized_tier,
-                    token_id=token.id,
-                    token_video_concurrency=token.video_concurrency,
-                    google_cookies=getattr(token, "google_cookies", None),
-                )
+                # R2V: 多图生成
+                if video_type == "r2v" and reference_images:
+                    return await self.flow_client.generate_video_reference_images(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_key=model_config["model_key"],
+                        aspect_ratio=model_config["aspect_ratio"],
+                        reference_images=reference_images,
+                        user_paygate_tier=normalized_tier,
+                        token_id=token.id,
+                        token_video_concurrency=token.video_concurrency,
+                        google_cookies=getattr(token, "google_cookies", None),
+                    )
 
-            # Omni video edit: 源视频 + 可选参考图 (jIps6 / macaron_cookie_edit)
-            elif video_type == "omni" and source_video:
-                if stream:
+                # Omni video edit: 源视频 + 可选参考图 (jIps6 / macaron_cookie_edit)
+                if video_type == "omni" and source_video:
+                    return await self.flow_client.generate_video_edit(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_key=model_config.get(
+                            "edit_model_key", "macaron_cookie_edit"
+                        ),
+                        aspect_ratio=model_config["aspect_ratio"],
+                        video_media_id=source_video["mediaId"],
+                        video_duration_seconds=source_video["durationSeconds"],
+                        reference_media_ids=[ref["mediaId"] for ref in reference_images],
+                        user_paygate_tier=normalized_tier,
+                        token_id=token.id,
+                        token_video_concurrency=token.video_concurrency,
+                        google_cookies=getattr(token, "google_cookies", None),
+                    )
+
+                # Omni: 有图走 Reference Images 直连链路
+                if video_type == "omni" and reference_images:
+                    return await self.flow_client.generate_video_reference_images(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_key=model_config.get(
+                            "reference_model_key", "macaron_cookie_r2v_8s"
+                        ),
+                        aspect_ratio=model_config["aspect_ratio"],
+                        reference_images=reference_images,
+                        user_paygate_tier=normalized_tier,
+                        token_id=token.id,
+                        token_video_concurrency=token.video_concurrency,
+                        google_cookies=getattr(token, "google_cookies", None),
+                    )
+                return None
+
+            if (
+                (video_type == "i2v" and start_media_id)
+                or (video_type == "r2v" and reference_images)
+                or (video_type == "omni" and (source_video or reference_images))
+            ):
+                if video_type == "omni" and source_video and stream:
                     yield self._create_stream_chunk("提交 Omni 视频编辑任务...\n")
-                result = await self.flow_client.generate_video_edit(
-                    at=token.at,
-                    project_id=project_id,
-                    prompt=prompt,
-                    model_key=model_config.get("edit_model_key", "macaron_cookie_edit"),
-                    aspect_ratio=model_config["aspect_ratio"],
-                    video_media_id=source_video["mediaId"],
-                    video_duration_seconds=source_video["durationSeconds"],
-                    reference_media_ids=[ref["mediaId"] for ref in reference_images],
-                    user_paygate_tier=normalized_tier,
-                    token_id=token.id,
-                    token_video_concurrency=token.video_concurrency,
-                    google_cookies=getattr(token, "google_cookies", None),
-                )
-
-            # Omni: 有图走 Reference Images 直连链路，无图走纯文本链路
-            elif video_type == "omni" and reference_images:
-                if stream:
+                elif video_type == "omni" and reference_images and stream:
                     yield self._create_stream_chunk("提交 Omni 参考图视频任务...\n")
-                result = await self.flow_client.generate_video_reference_images(
-                    at=token.at,
-                    project_id=project_id,
-                    prompt=prompt,
-                    model_key=model_config.get("reference_model_key", "macaron_cookie_r2v_8s"),
-                    aspect_ratio=model_config["aspect_ratio"],
-                    reference_images=reference_images,
-                    user_paygate_tier=normalized_tier,
-                    token_id=token.id,
-                    token_video_concurrency=token.video_concurrency,
-                    google_cookies=getattr(token, "google_cookies", None),
-                )
+                try:
+                    result = await _submit_video_with_images()
+                except Exception as video_err:
+                    # An edit may report the source video itself as missing.
+                    # Re-uploading the reference images cannot repair that error.
+                    if (
+                        source_video is None
+                        and uploaded_video_images
+                        and video_upload_cache_hits > 0
+                        and _is_stale_uploaded_media_error(video_err)
+                    ):
+                        debug_logger.log_warning(
+                            "[UPLOAD_CACHE] 视频参考图已失效，清理缓存并重新上传一次"
+                        )
+                        await self._invalidate_uploaded_images(
+                            token, project_id, uploaded_video_images
+                        )
+                        await _prepare_video_uploads(bypass_cache=True)
+                        result = await _submit_video_with_images()
+                    else:
+                        raise
 
             # Extend: 视频续写
             elif video_type == "extend":
