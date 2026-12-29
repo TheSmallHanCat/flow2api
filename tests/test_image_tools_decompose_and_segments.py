@@ -7,7 +7,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 from PIL import Image
@@ -179,7 +179,10 @@ class ImageToolRoutesTests(unittest.IsolatedAsyncioTestCase):
         )
         self.handler = SimpleNamespace(
             flow_client=self.client,
-            load_balancer=SimpleNamespace(select_token=AsyncMock(return_value=token)),
+            load_balancer=SimpleNamespace(
+                select_token=AsyncMock(return_value=token),
+                is_token_quota_exhausted=Mock(return_value=False),
+            ),
             token_manager=SimpleNamespace(
                 ensure_valid_token=AsyncMock(return_value=token),
                 ensure_project_exists=AsyncMock(return_value="project"),
@@ -210,6 +213,21 @@ class ImageToolRoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.handler._log_request.await_args.kwargs["status_code"], status
         )
+
+    async def test_limit_during_project_or_upload_stops_tool_submission(self):
+        lb = self.handler.load_balancer
+        self.request.mediaId = None
+        self.request.image = base64.b64encode(_make_png(8, 8)).decode()
+        for during_upload in (False, True):
+            with self.subTest(during_upload=during_upload):
+                self.client.upload_image.reset_mock()
+                lb.is_token_quota_exhausted.side_effect = [False, True] if during_upload else [True]
+                with self.assertRaises(HTTPException) as caught:
+                    await routes.flow_decompose_image_layers(self.request, self.http)
+                self.assertEqual(caught.exception.status_code, 503)
+                self.assertTrue(lb.select_token.await_args.kwargs["skip_quota_exhausted"])
+                self.assertEqual(self.client.upload_image.await_count, int(during_upload))
+                self.client.decompose_image_layers.assert_not_awaited()
 
     async def test_write_failure_does_not_repeat_upload_or_decomposition(self):
         self.request.mediaId = None

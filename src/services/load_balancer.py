@@ -204,7 +204,10 @@ class LoadBalancer:
         self._quota_probe_inflight.pop(key, None)
 
     def _is_key_in_cooldown(
-        self, key: tuple[int, str], credits: Optional[int] = None
+        self,
+        key: tuple[int, str],
+        credits: Optional[int] = None,
+        snapshot_started: Optional[float] = None,
     ) -> bool:
         expires_at = self._quota_cooldown.get(key)
         if expires_at is None:
@@ -217,6 +220,10 @@ class LoadBalancer:
             exhausted_credits is not None
             and credits is not None
             and credits > exhausted_credits
+            and (
+                snapshot_started is None
+                or self._quota_last_probe[key] < snapshot_started
+            )
         ):
             # 余额比耗尽时高，说明已充值或额度已刷新
             self._expire_key(key)
@@ -229,13 +236,14 @@ class LoadBalancer:
         scope: Optional[str],
         credits: Optional[int] = None,
         model: Optional[str] = None,
+        snapshot_started: Optional[float] = None,
     ) -> list[tuple[int, str]]:
         if scope is None:
             return []
         return [
             key
             for key in self._matching_cooldown_keys(token_id, scope, model=model)
-            if self._is_key_in_cooldown(key, credits=credits)
+            if self._is_key_in_cooldown(key, credits, snapshot_started)
             and key in self._quota_exhausted
         ]
 
@@ -442,6 +450,16 @@ class LoadBalancer:
             seconds=seconds,
             credits=credits,
         )
+
+    def update_quota_credit_baseline(
+        self, token_id: int, scope: str, credits: int, refresh_started: float
+    ) -> None:
+        """A refresh must not recreate a cleared limit or overwrite a newer one."""
+        key = (token_id, scope)
+        if key in self._quota_exhausted and self._quota_last_probe[key] <= refresh_started:
+            self._quota_credits[key] = credits
+            # Ignore account snapshots taken before the new balance was saved.
+            self._quota_last_probe[key] = time.monotonic()
 
     def mark_risk_cooldown(
         self, token_id: int, scope: str, seconds: Optional[float] = None
@@ -670,6 +688,7 @@ class LoadBalancer:
             f"视频生成={for_video_generation}, 模型={model}, 预占槽位={reserve})"
         )
 
+        snapshot_started = time.monotonic()
         active_tokens = await self.token_manager.get_active_tokens()
         debug_logger.log_info(
             f"[LOAD_BALANCER] 获取到 {len(active_tokens)} 个活跃Token"
@@ -740,10 +759,14 @@ class LoadBalancer:
             )
             credits = getattr(token, "credits", None)
             quota_exhausted_keys = self._get_active_quota_exhausted_keys(
-                token.id, scope, credits=credits, model=model
+                token.id,
+                scope,
+                credits=credits,
+                model=model,
+                snapshot_started=snapshot_started,
             )
             in_cooldown = bool(quota_exhausted_keys) or self._in_quota_cooldown(
-                token.id, scope, credits=credits, model=model
+                token.id, scope, model=model
             )
             available_tokens.append(
                 {
@@ -890,6 +913,15 @@ class LoadBalancer:
                 f"quota_cooldown={item['quota_cooldown']}, credits={token.credits}"
             )
 
+        def quota_blocked(token_id: int, lease: Optional[str]) -> bool:
+            return bool(
+                skip_quota_exhausted
+                and scope
+                and self.get_token_quota_exhausted_keys(
+                    token_id, scope, model=model, lease_token=lease
+                )
+            )
+
         # 只为候选列表中真正尝试到的 token 做 AT 校验，避免每次请求把所有 token 全扫一遍
         for item in available_tokens:
             token = item["token"]
@@ -897,16 +929,23 @@ class LoadBalancer:
             claimed_probe_keys: list[tuple[int, str]] = []
             claimed_lease_token: Optional[str] = None
 
-            if quota_probe_mode and item.get("quota_exhausted_keys"):
+            if quota_probe_mode:
+                # 前一个候选的校验可能跨过限额更新或清除，不能沿用旧的探测资格。
+                probe_keys = self._get_active_quota_exhausted_keys(
+                    token_id, scope, model=model
+                )
                 lease_now = time.monotonic()
+                due_before = lease_now - QUOTA_PROBE_INTERVAL_SECONDS
                 if any(
-                    self._get_probe_lease(qkey, now=lease_now) is not None
-                    for qkey in item["quota_exhausted_keys"]
+                    qkey not in item["quota_exhausted_keys"]
+                    or self._get_probe_lease(qkey, now=lease_now) is not None
+                    or self._quota_last_probe.get(qkey, 0.0) > due_before
+                    for qkey in probe_keys
                 ):
                     continue
                 claimed_lease_token = uuid.uuid4().hex
                 lease_until = lease_now + QUOTA_PROBE_LEASE_SECONDS
-                for qkey in item["quota_exhausted_keys"]:
+                for qkey in probe_keys:
                     self._quota_probe_inflight[qkey] = (
                         claimed_lease_token,
                         lease_until,
@@ -915,6 +954,13 @@ class LoadBalancer:
 
             try:
                 token = await self.token_manager.ensure_valid_token(token)
+                if quota_blocked(token_id, claimed_lease_token):
+                    self._release_claimed_probe_keys(
+                        claimed_probe_keys, claimed_lease_token
+                    )
+                    if token_id == preferred_token_id:
+                        return None
+                    continue
                 if not token:
                     self._release_claimed_probe_keys(
                         claimed_probe_keys, claimed_lease_token
@@ -933,12 +979,34 @@ class LoadBalancer:
                     debug_logger.log_info(
                         f"[LOAD_BALANCER] 跳过 Token {token.id}: 预占槽位失败"
                     )
+                    if token_id == preferred_token_id and quota_blocked(
+                        token_id, claimed_lease_token
+                    ):
+                        return None
                     continue
 
                 if track_pending:
                     await self._add_pending(
                         token.id, for_image_generation, for_video_generation
                     )
+                if (reserve or track_pending) and quota_blocked(
+                    token_id, claimed_lease_token
+                ):
+                    self._release_claimed_probe_keys(
+                        claimed_probe_keys, claimed_lease_token
+                    )
+                    if track_pending:
+                        await self.release_pending(
+                            token_id, for_image_generation, for_video_generation
+                        )
+                    if reserve and self.concurrency_manager:
+                        if for_image_generation:
+                            await self.concurrency_manager.release_image(token_id)
+                        elif for_video_generation:
+                            await self.concurrency_manager.release_video(token_id)
+                    if token_id == preferred_token_id:
+                        return None
+                    continue
             except BaseException:
                 self._release_claimed_probe_keys(
                     claimed_probe_keys, claimed_lease_token
@@ -986,6 +1054,7 @@ class LoadBalancer:
         model: Optional[str] = None,
     ) -> Optional[str]:
         """给出更明确的“无可用账号”原因，优先用于分辨率/tier 档位提示。"""
+        snapshot_started = time.monotonic()
         active_tokens = await self.token_manager.get_active_tokens()
         if not active_tokens:
             return None
@@ -1019,11 +1088,12 @@ class LoadBalancer:
         scope = self._scope(for_image_generation, for_video_generation)
         if capability_tokens and scope is not None:
             all_exhausted = all(
-                self.is_token_quota_exhausted(
+                self._get_active_quota_exhausted_keys(
                     token.id,
                     scope,
                     model=model,
                     credits=getattr(token, "credits", None),
+                    snapshot_started=snapshot_started,
                 )
                 for token in capability_tokens
             )

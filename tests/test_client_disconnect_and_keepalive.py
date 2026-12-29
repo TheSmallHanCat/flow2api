@@ -489,7 +489,7 @@ class TerminalAccountingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.balancer = SimpleNamespace(
             select_token=AsyncMock(return_value=self.token),
-            release_pending=AsyncMock(), clear_quota_cooldown=MagicMock(),
+            release_pending=AsyncMock(), clear_cooldown_after_success=MagicMock(),
         )
         self.client = SimpleNamespace(
             prefill_remote_browser_pool=AsyncMock(),
@@ -559,6 +559,7 @@ class TerminalAccountingTests(unittest.IsolatedAsyncioTestCase):
 
         self.manager.refresh_credits = AsyncMock(return_value=0)
         self.balancer.mark_quota_cooldown = MagicMock()
+        self.balancer.update_quota_credit_baseline = MagicMock()
         self.handler._handle_image_generation = rejected
         gen = self.handler.handle_generation(
             "gemini-3.1-flash-image-landscape", "sample", stream=True
@@ -631,6 +632,67 @@ class TerminalAccountingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(row.completed_at)
             await db.close()
         self.manager.record_error.assert_not_awaited()
+
+    async def test_video_input_errors_survive_close_after_first_notice(self):
+        for model, images, videos, notice in (
+            ("omni", [b"a"] * 4, None, "Omni 模型最多支持"),
+            ("veo_3_1_interpolation_lite_landscape", None, None, "首尾帧模型需要"),
+            ("veo-3.1-lite-r2v-8s-landscape", [b"a"] * 4, None, "多图视频模型最多支持"),
+            ("omni-1.2-flash-extend", None, None, "视频续写需要提供"),
+            ("omni", None, [b"a", b"b"], "仅支持 1 个源视频"),
+        ):
+            with self.subTest(model=model, notice=notice):
+                self.handler._log_request.reset_mock()
+                gen = self.handler.handle_generation(
+                    model, "sample", images=images, source_videos=videos, stream=True
+                )
+                async for part in gen:
+                    if notice in part:
+                        await gen.aclose()
+                        break
+                else:
+                    self.fail("Expected an input validation notice")
+                self.assertEqual(self.handler._log_request.await_count, 2)
+                self.assertEqual(self.handler._log_request.await_args.args[4], 400)
+                self.assertEqual(self.handler._log_request.await_args.kwargs["log_id"], 42)
+        self.manager.record_error.assert_not_awaited()
+        self.manager.record_usage.assert_not_awaited()
+
+    async def test_video_poll_errors_survive_close_after_first_notice(self):
+        self.handler.db = SimpleNamespace(
+            create_task=AsyncMock(), update_task=AsyncMock(), interrupt_video_polling=AsyncMock()
+        )
+        self.client.generate_video_text.return_value = {
+            "operations": [{"operation": {"name": "job"}}]
+        }
+        for upstream, expected in (
+            ("PUBLIC_ERROR_UNSAFE_GENERATION", 400),
+            ("ERROR_RENDER_FAILED", 502),
+            (TimeoutError("timeout"), 502),
+        ):
+            with self.subTest(upstream=upstream):
+                self.handler._log_request.reset_mock()
+                self.manager.record_error.reset_mock()
+                failure = {
+                    "status": "MEDIA_GENERATION_STATUS_FAILED",
+                    "operation": {"name": "job", "error": {"code": str(upstream), "message": "failed"}},
+                }
+                self.client.check_video_status = AsyncMock(
+                    side_effect=upstream if isinstance(upstream, Exception) else None,
+                    return_value={"operations": [failure]},
+                )
+                with patch("src.services.generation_handler.asyncio.sleep", new_callable=AsyncMock):
+                    gen = self.handler.handle_generation("omni", "sample", stream=True)
+                    async for part in gen:
+                        if "错误:" in part:
+                            await gen.aclose()
+                            break
+                    else:
+                        self.fail("Expected a poll failure notice")
+                self.assertEqual(self.handler._log_request.await_count, 2)
+                self.assertEqual(self.handler._log_request.await_args.args[4], expected)
+                self.assertEqual(self.manager.record_error.await_count, int(upstream == "ERROR_RENDER_FAILED"))
+        self.manager.record_usage.assert_not_awaited()
 
     async def test_direct_video_records_one_usage_and_log(self):
         await self._consume("omni", stream=False)
@@ -866,7 +928,7 @@ class TestGenerationHandlerCancellationCleanup(unittest.IsolatedAsyncioTestCase)
         lb = SimpleNamespace(
             select_token=AsyncMock(return_value=token),
             release_pending=AsyncMock(side_effect=slow_release_pending),
-            clear_quota_cooldown=MagicMock(),
+            clear_cooldown_after_success=MagicMock(),
         )
         fc = SimpleNamespace(
             clear_request_fingerprint=MagicMock(),
@@ -988,7 +1050,7 @@ class TestGenerationHandlerCancellationCleanup(unittest.IsolatedAsyncioTestCase)
         lb = SimpleNamespace(
             select_token=AsyncMock(return_value=token),
             release_pending=AsyncMock(side_effect=slow_release_pending),
-            clear_quota_cooldown=MagicMock(),
+            clear_cooldown_after_success=MagicMock(),
         )
         fc = SimpleNamespace(
             clear_request_fingerprint=MagicMock(),
@@ -1101,7 +1163,7 @@ class TestGenerationHandlerCancellationCleanup(unittest.IsolatedAsyncioTestCase)
         lb = SimpleNamespace(
             select_token=AsyncMock(return_value=token),
             release_pending=AsyncMock(),
-            clear_quota_cooldown=MagicMock(),
+            clear_cooldown_after_success=MagicMock(),
         )
         fc = SimpleNamespace(
             clear_request_fingerprint=MagicMock(),
@@ -1162,7 +1224,9 @@ class TestGenerationHandlerCancellationCleanup(unittest.IsolatedAsyncioTestCase)
         tm.record_usage.assert_awaited_once_with(13, is_video=False)
         tm.record_success.assert_awaited_once_with(13)
         tm.record_error.assert_not_awaited()
-        lb.clear_quota_cooldown.assert_called_once_with(13, "image")
+        lb.clear_cooldown_after_success.assert_called_once_with(
+            13, "image", model=norm.model, lease_token=None
+        )
         rec_result.assert_called_once()
         self.assertEqual(rec_result.call_args.args[:2], ("image", "success"))
         self.assertTrue(updates)
@@ -1295,7 +1359,7 @@ class TestGenerationHandlerCancellationCleanup(unittest.IsolatedAsyncioTestCase)
         lb = SimpleNamespace(
             select_token=AsyncMock(return_value=token),
             release_pending=AsyncMock(side_effect=slow_release_pending),
-            clear_quota_cooldown=MagicMock(),
+            clear_cooldown_after_success=MagicMock(),
         )
         fc = SimpleNamespace(
             clear_request_fingerprint=MagicMock(),

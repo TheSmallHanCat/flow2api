@@ -931,7 +931,8 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
                     upsample_image=AsyncMock(return_value="https://flow-content.google/image/8k.png"),
                 )
                 self.load_balancer = types.SimpleNamespace(
-                    select_token=AsyncMock(return_value=self.token)
+                    select_token=AsyncMock(return_value=self.token),
+                    is_token_quota_exhausted=Mock(return_value=False),
                 )
                 self.token_manager = types.SimpleNamespace(
                     ensure_valid_token=AsyncMock(return_value=self.token),
@@ -1070,7 +1071,10 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
         fake_handler = types.SimpleNamespace(
             _log_request=AsyncMock(),
             flow_client=flow_client,
-            load_balancer=types.SimpleNamespace(select_token=AsyncMock(return_value=token)),
+            load_balancer=types.SimpleNamespace(
+                select_token=AsyncMock(return_value=token),
+                is_token_quota_exhausted=Mock(return_value=False),
+            ),
             token_manager=types.SimpleNamespace(
                 ensure_valid_token=AsyncMock(return_value=token),
                 ensure_project_exists=AsyncMock(return_value="proj-1"),

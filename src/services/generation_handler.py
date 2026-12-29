@@ -12,7 +12,7 @@ import re
 import time
 import weakref
 from pathlib import Path
-from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple
+from typing import Optional, AsyncGenerator, Callable, List, Dict, Any, Tuple, Union
 
 import anyio
 
@@ -47,7 +47,7 @@ _UPLOADED_IMAGE_CACHE: "OrderedDict[Tuple[int, str, str], Tuple[str, float]]" = 
 _UPLOADED_IMAGE_CACHE_MAX = 4000
 _UPLOADED_IMAGE_CACHE_DEFAULT_TTL_SECONDS = 1800
 _UPLOADED_IMAGE_INFLIGHT: Dict[Tuple[int, str, str], asyncio.Future] = {}
-_SINGLEFLIGHT_OWNER_CANCELLED = object()
+_SINGLEFLIGHT_OWNER_STOPPED = object()
 _UPLOAD_COOKIE_PERSIST_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -2029,7 +2029,7 @@ class GenerationHandler:
         *,
         status_code: int = 500,
         error_code: Optional[str] = None,
-        cause: Optional[Exception] = None,
+        cause: Optional[Union[Exception, str]] = None,
     ):
         """保存响应状态；轮询异常转成用户提示前，按原始异常判断错误归属。"""
         if generation_result is not None:
@@ -2053,7 +2053,7 @@ class GenerationHandler:
         status_code: int,
         *,
         error_code: Optional[str] = None,
-        cause: Optional[Exception] = None,
+        cause: Optional[Union[Exception, str]] = None,
     ) -> str:
         self._mark_generation_failed(
             generation_result,
@@ -2351,8 +2351,6 @@ class GenerationHandler:
                     self.load_balancer.clear_cooldown_after_success(
                         current_token.id, scope, model=model, lease_token=probe_lease_token
                     )
-                elif hasattr(self.load_balancer, "clear_quota_cooldown"):
-                    self.load_balancer.clear_quota_cooldown(current_token.id, scope)
 
             debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
 
@@ -2622,6 +2620,17 @@ class GenerationHandler:
                     token_id=token.id,
                 )
 
+                def check_quota():
+                    self._raise_if_token_quota_exhausted_before_upload(
+                        token,
+                        "video" if generation_type == "video" else "image",
+                        model=model,
+                        probe_lease_token=probe_lease_token,
+                    )
+
+                # Project preparation may have overlapped a new quota rejection.
+                check_quota()
+
                 # 5. 根据类型处理
                 generation_pipeline_started_at = time.time()
                 if generation_type == "image":
@@ -2657,6 +2666,7 @@ class GenerationHandler:
                             images,
                             stream,
                             aspect_ratio=aspect_ratio_override,
+                            check_quota=check_quota,
                             generation_result=generation_result,
                             response_state=response_state,
                         )
@@ -2672,6 +2682,7 @@ class GenerationHandler:
                             prompt,
                             images,
                             stream,
+                            check_quota=check_quota,
                             generation_result=generation_result,
                             response_state=response_state,
                         )
@@ -2686,6 +2697,7 @@ class GenerationHandler:
                             project_id,
                             images,
                             stream,
+                            check_quota=check_quota,
                             generation_result=generation_result,
                             response_state=response_state,
                         )
@@ -2744,24 +2756,9 @@ class GenerationHandler:
                     if is_quota_error:
                         is_per_model_daily = self._is_per_model_daily_quota_error(e)
                         if not getattr(e, "pre_upload_skip", False):
-                            if is_per_model_daily:
-                                if hasattr(
-                                    self.load_balancer, "mark_token_quota_exhausted"
-                                ):
-                                    self.load_balancer.mark_token_quota_exhausted(
-                                        token.id,
-                                        scope,
-                                        model=model,
-                                    )
-                                else:
-                                    self.load_balancer.mark_quota_cooldown(
-                                        token.id, scope, model=model
-                                    )
-                            else:
-                                credits = await self._refresh_token_credits(token)
-                                self.load_balancer.mark_quota_cooldown(
-                                    token.id, scope, credits=credits
-                                )
+                            await self._record_quota_cooldown(
+                                token, scope, model, per_model=is_per_model_daily
+                            )
                         failover_reason = (
                             "每日模型限额" if is_per_model_daily else "配额耗尽"
                         )
@@ -2871,16 +2868,31 @@ class GenerationHandler:
             return "没有可用的Token进行视频生成。所有Token都处于禁用、冷却、配额耗尽或已过期状态。"
 
     @staticmethod
-    def _is_quota_exhausted_error(error: Exception) -> bool:
+    def _is_quota_exhausted_error(error: Union[Exception, str]) -> bool:
         """账号配额或单模型每日配额耗尽：换一个账号通常可以成功。"""
         text = str(error or "").lower()
         return any(marker in text for marker in QUOTA_EXHAUSTED_ERROR_MARKERS)
 
     @staticmethod
-    def _is_per_model_daily_quota_error(error: Exception) -> bool:
+    def _is_per_model_daily_quota_error(error: Union[Exception, str]) -> bool:
         """判断是否为按模型隔离的每日配额耗尽错误。"""
         text = str(error or "").lower()
         return any(marker in text for marker in PER_MODEL_DAILY_QUOTA_ERROR_MARKERS)
+
+    async def _record_quota_cooldown(
+        self, token, scope: str, model: Optional[str], *, per_model: bool
+    ) -> None:
+        if per_model:
+            self.load_balancer.mark_token_quota_exhausted(token.id, scope, model=model)
+        else:
+            # Make rejection visible immediately, even if refresh stalls or is cancelled.
+            self.load_balancer.mark_quota_cooldown(token.id, scope)
+            refresh_started = time.monotonic()
+            credits = await self._refresh_token_credits(token)
+            if credits is not None:
+                self.load_balancer.update_quota_credit_baseline(
+                    token.id, scope, credits, refresh_started
+                )
 
     def _raise_if_token_quota_exhausted_before_upload(
         self,
@@ -2890,7 +2902,7 @@ class GenerationHandler:
         model: Optional[str] = None,
         probe_lease_token: Optional[object] = None,
     ) -> None:
-        """参考图/视频上传前快速检查：若该账号已进入配额冷却，跳过昂贵上传并立即触发换号。"""
+        """上传或提交前复核当前账号和模型的限额，保留本次请求有效的探测资格。"""
         lb = getattr(self, "load_balancer", None)
         if not hasattr(lb, "get_token_quota_exhausted_keys"):
             return
@@ -3051,6 +3063,7 @@ class GenerationHandler:
         image_bytes: bytes,
         aspect_ratio: str,
         bypass_cache: bool = False,
+        check_quota: Optional[Callable[[], None]] = None,
         batch_snapshots: Optional[set[str]] = None,
     ) -> Tuple[str, bool]:
         """Upload one reference image with L1 LRU + L2 SQLite cache + singleflight dedup."""
@@ -3084,7 +3097,7 @@ class GenerationHandler:
                     _UPLOADED_IMAGE_INFLIGHT[cache_key] = future
                     break
                 media_id = await asyncio.shield(inflight)
-                if media_id is not _SINGLEFLIGHT_OWNER_CANCELLED:
+                if media_id is not _SINGLEFLIGHT_OWNER_STOPPED:
                     return media_id, True
 
         db = getattr(self, "db", None)
@@ -3106,6 +3119,9 @@ class GenerationHandler:
                         future.set_result(media_id)
                         return media_id, True
 
+            # A queued upload may have waited for both the semaphore and SQLite.
+            if check_quota is not None:
+                check_quota()
             original_cookies = str(getattr(token, "google_cookies", None) or "").strip()
             media_id = await self.flow_client.upload_image(
                 token.at,
@@ -3132,14 +3148,15 @@ class GenerationHandler:
             if future is not None:
                 future.set_result(media_id)
             return media_id, False
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception) as exc:
             if future is not None:
-                future.set_result(_SINGLEFLIGHT_OWNER_CANCELLED)
-            raise
-        except Exception as exc:
-            if future is not None:
-                future.set_exception(exc)
-                future.exception()  # There may be no other caller awaiting this upload.
+                # The shared upload key spans models. A waiting request must
+                # check its own quota if this owner could not perform the upload.
+                if isinstance(exc, asyncio.CancelledError) or getattr(exc, "pre_upload_skip", False):
+                    future.set_result(_SINGLEFLIGHT_OWNER_STOPPED)
+                else:
+                    future.set_exception(exc)
+                    future.exception()  # There may be no other caller awaiting this upload.
             raise
         finally:
             if future is not None and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future:
@@ -3160,6 +3177,7 @@ class GenerationHandler:
         aspect_ratio: str,
         bypass_cache: bool = False,
         concurrency_override: Optional[int] = None,
+        check_quota: Optional[Callable[[], None]] = None,
         stats: Optional[Dict[str, int]] = None,
     ) -> Tuple[List[str], int, int]:
         """Upload images concurrently with bounded semaphore & in-request sha256 dedup
@@ -3188,6 +3206,7 @@ class GenerationHandler:
                     image_bytes=image_bytes,
                     aspect_ratio=aspect_ratio,
                     bypass_cache=bypass_cache,
+                    check_quota=check_quota,
                     batch_snapshots=batch_snapshots,
                 )
 
@@ -3324,20 +3343,14 @@ class GenerationHandler:
                     for idx, media_id in enumerate(media_ids)
                 ]
 
-            if images and len(images) > 0:
+            quota_model = (perf_trace or {}).get("model") or model_config.get("model_name")
+
+            def check_quota():
                 self._raise_if_token_quota_exhausted_before_upload(
-                    token,
-                    "image",
-                    model=(
-                        (
-                            perf_trace.get("model")
-                            if isinstance(perf_trace, dict)
-                            else None
-                        )
-                        or model_config.get("model_name")
-                    ),
-                    probe_lease_token=probe_lease_token,
+                    token, "image", model=quota_model, probe_lease_token=probe_lease_token
                 )
+
+            if images:
                 if stream:
                     yield self._create_stream_chunk(
                         f"上传 {len(images)} 张参考图片...\n"
@@ -3346,6 +3359,7 @@ class GenerationHandler:
                 upload_stats: Dict[str, int] = {}
                 media_ids, upload_cache_hits, upload_cache_misses = (
                     await self._upload_images_parallel(
+                        check_quota=check_quota,
                         token=token,
                         project_id=project_id,
                         images=images,
@@ -3424,6 +3438,7 @@ class GenerationHandler:
                 current_image_inputs: List[Dict[str, str]],
             ):
                 nonlocal native_2k_used, upsample_resolution
+                check_quota()
                 if use_native_2k:
                     try:
                         res = await self.flow_client.generate_image(
@@ -3454,6 +3469,7 @@ class GenerationHandler:
                         debug_logger.log_warning(
                             f"[GENERATION] 原生 2K 生图失败，回退默认生图 + SPrCad 2K 放大: {native_err}"
                         )
+                        check_quota()
                         return await self.flow_client.generate_image(
                             at=token.at,
                             project_id=project_id,
@@ -3503,6 +3519,7 @@ class GenerationHandler:
                     reupload_started_at = time.time()
                     fresh_media_ids, _, fresh_misses = (
                         await self._upload_images_parallel(
+                            check_quota=check_quota,
                             token=token,
                             project_id=project_id,
                             images=images,
@@ -4190,7 +4207,6 @@ class GenerationHandler:
         try:
             # 获取模型类型和配置
             video_type = model_config.get("video_type")
-            supports_images = model_config.get("supports_images", False)
             min_images = model_config.get("min_images", 0)
             max_images = model_config.get("max_images", 0)
             use_v2_model_config = bool(model_config.get("use_v2_model_config", False))
@@ -4224,16 +4240,26 @@ class GenerationHandler:
             source_video_count = len(source_videos) if source_videos else 0
             if video_trace is not None:
                 video_trace["input_video_count"] = source_video_count
-            source_video_error = source_video_validation_error(model_config, source_video_count)
-            if source_video_error:
+            error_msg = source_video_validation_error(model_config, source_video_count)
+            if not error_msg:
+                if (
+                    video_type in {"omni", "r2v"}
+                    and max_images is not None
+                    and image_count > max_images
+                ):
+                    label = "Omni 模型" if video_type == "omni" else "多图视频模型"
+                    error_msg = f"{label}最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
+                elif video_type == "i2v" and not min_images <= image_count <= max_images:
+                    error_msg = f"首尾帧模型需要 {min_images}-{max_images} 张图片，当前提供了 {image_count} 张"
+                elif video_type == "extend" and not video_media_id:
+                    error_msg = "视频续写需要提供源视频的 mediaGenerationId，请在 image_url 中传入 extend://VIDEO_MEDIA_ID"
+            if error_msg:
+                # A client may close the stream as soon as it sees this notice.
+                response = self._generation_error_response(generation_result, error_msg, 400)
                 if stream:
-                    yield self._create_stream_chunk(f"{source_video_error}\n")
-                yield self._generation_error_response(
-                    generation_result, source_video_error, 400
-                )
+                    yield self._create_stream_chunk(f"{error_msg}\n")
+                yield response
                 return
-
-            # ========== 验证和处理图片 ==========
 
             # T2V: 文生视频 - 不支持图片
             if video_type == "t2v":
@@ -4248,54 +4274,17 @@ class GenerationHandler:
                 images = None  # 清空图片
                 image_count = 0
 
-            # Omni: 无图走 T2V，有图走当前上游 Reference Images 直连链路
-            elif video_type == "omni":
-                if max_images is not None and image_count > max_images:
-                    error_msg = f"Omni 模型最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
-                    if stream:
-                        yield self._create_stream_chunk(f"{error_msg}\n")
-                    yield self._generation_error_response(generation_result, error_msg, 400)
-                    return
-
-            # I2V: 首尾帧模型 - 需要1-2张图片
-            elif video_type == "i2v":
-                if image_count < min_images or image_count > max_images:
-                    error_msg = f"首尾帧模型需要 {min_images}-{max_images} 张图片，当前提供了 {image_count} 张"
-                    if stream:
-                        yield self._create_stream_chunk(f"{error_msg}\n")
-                    yield self._generation_error_response(generation_result, error_msg, 400)
-                    return
-
-            # R2V: 多图生成 - 当前上游协议最多 3 张参考图
-            elif video_type == "r2v":
-                if max_images is not None and image_count > max_images:
-                    error_msg = f"多图视频模型最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
-                    if stream:
-                        yield self._create_stream_chunk(f"{error_msg}\n")
-                    yield self._generation_error_response(generation_result, error_msg, 400)
-                    return
-
             # ========== 上传图片 ==========
             start_media_id = None
             end_media_id = None
             reference_images = []
             uploaded_video_images: List[bytes] = []
 
-            if (video_type == "omni" and source_videos) or (
-                video_type in {"i2v", "r2v", "omni"} and images
-            ):
+            quota_model = (perf_trace or {}).get("model") or model_key
+
+            def check_quota():
                 self._raise_if_token_quota_exhausted_before_upload(
-                    token,
-                    "video",
-                    model=(
-                        (
-                            perf_trace.get("model")
-                            if isinstance(perf_trace, dict)
-                            else None
-                        )
-                        or model_config.get("model_key")
-                    ),
-                    probe_lease_token=probe_lease_token,
+                    token, "video", model=quota_model, probe_lease_token=probe_lease_token
                 )
 
             # Omni video edit: 先上传源视频，参考图随后按 Omni 参考图流程上传
@@ -4303,6 +4292,7 @@ class GenerationHandler:
             if video_type == "omni" and source_videos:
                 if stream:
                     yield self._create_stream_chunk("上传 Omni 源视频...\n")
+                check_quota()
                 source_video = await self.flow_client.upload_video(
                     token.at,
                     source_videos[0],
@@ -4328,6 +4318,7 @@ class GenerationHandler:
                     if image_count == 1:
                         uploaded_video_images = [images[0]]
                         media_ids, hits, _ = await self._upload_images_parallel(
+                            check_quota=check_quota,
                             token=token,
                             project_id=project_id,
                             images=uploaded_video_images,
@@ -4339,6 +4330,7 @@ class GenerationHandler:
                     elif image_count == 2:
                         uploaded_video_images = list(images[:2])
                         media_ids, hits, _ = await self._upload_images_parallel(
+                            check_quota=check_quota,
                             token=token,
                             project_id=project_id,
                             images=uploaded_video_images,
@@ -4354,6 +4346,7 @@ class GenerationHandler:
                 elif video_type == "r2v" and images:
                     uploaded_video_images = list(images)
                     media_ids, hits, _ = await self._upload_images_parallel(
+                        check_quota=check_quota,
                         token=token,
                         project_id=project_id,
                         images=uploaded_video_images,
@@ -4375,6 +4368,7 @@ class GenerationHandler:
                 elif video_type == "omni" and images:
                     uploaded_video_images = list(images)
                     media_ids, hits, _ = await self._upload_images_parallel(
+                        check_quota=check_quota,
                         token=token,
                         project_id=project_id,
                         images=uploaded_video_images,
@@ -4413,6 +4407,7 @@ class GenerationHandler:
             submit_started_at = time.time()
 
             async def _submit_video_with_images():
+                check_quota()
                 # I2V: 首尾帧生成
                 if video_type == "i2v" and start_media_id:
                     if end_media_id:
@@ -4538,18 +4533,12 @@ class GenerationHandler:
 
             # Extend: 视频续写
             elif video_type == "extend":
-                if not video_media_id:
-                    error_msg = "视频续写需要提供源视频的 mediaGenerationId，请在 image_url 中传入 extend://VIDEO_MEDIA_ID"
-                    if stream:
-                        yield self._create_stream_chunk(f"{error_msg}\n")
-                    yield self._generation_error_response(generation_result, error_msg, 400)
-                    return
-
                 debug_logger.log_info(f"[EXTEND] 续写视频: {video_media_id}")
                 if stream:
                     yield self._create_stream_chunk(
                         f"视频续写任务提交中，源视频: {video_media_id[:8]}...\n"
                     )
+                check_quota()
                 result = await self.flow_client.generate_video_extend(
                     at=token.at,
                     project_id=project_id,
@@ -4564,6 +4553,7 @@ class GenerationHandler:
 
             # T2V 或 R2V无图: 纯文本生成
             else:
+                check_quota()
                 result = await self.flow_client.generate_video_text(
                     at=token.at,
                     project_id=project_id,
@@ -4672,6 +4662,7 @@ class GenerationHandler:
                 response_state,
                 request_log_state,
                 extend_source_media_id=extend_source_id,
+                quota_model=quota_model,
             )
             async with aclosing(polling):
                 async for chunk in polling:
@@ -4693,6 +4684,7 @@ class GenerationHandler:
         images: Optional[List[bytes]],
         stream: bool,
         *,
+        check_quota: Callable[[], None],
         aspect_ratio: Optional[str] = None,
         generation_result: Optional[Dict[str, Any]] = None,
         response_state: Optional[Dict[str, Any]] = None,
@@ -4704,6 +4696,7 @@ class GenerationHandler:
         reference_media_ids: List[str] = []
         aspect_for_upload = aspect_ratio or "IMAGE_ASPECT_RATIO_LANDSCAPE"
         for idx, image_bytes in enumerate(images or []):
+            check_quota()
             media_id = await self.flow_client.upload_image(
                 token.at,
                 image_bytes,
@@ -4717,6 +4710,7 @@ class GenerationHandler:
             else:
                 reference_media_ids.append(media_id)
 
+        check_quota()
         svg_result = await self.flow_client.generate_svg_layers(
             token.at,
             project_id,
@@ -4757,6 +4751,7 @@ class GenerationHandler:
         images: Optional[List[bytes]],
         stream: bool,
         *,
+        check_quota: Callable[[], None],
         generation_result: Optional[Dict[str, Any]] = None,
         response_state: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator:
@@ -4777,6 +4772,7 @@ class GenerationHandler:
             token_id=token.id,
             google_cookies=getattr(token, "google_cookies", None),
         )
+        check_quota()
         layers_result = await self.flow_client.decompose_image_layers(
             token.at,
             project_id,
@@ -4800,6 +4796,7 @@ class GenerationHandler:
         images: Optional[List[bytes]],
         stream: bool,
         *,
+        check_quota: Callable[[], None],
         generation_result: Optional[Dict[str, Any]] = None,
         response_state: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator:
@@ -4820,6 +4817,7 @@ class GenerationHandler:
             token_id=token.id,
             google_cookies=getattr(token, "google_cookies", None),
         )
+        check_quota()
         segments_result = await self.flow_client.segment_image(
             token.at,
             project_id,
@@ -4846,6 +4844,7 @@ class GenerationHandler:
         response_state: Optional[Dict[str, Any]] = None,
         request_log_state: Optional[Dict[str, Any]] = None,
         extend_source_media_id: Optional[str] = None,
+        quota_model: Optional[str] = None,
     ) -> AsyncGenerator:
         """轮询视频生成结果
         
@@ -4903,7 +4902,11 @@ class GenerationHandler:
 
                 # 状态更新 - 每20秒报告一次 (poll_interval=3秒, 20秒约7次轮询)
                 progress_update_interval = 7  # 每7次轮询 = 21秒
-                if stream and attempt % progress_update_interval == 0:  # 每20秒报告一次
+                if (
+                    stream
+                    and status == "MEDIA_GENERATION_STATUS_ACTIVE"
+                    and attempt % progress_update_interval == 0
+                ):
                     progress = min(int((attempt / max_attempts) * 100), 95)
                     await self._update_request_log_progress(
                         request_log_state,
@@ -5050,6 +5053,7 @@ class GenerationHandler:
                                     generation_result,
                                     response_state,
                                     request_log_state,
+                                    quota_model=quota_model,
                                 ):
                                     yield chunk
                                 return
@@ -5155,11 +5159,7 @@ class GenerationHandler:
                     error_code = error_info.get("code", "unknown")
                     error_message = error_info.get("message", "未知错误")
                     
-                    # 更新数据库任务状态
-                    await self._fail_video_task(
-                        checked_operations, f"{error_message} (code: {error_code})"
-                    )
-                    
+                    detail = f"{error_message} (code: {error_code})"
                     is_content_policy = (
                         is_content_policy_error(error_code)
                         or is_content_policy_error(error_message)
@@ -5173,14 +5173,24 @@ class GenerationHandler:
                         friendly_error = f"视频生成失败: {error_message}，请重试"
                         response_status = 502
                         response_error_code = None
-                    if stream:
-                        yield self._create_stream_chunk(f"错误: {friendly_error}\n")
-                    yield self._generation_error_response(
+                    response = self._generation_error_response(
                         generation_result,
                         friendly_error,
                         response_status,
                         error_code=response_error_code,
+                        cause=detail,
                     )
+                    # The video has already been submitted. Record the limit
+                    # for later requests without entering submission failover.
+                    if not is_content_policy and self._is_quota_exhausted_error(detail):
+                        await self._record_quota_cooldown(
+                            token, "video", quota_model,
+                            per_model=self._is_per_model_daily_quota_error(detail),
+                        )
+                    await self._fail_video_task(checked_operations, detail)
+                    if stream:
+                        yield self._create_stream_chunk(f"错误: {friendly_error}\n")
+                    yield response
                     return
 
                 elif status.startswith("MEDIA_GENERATION_STATUS_ERROR"):
@@ -5194,14 +5204,21 @@ class GenerationHandler:
                 last_poll_error = e
                 consecutive_poll_errors += 1
                 debug_logger.log_error(f"Poll error: {str(e)}")
-                if consecutive_poll_errors >= max_consecutive_poll_errors:
+                quota_rejected = self._is_quota_exhausted_error(e) and not is_content_policy_error(e)
+                if quota_rejected or consecutive_poll_errors >= max_consecutive_poll_errors:
                     error_msg = f"视频状态查询失败: {self._normalize_error_message(e)}"
+                    response = self._generation_error_response(
+                        generation_result, error_msg, 502, cause=e
+                    )
+                    if quota_rejected:
+                        await self._record_quota_cooldown(
+                            token, "video", quota_model,
+                            per_model=self._is_per_model_daily_quota_error(e),
+                        )
                     await self._fail_video_task(operations, error_msg)
                     if stream:
                         yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                    yield self._generation_error_response(
-                        generation_result, error_msg, 502, cause=e
-                    )
+                    yield response
                     return
                 continue
 

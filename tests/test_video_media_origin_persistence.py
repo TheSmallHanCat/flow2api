@@ -414,6 +414,7 @@ class VideoMediaOriginPersistenceTests(unittest.IsolatedAsyncioTestCase):
                 select_token=AsyncMock(side_effect=select_token),
                 release_pending=AsyncMock(return_value=None),
                 mark_quota_cooldown=lambda *args, **kwargs: None,
+                update_quota_credit_baseline=lambda *args, **kwargs: None,
                 clear_quota_cooldown=lambda *args, **kwargs: None,
             ),
             db=self.db,

@@ -693,6 +693,159 @@ class VideoModelBucketSeparationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProbeLeaseOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_quota_during_validation_blocks_selection_and_extend_redirect(self):
+        for video in (False, True):
+            with self.subTest(video=video):
+                tokens = [_make_token(1), _make_token(2)] if video else [_make_token(1)]
+                lb, manager = _make_load_balancer(tokens)
+                model = "omni-1.2-flash-extend" if video else "nano-banana-3"
+                scope = "video" if video else "image"
+
+                async def validate(token):
+                    lb.mark_token_quota_exhausted(1, scope, model=model, credits=0)
+                    return token
+
+                manager.ensure_valid_token.side_effect = validate
+                picked = await lb.select_token(
+                    for_image_generation=not video,
+                    for_video_generation=video,
+                    preferred_token_id=1 if video else None,
+                    model=model,
+                    track_pending=True,
+                    skip_quota_exhausted=True,
+                )
+                self.assertIsNone(picked)
+                manager.ensure_valid_token.assert_awaited_once_with(tokens[0])
+                self.assertFalse(lb._image_pending or lb._video_pending)
+                self.assertTrue(lb.is_token_quota_exhausted(1, scope, model=model))
+
+    async def test_new_account_limit_or_replaced_probe_during_validation(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                lb, manager = _make_load_balancer([_make_token(1)])
+                key = self._due_probe(lb)
+                other = ("other", time.monotonic() + 60)
+
+                async def validate(token):
+                    if replace:
+                        lb.mark_token_quota_exhausted(1, "image", model="nano-banana-3")
+                        lb._quota_probe_inflight[key] = other
+                    else:
+                        lb.mark_token_quota_exhausted(1, "image")
+                    return token
+
+                manager.ensure_valid_token.side_effect = validate
+                lease = {}
+                picked = await lb.select_token(
+                    for_image_generation=True,
+                    model="nano-banana-3",
+                    track_pending=True,
+                    skip_quota_exhausted=True,
+                    allow_quota_probe=True,
+                    probe_lease_out=lease,
+                )
+                self.assertIsNone(picked)
+                self.assertEqual(lease, {})
+                self.assertEqual(lb._image_pending, {})
+                self.assertEqual(
+                    lb._quota_probe_inflight, {key: other} if replace else {}
+                )
+
+    async def test_later_probe_candidate_must_still_be_due(self):
+        tokens = [_make_token(1), _make_token(2)]
+        lb, manager = _make_load_balancer(tokens)
+        model = "nano-banana-3"
+        first = self._due_probe(lb)
+        lb.mark_token_quota_exhausted(2, "image", model=model)
+        lb._quota_last_probe[(2, first[1])] = lb._quota_last_probe[first]
+
+        async def validate(token):
+            lb.mark_token_quota_exhausted(2, "image", model=model)
+            return None if token.id == 1 else token
+
+        manager.ensure_valid_token.side_effect = validate
+        picked = await lb.select_token(
+            for_image_generation=True,
+            model=model,
+            skip_quota_exhausted=True,
+            allow_quota_probe=True,
+        )
+        self.assertIsNone(picked)
+        manager.ensure_valid_token.assert_awaited_once_with(tokens[0])
+        self.assertEqual(lb._quota_probe_inflight, {})
+
+    async def test_stale_balance_during_load_and_fresh_top_up(self):
+        lb, manager = _make_load_balancer([_make_token(1)])
+        model = "nano-banana-3"
+
+        async def load(*args, **kwargs):
+            lb.mark_token_quota_exhausted(1, "image", model=model, credits=0)
+            return 0, None
+
+        with patch.object(lb, "_get_token_load", side_effect=load):
+            picked = await lb.select_token(
+                for_image_generation=True, model=model, skip_quota_exhausted=True
+            )
+        self.assertIsNone(picked)
+        self.assertTrue(lb.is_token_quota_exhausted(1, "image", model=model))
+        manager.get_active_tokens.assert_awaited_once()
+        manager.get_active_tokens.return_value = [_make_token(1, credits=50)]
+        with patch("src.services.load_balancer.time") as clock:
+            clock.monotonic.return_value = time.monotonic() + 1
+            picked = await lb.select_token(
+                for_image_generation=True, model=model, skip_quota_exhausted=True
+            )
+        self.assertEqual(picked.id, 1)
+        self.assertFalse(lb.is_token_quota_exhausted(1, "image", model=model))
+
+    async def test_reason_preserves_quota_marked_during_active_token_read(self):
+        lb, manager = _make_load_balancer([])
+
+        async def read():
+            lb.mark_token_quota_exhausted(1, "image", credits=0)
+            return [_make_token(1)]
+
+        manager.get_active_tokens.side_effect = read
+        reason = await lb.get_unavailable_reason(for_image_generation=True)
+        self.assertIn("配额", reason or "")
+        self.assertTrue(lb.is_token_quota_exhausted(1, "image"))
+
+    def test_old_credit_refresh_cannot_overwrite_a_newer_limit(self):
+        lb, _ = _make_load_balancer([_make_token(1)])
+        with patch("src.services.load_balancer.time") as clock:
+            clock.monotonic.return_value = 100
+            lb.mark_quota_cooldown(1, "video")
+            clock.monotonic.return_value = 110
+            lb.mark_quota_cooldown(1, "video", credits=50)
+            lb.update_quota_credit_baseline(1, "video", credits=0, refresh_started=100)
+            self.assertTrue(lb.is_token_quota_exhausted(1, "video", credits=50))
+            self.assertFalse(lb.is_token_quota_exhausted(1, "video", credits=51))
+
+    async def test_limit_during_reservation_releases_slot_pending_and_probe(self):
+        lb, _ = _make_load_balancer([_make_token(1)])
+        self._due_probe(lb)
+        lb.concurrency_manager = AsyncMock()
+        lb.concurrency_manager.get_image_inflight.return_value = 0
+        lb.concurrency_manager.get_image_remaining.return_value = 1
+
+        async def reserve(token_id):
+            lb.mark_token_quota_exhausted(token_id, "image")
+            return True
+
+        lb.concurrency_manager.acquire_image.side_effect = reserve
+        picked = await lb.select_token(
+            for_image_generation=True,
+            model="nano-banana-3",
+            reserve=True,
+            track_pending=True,
+            skip_quota_exhausted=True,
+            allow_quota_probe=True,
+        )
+        self.assertIsNone(picked)
+        lb.concurrency_manager.release_image.assert_awaited_once_with(1)
+        self.assertEqual(lb._image_pending, {})
+        self.assertEqual(lb._quota_probe_inflight, {})
+
     def _due_probe(self, lb, model="nano-banana-3"):
         key = lb._quota_scope_key(1, "image", model)
         lb.mark_token_quota_exhausted(1, "image", model=model)

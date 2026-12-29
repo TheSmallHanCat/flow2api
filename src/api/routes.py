@@ -1,6 +1,7 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any, AsyncGenerator, Dict, List, Optional
@@ -28,6 +29,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 
 from ..core.auth import AuthManager, verify_api_key_flexible
 from ..core.logger import debug_logger
@@ -57,7 +59,24 @@ from ..services.generation_handler import (
 from ..services.browser_captcha_extension import ExtensionCaptchaService
 from ..services.drain_manager import GenerationDrainingError, drain_manager
 
-router = APIRouter()
+_response_stack: ContextVar[Optional[AsyncExitStack]] = ContextVar(
+    "response_stack", default=None
+)
+
+
+class _DrainAwareRoute(APIRoute):
+    async def handle(self, scope, receive, send):
+        # Include response serialization, HTTP exception handlers and the final
+        # ASGI send. Admission still happens after authentication in _drain_guard.
+        async with AsyncExitStack() as stack:
+            token = _response_stack.set(stack)
+            try:
+                await super().handle(scope, receive, send)
+            finally:
+                _response_stack.reset(token)
+
+
+router = APIRouter(route_class=_DrainAwareRoute)
 
 MARKDOWN_IMAGE_RE = re.compile(r"!\[.*?\]\((.*?)\)")
 HTML_VIDEO_RE = re.compile(r"<video[^>]+src=['\"](.*?)['\"]", re.IGNORECASE)
@@ -1070,15 +1089,17 @@ def _drain_guard(rejection_response):
     def decorate(endpoint):
         @wraps(endpoint)
         async def guarded(*args, **kwargs):
-            async with AsyncExitStack() as stack:
+            request_stack = _response_stack.get()
+            async with AsyncExitStack() as local_stack:
+                stack = request_stack if request_stack is not None else local_stack
                 try:
                     await stack.enter_async_context(drain_manager.track_request())
                 except GenerationDrainingError as exc:
                     return rejection_response(exc)
                 response = await endpoint(*args, **kwargs)
-                if isinstance(response, _ClosingStreamingResponse):
+                if request_stack is None and isinstance(response, _ClosingStreamingResponse):
                     response.body_iterator = _TrackedStreamIterator(
-                        response.body_iterator, stack.pop_all()
+                        response.body_iterator, local_stack.pop_all()
                     )
                 return response
 
@@ -1786,6 +1807,8 @@ async def _prepare_flow_image_tool_context(
     image_bytes: Optional[bytes] = None,
     aspect_ratio: Optional[str] = None,
     require_media: bool = False,
+    defer_project_selection: bool = False,
+    enforce_model_quota: bool = False,
 ):
     handler = _ensure_generation_handler()
     required_token_id = None
@@ -1816,6 +1839,7 @@ async def _prepare_flow_image_tool_context(
         enforce_concurrency_filter=False,
         track_pending=False,
         required_token_id=required_token_id,
+        skip_quota_exhausted=enforce_model_quota,
     )
     if required_token_id is not None and (not token or token.id != required_token_id):
         raise HTTPException(status_code=503, detail="图片来源账号不可用")
@@ -1832,11 +1856,20 @@ async def _prepare_flow_image_tool_context(
     if not token:
         raise HTTPException(status_code=503, detail="Failed to validate Flow token")
 
-    project_id = origin_project_id or await handler.token_manager.ensure_project_exists(token.id)
+    def check_tool_quota():
+        if enforce_model_quota and handler.load_balancer.is_token_quota_exhausted(
+            token.id, "image", model=model_for_tier
+        ):
+            raise HTTPException(status_code=503, detail="当前模型配额已用尽，请稍后重试")
+
+    project_id = origin_project_id
+    if not project_id and not defer_project_selection:
+        project_id = await handler.token_manager.ensure_project_exists(token.id)
     if not resolved_media_id and image:
         if image_bytes is None:
             image_bytes = await _load_flow_tool_image_bytes(image)
         upload_aspect = _normalize_tool_aspect_ratio(aspect_ratio) or "IMAGE_ASPECT_RATIO_LANDSCAPE"
+        check_tool_quota()
         try:
             resolved_media_id = await handler.flow_client.upload_image(
                 token.at,
@@ -1854,6 +1887,7 @@ async def _prepare_flow_image_tool_context(
         raise HTTPException(
             status_code=400, detail="Either mediaId or image must be provided"
         )
+    check_tool_quota()
     return handler, token, project_id, resolved_media_id
 
 
@@ -1908,6 +1942,7 @@ async def _flow_image_tool_request(request: FlowMediaToolRequest, *, layers: boo
             source = await _load_flow_tool_image_bytes(request.image)
         _, token, project, media_id = await _prepare_flow_image_tool_context(
             model_for_tier="gemini-flow-layers" if layers else "gemini-flow-segments",
+            enforce_model_quota=True,
             media_id=request.mediaId,
             image=request.image,
             image_bytes=source,
@@ -2047,6 +2082,7 @@ async def flow_generate_svg(
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
     handler, token, project_id, source_media_id = await _prepare_flow_image_tool_context(
         model_for_tier="gemini-flow-svg",
+        enforce_model_quota=True,
         media_id=request.mediaId,
         image=request.image,
         aspect_ratio=request.aspectRatio,
@@ -2109,7 +2145,27 @@ async def flow_get_svg(
         model_for_tier="gemini-flow-svg",
         media_id=media_id,
         require_media=True,
+        defer_project_selection=True,
     )
+    if not project_id and drain_manager.is_draining():
+        # Pool selection normally creates missing projects and rotates the
+        # account's current project. During drain only read existing projects.
+        projects = await handler.token_manager.list_token_projects(token_id=token.id)
+        if projects:
+            current = next((p for p in projects if p.get("is_current")), projects[0])
+            project_id = current["project_id"]
+    if not project_id:
+        return await _get_svg_with_project_pool(handler, token, media_id)
+    return await _get_svg_layers(handler, token, project_id, media_id)
+
+
+@_drain_guard(_build_openai_drain_response)
+async def _get_svg_with_project_pool(handler, token, media_id):
+    project_id = await handler.token_manager.ensure_project_exists(token.id)
+    return await _get_svg_layers(handler, token, project_id, media_id)
+
+
+async def _get_svg_layers(handler, token, project_id, media_id):
     try:
         return await handler.flow_client.get_svg_layers(
             token.at,
