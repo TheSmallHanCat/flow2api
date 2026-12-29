@@ -4081,6 +4081,7 @@ class GenerationHandler:
             progress=24,
         )
 
+        task_id = None
         try:
             # 获取模型类型和配置
             video_type = model_config.get("video_type")
@@ -4539,7 +4540,7 @@ class GenerationHandler:
 
             # 如果是 extend，传入源视频 media_id 用于后续拼接
             extend_source_id = video_media_id if video_type == "extend" else None
-            async for chunk in self._poll_video_result(
+            polling = self._poll_video_result(
                 token,
                 project_id,
                 operations,
@@ -4549,11 +4550,18 @@ class GenerationHandler:
                 response_state,
                 request_log_state,
                 extend_source_media_id=extend_source_id,
-            ):
-                yield chunk
+            )
+            async with aclosing(polling):
+                async for chunk in polling:
+                    yield chunk
 
-        finally:
-            pass
+        except (asyncio.CancelledError, GeneratorExit):
+            if task_id and not (generation_result or {}).get("success"):
+                try:
+                    await _run_shielded_cleanup(self.db.interrupt_video_polling(task_id))
+                except Exception as exc:
+                    debug_logger.log_error(f"[VIDEO] 更新轮询中断状态失败: {type(exc).__name__}")
+            raise
 
     async def _handle_svg_generation(
         self,

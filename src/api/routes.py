@@ -1388,30 +1388,32 @@ async def _iterate_gemini_stream(
     base_url_override: Optional[str] = None,
     raw_request: Optional[Request] = None,
 ):
-    gen = _open_generation_stream(normalized, base_url_override)
-    async with aclosing(
-        _iter_with_keepalive(gen, raw_request=raw_request)
-    ) as keepalive_stream:
-        async for is_keepalive, chunk in keepalive_stream:
-            if is_keepalive:
-                yield chunk
-                continue
-            if chunk.startswith("data: ") and chunk[6:].strip() == "[DONE]":
-                continue
-            payload = _parse_stream_payload(chunk, normalized)
-            if "error" in payload:
-                error = _build_gemini_error_payload(
-                    _get_error_status_code(payload),
-                    payload["error"].get("message", "Generation failed"),
-                )
-                yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
-                return
+    async def _events():
+        gen = _open_generation_stream(normalized, base_url_override)
+        async with aclosing(gen):
+            async for chunk in gen:
+                if chunk.startswith("data: ") and chunk[6:].strip() == "[DONE]":
+                    continue
+                payload = _parse_stream_payload(chunk, normalized)
+                if "error" in payload:
+                    error = _build_gemini_error_payload(
+                        _get_error_status_code(payload),
+                        payload["error"].get("message", "Generation failed"),
+                    )
+                    yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                    return
 
-            event = await _convert_openai_stream_chunk_to_gemini_event(
-                payload, response_model
-            )
-            if event:
-                yield event
+                event = await _convert_openai_stream_chunk_to_gemini_event(
+                    payload, response_model
+                )
+                if event:
+                    yield event
+
+    # Materializing Gemini image parts may require downloads. Include that
+    # work in the heartbeat and disconnect window, not just generation.
+    async with aclosing(_iter_with_keepalive(_events(), raw_request=raw_request)) as stream:
+        async for _, event in stream:
+            yield event
 
 
 @router.get("/v1/models")

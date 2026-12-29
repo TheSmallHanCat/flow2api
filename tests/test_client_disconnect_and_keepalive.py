@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import json
 import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,7 +10,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import HTTPException
 
 from src.api import routes
+from src.core.database import Database
 from src.core.models import (
+    Token,
     ChatCompletionRequest,
     ChatMessage,
     GeminiContent,
@@ -204,6 +207,35 @@ class TestSSEKeepaliveAndDisconnect(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(closed.is_set())
         self.assertTrue(all(c == ": keepalive\n\n" for c in chunks))
+
+    async def test_gemini_keepalive_during_slow_image_conversion(self):
+        converting, finish = asyncio.Event(), asyncio.Event()
+
+        async def generation(**kwargs):
+            yield 'data: {"choices":[{"delta":{"content":"image"}}]}'
+
+        async def convert(*args):
+            converting.set()
+            await finish.wait()
+            return "converted"
+
+        request = routes.NormalizedGenerationRequest(model="omni", prompt="", images=[])
+        with (
+            patch.object(routes, "generation_handler", SimpleNamespace(handle_generation=generation)),
+            patch.object(routes, "_convert_openai_stream_chunk_to_gemini_event", convert),
+            patch.dict(os.environ, FLOW2API_SSE_KEEPALIVE_SECONDS="0.02"),
+        ):
+            stream = routes._iterate_gemini_stream(request, "omni")
+            try:
+                first = asyncio.create_task(stream.__anext__())
+                await asyncio.wait_for(converting.wait(), 1)
+                self.assertTrue((await asyncio.wait_for(first, 0.5)).startswith(": keepalive"))
+                finish.set()
+                events = [chunk async for chunk in stream if not chunk.startswith(":")]
+                self.assertEqual(events, ["converted"])
+            finally:
+                finish.set()
+                await stream.aclose()
 
     async def test_item_ready_during_keepalive_send_is_delivered(self):
         ready = asyncio.Event()
@@ -519,6 +551,86 @@ class TerminalAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.handler._log_request.await_args.args[4], 503)
         self.assertEqual(self.handler._log_request.await_args.kwargs["log_id"], 42)
         self.balancer.release_pending.assert_awaited_once()
+
+    async def test_close_during_retry_notice_finishes_log(self):
+        async def rejected(*args, **kwargs):
+            raise RuntimeError("PUBLIC_ERROR_USER_QUOTA_REACHED")
+            yield
+
+        self.manager.refresh_credits = AsyncMock(return_value=0)
+        self.balancer.mark_quota_cooldown = MagicMock()
+        self.handler._handle_image_generation = rejected
+        gen = self.handler.handle_generation(
+            "gemini-3.1-flash-image-landscape", "sample", stream=True
+        )
+        async for _ in gen:
+            if self.balancer.mark_quota_cooldown.called:
+                await gen.aclose()
+                break
+        self.assertEqual(self.handler._log_request.await_count, 2)
+        self.assertEqual(self.handler._log_request.await_args.args[4], 499)
+        self.assertEqual(self.handler._log_request.await_args.kwargs["log_id"], 42)
+        self.balancer.release_pending.assert_awaited_once()
+        self.balancer.select_token.assert_awaited_once()
+
+    async def test_cancel_during_initial_log_write_closes_the_same_log(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def write(*args, **kwargs):
+            if kwargs.get("status_code") == 102:
+                started.set()
+                await finish.wait()
+            return 42
+
+        self.handler._log_request.side_effect = write
+        task = asyncio.create_task(self._consume("gemini-3.1-flash-image-landscape"))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        finish.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.handler._log_request.await_count, 2)
+        self.assertEqual(self.handler._log_request.await_args.args[4], 499)
+        self.assertEqual(self.handler._log_request.await_args.kwargs["log_id"], 42)
+        self.balancer.select_token.assert_not_awaited()
+
+    async def test_cancelled_polling_finishes_only_processing_video_tasks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(os.path.join(folder, "jobs.db"))
+            await db.init_db()
+            self.token.id = await db.add_token(Token(st="local", email=self.token.email))
+            self.handler.db = db
+            for completed in (False, True):
+                job_id = f"video-{completed}"
+                self.client.generate_video_text.return_value = {
+                    "operations": [{"operation": {"name": job_id}}]
+                }
+                polling = asyncio.Event()
+
+                async def poll(*args, **kwargs):
+                    if completed:
+                        await db.update_task(job_id, status="completed", result_urls=["result"])
+                    polling.set()
+                    await asyncio.Event().wait()
+                    yield
+
+                self.handler._poll_video_result = poll
+                task = asyncio.create_task(self._consume("omni", stream=False))
+                await asyncio.wait_for(polling.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                row = await db.get_task(job_id)
+                if completed:
+                    self.assertEqual(row.status, "completed")
+                    self.assertEqual(row.result_urls, ["result"])
+                    self.assertIsNone(row.error_message)
+                else:
+                    self.assertEqual(row.status, "failed")
+                    self.assertIn("轮询", row.error_message)
+                    self.assertIsNotNone(row.completed_at)
+            await db.close()
+        self.manager.record_error.assert_not_awaited()
 
     async def test_direct_video_records_one_usage_and_log(self):
         await self._consume("omni", stream=False)

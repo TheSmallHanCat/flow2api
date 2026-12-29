@@ -1842,6 +1842,19 @@ class Database:
                 return Task(**task_dict)
             return None
 
+    async def interrupt_video_polling(self, task_id: str) -> None:
+        """Stop local tracking without overwriting a completed upstream result."""
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                UPDATE tasks SET status = 'failed', error_message = ?,
+                    completed_at = CURRENT_TIMESTAMP
+                WHERE task_id = ? AND status = 'processing'
+                """,
+                ("客户端连接已断开，已停止本地轮询，远端生成状态未知。", task_id),
+            )
+            await db.commit()
+
     async def update_task(self, task_id: str, **kwargs):
         """Update task"""
         async with self._connect(write=True) as db:
