@@ -1,13 +1,12 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
-from contextlib import aclosing, asynccontextmanager, nullcontext
-import contextvars
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+import asyncio
 import inspect
 import math
 import os
-from typing import Any, Dict, List, Optional, Tuple
-import asyncio
 import base64
 import json
 import mimetypes
@@ -15,11 +14,7 @@ import re
 import time
 from urllib.parse import urlparse
 
-try:
-    import anyio
-except ImportError:  # pragma: no cover - optional fallback outside Starlette runtime
-    anyio = None
-
+import anyio
 from curl_cffi.requests import AsyncSession
 from pydantic import BaseModel
 from fastapi import (
@@ -114,147 +109,36 @@ _SHARED_MEDIA_SESSION: Optional[AsyncSession] = None
 _SHARED_MEDIA_SESSION_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 
-def _parse_positive_float_env(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = float(raw.strip())
-    except ValueError:
-        return default
-    return value if math.isfinite(value) and value > 0 else default
-
-
-def _parse_positive_float_env_chain(names: Tuple[str, ...], default: float) -> float:
+def _positive_interval(default: float, *names: str) -> float:
     for name in names:
         raw = os.getenv(name)
-        if raw is None or not raw.strip():
-            continue
-        try:
-            value = float(raw.strip())
-        except ValueError:
-            continue
-        if math.isfinite(value) and value > 0:
-            return value
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if math.isfinite(value) and value > 0:
+                return value
     return default
 
 
-# SSE keepalive heartbeat interval (seconds)
-_DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS = _parse_positive_float_env(
-    "FLOW2API_SSE_KEEPALIVE_SECONDS", 15.0
-)
-SSE_KEEPALIVE_INTERVAL_SECONDS = _DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS
-
-# Client disconnect poll interval (seconds), shared by streaming and non-streaming routes
-_DISCONNECT_CHECK_ENV_NAMES = (
-    "FLOW2API_DISCONNECT_CHECK_SECONDS",
-    "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS",
-)
-_DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS = _parse_positive_float_env_chain(
-    _DISCONNECT_CHECK_ENV_NAMES, 1.0
-)
-DISCONNECT_CHECK_INTERVAL_SECONDS = _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS
-NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS = (
-    _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS
-)
-
-_CLEANUP_SHIELD_TIMEOUT_SECONDS = 5.0
+def _get_disconnect_check_interval() -> float:
+    return _positive_interval(
+        1.0, "FLOW2API_DISCONNECT_CHECK_SECONDS", "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS"
+    )
 
 
-def _shield_cancel_scope():
-    if anyio is not None:
-        return anyio.CancelScope(shield=True)
-    return nullcontext()
-
-
-async def _run_shielded_cleanup(
-    coro,
-    timeout: Optional[float] = _CLEANUP_SHIELD_TIMEOUT_SECONDS,
-):
-    """Run async cleanup shielded from an active cancelled anyio.CancelScope."""
-    with _shield_cancel_scope():
-        if timeout is None:
-            return await coro
-        return await asyncio.wait_for(coro, timeout=timeout)
-
-
-def _ignore_unretrieved_task_exception(fut: asyncio.Future) -> None:
-    if not fut.cancelled():
-        try:
-            fut.exception()
-        except Exception:
-            pass
-
-
-async def _cancel_and_await_task(
-    task: Optional[asyncio.Task],
-    timeout: float = _CLEANUP_SHIELD_TIMEOUT_SECONDS,
-) -> None:
-    """Cancel a task and await its cleanup under a bounded cancel shield without swallowing caller cancellation."""
-    if task is None:
-        return
+async def _cancel_and_await_task(task: asyncio.Task) -> None:
+    """Join the cancelled request before releasing it to the caller."""
     if not task.done():
         task.cancel()
-    current = asyncio.current_task()
-    cancelling_before = current.cancelling() if current is not None else 0
-    with _shield_cancel_scope():
+    with anyio.CancelScope(shield=True):
+        completion = asyncio.gather(task, return_exceptions=True)
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            await asyncio.shield(completion)
         except asyncio.CancelledError:
-            cancelling_now = current.cancelling() if current is not None else 0
-            if task.cancelled() and cancelling_now <= cancelling_before:
-                return
+            await completion
             raise
-        except asyncio.TimeoutError:
-            if not task.done():
-                task.add_done_callback(_ignore_unretrieved_task_exception)
-            return
-        except (StopAsyncIteration, Exception):
-            return
-
-
-def _get_sse_keepalive_interval() -> float:
-    if SSE_KEEPALIVE_INTERVAL_SECONDS != _DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS:
-        value = float(SSE_KEEPALIVE_INTERVAL_SECONDS)
-        return value if math.isfinite(value) and value > 0 else 15.0
-    return _parse_positive_float_env(
-        "FLOW2API_SSE_KEEPALIVE_SECONDS", _DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS
-    )
-
-
-def _get_disconnect_check_interval() -> float:
-    if DISCONNECT_CHECK_INTERVAL_SECONDS != _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS:
-        value = float(DISCONNECT_CHECK_INTERVAL_SECONDS)
-        return value if math.isfinite(value) and value > 0 else 1.0
-    if (
-        NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS
-        != _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS
-    ):
-        value = float(NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS)
-        return value if math.isfinite(value) and value > 0 else 1.0
-    return _parse_positive_float_env_chain(
-        _DISCONNECT_CHECK_ENV_NAMES,
-        _DEFAULT_DISCONNECT_CHECK_INTERVAL_SECONDS,
-    )
-
-
-def _get_non_stream_disconnect_check_interval() -> float:
-    return _get_disconnect_check_interval()
-
-
-class _ClosingStreamingResponse(StreamingResponse):
-    """StreamingResponse that eagerly closes body_iterator outside Starlette's cancel scope."""
-
-    async def __call__(self, scope, receive, send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            aclose = getattr(self.body_iterator, "aclose", None)
-            if callable(aclose):
-                try:
-                    await _run_shielded_cleanup(aclose())
-                except Exception:
-                    pass
 
 
 def _get_shared_media_session() -> AsyncSession:
@@ -996,7 +880,7 @@ def _has_disconnect_checker(raw_request: Optional[Request]) -> bool:
 
 
 async def _is_request_disconnected(raw_request: Optional[Request]) -> bool:
-    """Safely check if an ASGI client disconnected without tripping on test mocks."""
+    """Only an explicit disconnect should cancel an active generation."""
     if raw_request is None:
         return False
     checker = getattr(raw_request, "is_disconnected", None)
@@ -1058,50 +942,31 @@ async def _collect_non_stream_result(
         **extra_kwargs,
     )
 
-    if not watch_disconnect:
-        if hasattr(gen, "aclose"):
-            async with aclosing(gen):
-                async for chunk in gen:
-                    result = chunk
-        else:
+    async def _consume():
+        last_chunk = None
+        try:
             async for chunk in gen:
-                result = chunk
+                last_chunk = chunk
+        finally:
+            if hasattr(gen, "aclose"):
+                with anyio.CancelScope(shield=True):
+                    await gen.aclose()
+        return last_chunk
+
+    if not watch_disconnect:
+        result = await _consume()
     else:
         poll_interval = _get_disconnect_check_interval()
-
-        async def _consume() -> Optional[str]:
-            last_chunk: Optional[str] = None
-            try:
-                async for chunk in gen:
-                    last_chunk = chunk
-            finally:
-                aclose = getattr(gen, "aclose", None)
-                if callable(aclose):
-                    try:
-                        await _run_shielded_cleanup(aclose())
-                    except Exception:
-                        pass
-            return last_chunk
-
-        consumer: asyncio.Task = asyncio.create_task(_consume())
-        consumer_cancelled = False
+        consumer = asyncio.create_task(_consume())
         try:
             while not consumer.done():
                 done, _ = await asyncio.wait({consumer}, timeout=poll_interval)
-                if done:
-                    break
-                if await _is_request_disconnected(raw_request):
-                    consumer_cancelled = True
-                    await _cancel_and_await_task(consumer)
+                if not done and await _is_request_disconnected(raw_request):
                     raise HTTPException(status_code=499, detail="Client disconnected")
             result = consumer.result()
         finally:
             if not consumer.done():
-                if not consumer_cancelled:
-                    consumer_cancelled = True
-                    await _cancel_and_await_task(consumer)
-                else:
-                    consumer.add_done_callback(_ignore_unretrieved_task_exception)
+                await _cancel_and_await_task(consumer)
 
     if result is None:
         raise HTTPException(status_code=500, detail="Generation failed: No response")
@@ -1175,6 +1040,31 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
         status_code=status_code,
         content=_build_gemini_error_payload(status_code, message),
     )
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def _send_stream(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+    async def stream_response(self, send) -> None:
+        # ASGI 2.3 disconnects repeatedly cancel awaits inside Starlette's task
+        # group. Forward cancellation once and join the stream in its own context.
+        stream = asyncio.create_task(self._send_stream(send))
+        try:
+            await asyncio.shield(stream)
+        except asyncio.CancelledError:
+            stream.cancel()
+            with anyio.CancelScope(shield=True):
+                await stream
+            raise
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A disconnect can preempt the stream before its first instruction.
+            await self.body_iterator.aclose()
 
 
 def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
@@ -1373,117 +1263,57 @@ async def _iter_with_keepalive(
     disconnect_state: Optional[Dict[str, bool]] = None,
 ):
     """Iterate an async generator while emitting SSE keepalives and respecting client disconnects."""
-    interval = (
-        float(keepalive_interval)
-        if keepalive_interval is not None
-        else _get_sse_keepalive_interval()
-    )
-    if not math.isfinite(interval) or interval <= 0:
-        interval = 15.0
-
-    check_interval = (
-        float(disconnect_check_interval)
-        if disconnect_check_interval is not None
-        else _get_disconnect_check_interval()
-    )
-    if not math.isfinite(check_interval) or check_interval <= 0:
-        check_interval = 1.0
-
+    interval = keepalive_interval or _positive_interval(15.0, "FLOW2API_SSE_KEEPALIVE_SECONDS")
+    check_interval = disconnect_check_interval or _get_disconnect_check_interval()
     watch_disconnect = _has_disconnect_checker(raw_request)
-    gen_ctx = contextvars.copy_context()
-
-    def _create_ctx_task(coro) -> asyncio.Task:
-        try:
-            return asyncio.create_task(coro, context=gen_ctx)
-        except TypeError:
-            return asyncio.create_task(coro)
-
-    async def _cancel_pending(task: Optional[asyncio.Task]) -> None:
-        await _cancel_and_await_task(task)
-
     loop = asyncio.get_running_loop()
-    pending: Optional[asyncio.Task] = None
+    next_item = loop.create_future()
+    advance = asyncio.Event()
+
+    # Keep generation and close in the same task. Wait for the client to take
+    # each item before requesting the next one, including the terminal event.
+    async def _produce():
+        try:
+            async for item in gen:
+                next_item.set_result(item)
+                await advance.wait()
+                advance.clear()
+        finally:
+            if hasattr(gen, "aclose"):
+                await gen.aclose()
+
+    producer = None
     try:
         while True:
             if watch_disconnect and await _is_request_disconnected(raw_request):
                 if disconnect_state is not None:
                     disconnect_state["disconnected"] = True
                 return
+            if producer is None:
+                producer = asyncio.create_task(_produce())
+                next_keepalive_at = loop.time() + interval
+            elif next_item is None:
+                next_item = loop.create_future()
+                advance.set()
+                next_keepalive_at = loop.time() + interval
 
-            pending = _create_ctx_task(gen.__anext__())
-            next_keepalive_at = loop.time() + interval
-            while not pending.done():
-                remaining = next_keepalive_at - loop.time()
-                if remaining <= 0:
-                    if watch_disconnect and await _is_request_disconnected(raw_request):
-                        if disconnect_state is not None:
-                            disconnect_state["disconnected"] = True
-                        return
-                    if pending.done():
-                        break
-                    yield (True, ": keepalive\n\n")
-                    next_keepalive_at = loop.time() + interval
-                    continue
-
-                wait_timeout = (
-                    min(remaining, check_interval) if watch_disconnect else remaining
-                )
-                done, _ = await asyncio.wait({pending}, timeout=wait_timeout)
-                if done:
-                    break
-                if watch_disconnect and await _is_request_disconnected(raw_request):
-                    if disconnect_state is not None:
-                        disconnect_state["disconnected"] = True
-                    return
-                if pending.done():
-                    break
-                if wait_timeout == remaining or loop.time() >= next_keepalive_at:
-                    yield (True, ": keepalive\n\n")
-                    next_keepalive_at = loop.time() + interval
-
-            task = pending
-            pending = None
-            try:
-                item = task.result()
-            except StopAsyncIteration:
+            remaining = max(0.0, next_keepalive_at - loop.time())
+            timeout = min(remaining, check_interval) if watch_disconnect else remaining
+            done, _ = await asyncio.wait(
+                {producer, next_item}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if producer in done:
+                producer.result()
                 return
-            yield (False, item)
+            if next_item in done:
+                yield False, next_item.result()
+                next_item = None
+            elif loop.time() >= next_keepalive_at:
+                yield True, ": keepalive\n\n"
+                next_keepalive_at = loop.time() + interval
     finally:
-        pending_task = pending
-        pending = None
-        if pending_task is not None:
-            await _cancel_pending(pending_task)
-        if pending_task is None or pending_task.done():
-            aclose = getattr(gen, "aclose", None)
-            if callable(aclose):
-                aclose_task = _create_ctx_task(aclose())
-                current = asyncio.current_task()
-                cancelling_before = current.cancelling() if current is not None else 0
-                with _shield_cancel_scope():
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.shield(aclose_task),
-                            timeout=_CLEANUP_SHIELD_TIMEOUT_SECONDS,
-                        )
-                    except asyncio.CancelledError:
-                        cancelling_now = (
-                            current.cancelling() if current is not None else 0
-                        )
-                        if (
-                            aclose_task.cancelled()
-                            and cancelling_now <= cancelling_before
-                        ):
-                            pass
-                        else:
-                            raise
-                    except asyncio.TimeoutError:
-                        if not aclose_task.done():
-                            aclose_task.cancel()
-                            aclose_task.add_done_callback(
-                                _ignore_unretrieved_task_exception
-                            )
-                    except Exception:
-                        pass
+        if producer is not None:
+            await _cancel_and_await_task(producer)
 
 
 def _open_generation_stream(

@@ -205,6 +205,24 @@ class TestSSEKeepaliveAndDisconnect(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(closed.is_set())
         self.assertTrue(all(c == ": keepalive\n\n" for c in chunks))
 
+    async def test_item_ready_during_keepalive_send_is_delivered(self):
+        ready = asyncio.Event()
+        sent = asyncio.Event()
+
+        async def stream():
+            await ready.wait()
+            sent.set()
+            yield "terminal"
+
+        iterator = routes._iter_with_keepalive(stream(), keepalive_interval=0.01)
+        try:
+            self.assertTrue((await anext(iterator))[0])
+            ready.set()
+            await asyncio.wait_for(sent.wait(), 1)
+            self.assertEqual(await anext(iterator), (False, "terminal"))
+        finally:
+            await iterator.aclose()
+
     async def test_iter_with_keepalive_early_break_closes_without_runtime_error(self):
         cancelled = asyncio.Event()
         closed = asyncio.Event()
@@ -423,6 +441,92 @@ class TestNonStreamDisconnectCancellation(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertEqual(stream_chunks[-1], "data: [DONE]\n\n")
                 self.assertTrue(any('"ok"' in c for c in stream_chunks))
+
+
+class TerminalAccountingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.token = SimpleNamespace(
+            id=17, at="local", email="worker@example.invalid",
+            user_paygate_tier="PAYGATE_TIER_TWO", video_concurrency=1,
+        )
+        self.manager = SimpleNamespace(
+            ensure_valid_token=AsyncMock(return_value=self.token),
+            ensure_project_exists=AsyncMock(return_value="project"),
+            record_usage=AsyncMock(), record_success=AsyncMock(),
+            record_error=AsyncMock(), persist_rotated_cookies=AsyncMock(),
+        )
+        self.balancer = SimpleNamespace(
+            select_token=AsyncMock(return_value=self.token),
+            release_pending=AsyncMock(), clear_quota_cooldown=MagicMock(),
+        )
+        self.client = SimpleNamespace(
+            prefill_remote_browser_pool=AsyncMock(),
+            generate_video_text=AsyncMock(return_value={
+                "direct_media": True, "video_url": "https://example.invalid/out.mp4",
+            }),
+        )
+        self.handler = GenerationHandler(
+            flow_client=self.client, token_manager=self.manager,
+            load_balancer=self.balancer, db=None, concurrency_manager=None, proxy_manager=None,
+        )
+        self.handler._log_request = AsyncMock(return_value=42)
+        self.handler._update_request_log_progress = AsyncMock()
+
+    async def _consume(self, model, *, stream=True):
+        return [part async for part in self.handler.handle_generation(model, "sample", stream=stream)]
+
+    async def test_cancel_between_usage_and_success_finishes_once(self):
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def settle(_):
+            entered.set()
+            await finish.wait()
+
+        async def completed(*args, generation_result, **kwargs):
+            self.handler._mark_generation_succeeded(generation_result)
+            yield self.handler._create_stream_chunk("done", finish_reason="stop")
+
+        self.manager.record_success.side_effect = settle
+        self.handler._handle_image_generation = completed
+        task = asyncio.create_task(self._consume("gemini-3.1-flash-image-landscape"))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        finish.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.manager.record_usage.assert_awaited_once_with(17, is_video=False)
+        self.manager.record_success.assert_awaited_once_with(17)
+        self.balancer.release_pending.assert_awaited_once()
+        self.assertEqual(self.handler._log_request.await_count, 2)
+        self.assertEqual(self.handler._log_request.await_args.args[4], 200)
+
+    async def test_gemini_error_close_preserves_original_status(self):
+        model = "gemini-flow-layers"
+        req = routes.NormalizedGenerationRequest(model=model, prompt="", images=[])
+        with patch.object(routes, "generation_handler", self.handler):
+            events = [chunk async for chunk in routes._iterate_gemini_stream(req, model)]
+        self.assertEqual(json.loads(events[-1][6:])["error"]["code"], 400)
+        self.assertEqual(self.handler._log_request.await_args.args[4], 400)
+        self.manager.record_usage.assert_not_awaited()
+        self.manager.record_error.assert_not_awaited()
+        self.balancer.release_pending.assert_awaited_once()
+
+    async def test_invalid_token_finalizes_started_log(self):
+        self.manager.ensure_valid_token.return_value = None
+        await self._consume("gemini-3.1-flash-image-landscape")
+        self.assertEqual(self.handler._log_request.await_count, 2)
+        self.assertEqual(self.handler._log_request.await_args.args[4], 503)
+        self.assertEqual(self.handler._log_request.await_args.kwargs["log_id"], 42)
+        self.balancer.release_pending.assert_awaited_once()
+
+    async def test_direct_video_records_one_usage_and_log(self):
+        await self._consume("omni", stream=False)
+        self.client.generate_video_text.assert_awaited_once()
+        self.manager.record_usage.assert_awaited_once_with(17, is_video=True)
+        self.manager.record_success.assert_awaited_once_with(17)
+        self.handler._log_request.assert_awaited_once()
+        self.assertEqual(self.handler._log_request.await_args.args[4], 200)
 
 
 class TestGenerationHandlerCancellationCleanup(unittest.IsolatedAsyncioTestCase):
