@@ -6,7 +6,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -139,7 +139,7 @@ class DrainManagerTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(worker())
         await started.wait()
 
-        status = mgr.set_draining(True, reason="deploy", retry_after_seconds=9)
+        status = mgr.set_draining(True, reason="private-note", retry_after_seconds=9)
         self.assertTrue(status["enabled"])
         self.assertEqual(status["in_flight"], 1)
         self.assertFalse(status["drained"])
@@ -148,7 +148,8 @@ class DrainManagerTests(unittest.IsolatedAsyncioTestCase):
             async with mgr.track_request():
                 pass
         self.assertEqual(ctx.exception.retry_after_seconds, 9)
-        self.assertIn("deploy", str(ctx.exception))
+        self.assertNotIn("private-note", str(ctx.exception))
+        self.assertIn("9s", str(ctx.exception))
         self.assertEqual(mgr.get_status()["rejected_count"], 1)
 
         release.set()
@@ -276,7 +277,7 @@ class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
             openai_body = json.loads(resp_openai.body.decode("utf-8"))
             self.assertEqual(openai_body["error"]["type"], "service_unavailable")
             self.assertEqual(openai_body["error"]["code"], "server_draining")
-            self.assertIn("deploy-sha", openai_body["error"]["message"])
+            self.assertNotIn("deploy-sha", openai_body["error"]["message"])
 
             # OpenAI stream -> 503 JSON before opening SSE stream
             resp_openai_stream = await api_routes.create_chat_completion(
@@ -305,7 +306,7 @@ class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
             gemini_body = json.loads(resp_gemini.body.decode("utf-8"))
             self.assertEqual(gemini_body["error"]["code"], 503)
             self.assertEqual(gemini_body["error"]["status"], "UNAVAILABLE")
-            self.assertIn("deploy-sha", gemini_body["error"]["message"])
+            self.assertNotIn("deploy-sha", gemini_body["error"]["message"])
 
             # Gemini streamGenerateContent -> 503 + Retry-After + Gemini error shape
             resp_gemini_stream = await api_routes.stream_generate_content(
@@ -523,6 +524,92 @@ class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mgr.get_status()["in_flight"], 0)
             self.assertTrue(mgr.get_status()["drained"])
 
+    async def test_cancel_waits_for_slow_stream_cleanup(self):
+        await self._check_slow_cleanup(close_pending=False)
+
+    async def test_close_waits_for_pending_read_cleanup(self):
+        await self._check_slow_cleanup(close_pending=True)
+
+    async def _check_slow_cleanup(self, *, close_pending):
+        mgr = DrainManager()
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def stream(**kwargs):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+                yield "unreachable"
+            finally:
+                cleaning.set()
+                await finish.wait()
+
+        with (
+            patch.object(api_routes, "drain_manager", mgr),
+            patch.object(api_routes, "generation_handler", types.SimpleNamespace(handle_generation=stream)),
+        ):
+            resp = await api_routes.create_chat_completion(
+                ChatCompletionRequest(
+                    model="gemini-3.1-flash-image-landscape",
+                    messages=[ChatMessage(role="user", content="hello")],
+                    stream=True,
+                ),
+                raw_request=_fake_request(),
+                api_key="test-key",
+            )
+            pending = asyncio.create_task(anext(resp.body_iterator))
+            await asyncio.wait_for(started.wait(), 1)
+            mgr.set_draining(True)
+            if close_pending:
+                closing = asyncio.create_task(resp.body_iterator.aclose())
+            else:
+                pending.cancel()
+                closing = pending
+            try:
+                await asyncio.wait_for(cleaning.wait(), 1)
+                await asyncio.wait({closing}, timeout=0.05)
+                self.assertFalse(mgr.get_status()["drained"])
+                self.assertEqual(mgr.in_flight, 1)
+                self.assertFalse(closing.done())
+                self.assertFalse(pending.done())
+            finally:
+                finish.set()
+                if not cleaning.is_set():
+                    pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                if close_pending:
+                    await closing
+            self.assertTrue(mgr.get_status()["drained"])
+
+    async def test_project_creation_tracked_and_rejected_while_listing_allowed(self):
+        mgr = DrainManager()
+
+        async def create(*args, **kwargs):
+            self.assertEqual(mgr.in_flight, 1)
+            mgr.set_draining(True, retry_after_seconds=13)
+            return "p", "project", True
+
+        tokens = AsyncMock()
+        tokens.get_token.return_value = types.SimpleNamespace(is_active=True)
+        tokens.resolve_or_create_project.side_effect = create
+        tokens.list_token_projects.return_value = []
+        request = api_routes.FlowProjectCreateRequest(name="project", token_id=1)
+        with (
+            patch.object(api_routes, "drain_manager", mgr),
+            patch.object(api_routes, "generation_handler", types.SimpleNamespace(token_manager=tokens)),
+        ):
+            result = await api_routes.create_flow_project(request, api_key="test-key")
+            self.assertTrue(result["created"])
+            self.assertEqual(mgr.in_flight, 0)
+            rejected = await api_routes.create_flow_project(request, api_key="test-key")
+            self.assertEqual(rejected.status_code, 503)
+            self.assertEqual(rejected.headers["retry-after"], "13")
+            tokens.get_token.assert_awaited_once_with(1)
+            listing = await api_routes.list_flow_projects(token_id=1, api_key="test-key")
+            self.assertEqual(listing["count"], 0)
+
     async def test_streaming_asgi_send_error_still_releases_in_flight(self):
         mgr = DrainManager()
 
@@ -699,7 +786,7 @@ class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         mgr = DrainManager()
-        mgr.set_draining(True, reason="maintenance", retry_after_seconds=11)
+        mgr.set_draining(True, reason="private-note", retry_after_seconds=11)
 
         token = types.SimpleNamespace(
             id=1,
@@ -784,7 +871,7 @@ class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.headers.get("retry-after"), "11")
                 body = json.loads(resp.body.decode("utf-8"))
                 self.assertEqual(body["error"]["code"], "server_draining")
-                self.assertIn("maintenance", body["error"]["message"])
+                self.assertNotIn("private-note", body["error"]["message"])
 
             # Read-only GET /v1/flow/images/svg/{media_id} remains accessible during drain.
             get_svg_result = await api_routes.flow_get_svg(

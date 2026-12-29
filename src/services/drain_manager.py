@@ -90,9 +90,8 @@ class DrainManager:
         return self._enabled
 
     def get_drain_message(self) -> str:
-        suffix = f" ({self._reason})" if self._reason else ""
         return (
-            f"Server is draining for maintenance/deploy{suffix}. "
+            "Server is draining for maintenance/deploy. "
             f"Please retry after {self._retry_after_seconds}s."
         )
 

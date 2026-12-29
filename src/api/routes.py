@@ -1,9 +1,9 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
-import contextvars
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, List, Optional
+from functools import wraps
+from typing import Any, AsyncGenerator, Dict, List, Optional
 import asyncio
 import base64
 import json
@@ -12,11 +12,7 @@ import re
 import time
 from urllib.parse import urlparse
 
-try:
-    import anyio
-except ImportError:  # pragma: no cover - optional fallback outside Starlette runtime
-    anyio = None
-
+import anyio
 from curl_cffi.requests import AsyncSession
 from pydantic import BaseModel
 from fastapi import (
@@ -988,172 +984,82 @@ def _build_gemini_drain_response(exc: GenerationDrainingError) -> JSONResponse:
     )
 
 
-_STREAM_CLOSE_SHIELD_TIMEOUT_SECONDS = 5.0
+def _drain_guard(rejection_response):
+    def decorate(endpoint):
+        @wraps(endpoint)
+        async def guarded(*args, **kwargs):
+            async with AsyncExitStack() as stack:
+                try:
+                    await stack.enter_async_context(drain_manager.track_request())
+                except GenerationDrainingError as exc:
+                    return rejection_response(exc)
+                response = await endpoint(*args, **kwargs)
+                if isinstance(response, _ClosingStreamingResponse):
+                    response.body_iterator = _TrackedStreamIterator(
+                        response.body_iterator, stack.pop_all()
+                    )
+                return response
 
+        return guarded
 
-def _shield_cancel_scope():
-    if anyio is not None:
-        return anyio.CancelScope(shield=True)
-    return nullcontext()
-
-
-async def _run_shielded_cleanup(
-    coro,
-    timeout: Optional[float] = _STREAM_CLOSE_SHIELD_TIMEOUT_SECONDS,
-):
-    """Run async cleanup shielded from an active cancelled anyio.CancelScope."""
-    with _shield_cancel_scope():
-        if timeout is None:
-            return await coro
-        return await asyncio.wait_for(coro, timeout=timeout)
-
-
-def _ignore_unretrieved_task_exception(fut: asyncio.Future) -> None:
-    if not fut.cancelled():
-        try:
-            fut.exception()
-        except Exception:
-            pass
-
-
-async def _cancel_and_await_task(
-    task: Optional[asyncio.Task],
-    timeout: float = _STREAM_CLOSE_SHIELD_TIMEOUT_SECONDS,
-) -> None:
-    """Cancel a task and await its cleanup under a bounded cancel shield."""
-    if task is None:
-        return
-    if not task.done():
-        task.cancel()
-    current = asyncio.current_task()
-    cancelling_before = current.cancelling() if current is not None else 0
-    with _shield_cancel_scope():
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-        except asyncio.CancelledError:
-            cancelling_now = current.cancelling() if current is not None else 0
-            if task.cancelled() and cancelling_now <= cancelling_before:
-                return
-            raise
-        except asyncio.TimeoutError:
-            if not task.done():
-                task.add_done_callback(_ignore_unretrieved_task_exception)
-            return
-        except (StopAsyncIteration, Exception):
-            return
-
-
-async def _run_with_drain_guard(operation):
-    """Track an in-flight request with drain_manager and convert drain rejections to HTTP 503."""
-    try:
-        async with drain_manager.track_request():
-            return await operation()
-    except GenerationDrainingError as exc:
-        return _build_openai_drain_response(exc)
+    return decorate
 
 
 class _TrackedStreamIterator:
-    """Keep drain in-flight tracking active for the entire lifetime of an SSE stream."""
+    """Own the request until the stream closes, even before its first chunk."""
 
-    def __init__(self, inner: AsyncIterator[str], stack: AsyncExitStack):
-        self._inner = inner
+    def __init__(self, inner: AsyncGenerator[str, None], stack: AsyncExitStack):
         self._stack = stack
-        self._inner_closed = False
-        self._stack_closed = False
-        self._pending: Optional[asyncio.Task] = None
-        self._ctx = contextvars.copy_context()
-
-    def _create_ctx_task(self, coro) -> asyncio.Task:
-        try:
-            return asyncio.create_task(coro, context=self._ctx)
-        except TypeError:
-            return asyncio.create_task(coro)
+        self._inner = inner
+        self._reader: Optional[asyncio.Task] = None
+        self._lock = asyncio.Lock()
+        stack.push_async_callback(inner.aclose)
 
     def __aiter__(self):
         return self
 
     async def __anext__(self) -> str:
-        if self._inner_closed or self._stack_closed:
-            raise StopAsyncIteration
-        pending = self._create_ctx_task(self._inner.__anext__())
-        self._pending = pending
-        try:
-            item = await asyncio.shield(pending)
-            self._pending = None
-            return item
-        except StopAsyncIteration:
-            self._pending = None
-            await self.aclose()
-            raise
-        except BaseException:
-            await self.aclose()
-            raise
+        async with self._lock:
+            self._reader = asyncio.current_task()
+            try:
+                return await self._inner.__anext__()
+            except BaseException:
+                await self._stack.aclose()
+                raise
+            finally:
+                self._reader = None
 
     async def aclose(self) -> None:
+        # A pending read must unwind before closing the generator or releasing its count.
+        if self._reader is not None and not self._reader.cancelling():
+            self._reader.cancel()
+        async with self._lock:
+            await self._stack.aclose()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def _send_stream(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+    async def stream_response(self, send) -> None:
+        # ASGI 2.3 disconnects repeatedly cancel awaits inside Starlette's task
+        # group. Forward cancellation once and join the stream in its own context.
+        stream = asyncio.create_task(self._send_stream(send))
         try:
-            if not self._inner_closed:
-                pending = self._pending
-                self._pending = None
-                if pending is not None:
-                    await _cancel_and_await_task(
-                        pending, timeout=_STREAM_CLOSE_SHIELD_TIMEOUT_SECONDS
-                    )
-                if pending is None or pending.done():
-                    aclose_inner = getattr(self._inner, "aclose", None)
-                    if callable(aclose_inner):
-                        aclose_task = self._create_ctx_task(aclose_inner())
-                        current = asyncio.current_task()
-                        cancelling_before = (
-                            current.cancelling() if current is not None else 0
-                        )
-                        with _shield_cancel_scope():
-                            try:
-                                await asyncio.wait_for(
-                                    asyncio.shield(aclose_task),
-                                    timeout=_STREAM_CLOSE_SHIELD_TIMEOUT_SECONDS,
-                                )
-                            except asyncio.CancelledError:
-                                cancelling_now = (
-                                    current.cancelling() if current is not None else 0
-                                )
-                                if (
-                                    aclose_task.cancelled()
-                                    and cancelling_now <= cancelling_before
-                                ):
-                                    pass
-                                else:
-                                    raise
-                            except asyncio.TimeoutError:
-                                if not aclose_task.done():
-                                    aclose_task.cancel()
-                                    aclose_task.add_done_callback(
-                                        _ignore_unretrieved_task_exception
-                                    )
-                self._inner_closed = True
-        finally:
-            if not self._stack_closed:
-                await _run_shielded_cleanup(self._stack.aclose(), timeout=None)
-                self._stack_closed = True
-
-
-class _TrackedStreamingResponse(StreamingResponse):
-    """StreamingResponse that guarantees drain tracking release on completion or disconnect."""
-
-    def __init__(
-        self,
-        content: AsyncIterator[str],
-        stack: AsyncExitStack,
-        **kwargs: Any,
-    ):
-        tracked = _TrackedStreamIterator(content, stack)
-        super().__init__(tracked, **kwargs)
-        self._tracked_iterator = tracked
+            await asyncio.shield(stream)
+        except asyncio.CancelledError:
+            stream.cancel()
+            with anyio.CancelScope(shield=True):
+                await stream
+            raise
 
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._tracked_iterator.aclose()
+            # A disconnect can preempt the stream before its first instruction.
+            await self.body_iterator.aclose()
 
 
 def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
@@ -1485,16 +1391,14 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
 
 
 @router.post("/v1/chat/completions")
+@_drain_guard(_build_openai_drain_response)
 async def create_chat_completion(
     request: ChatCompletionRequest,
     raw_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """OpenAI-compatible unified generation endpoint."""
-    stack = AsyncExitStack()
-    handed_off = False
     try:
-        await stack.enter_async_context(drain_manager.track_request())
         deprecated = _deprecated_model_response(request.model, gemini=False)
         if deprecated:
             return deprecated
@@ -1509,9 +1413,8 @@ async def create_chat_completion(
         request_base_url = _get_request_base_url(raw_request)
 
         if request.stream:
-            response = _TrackedStreamingResponse(
+            return _ClosingStreamingResponse(
                 _iterate_openai_stream(normalized, request_base_url),
-                stack,
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1519,8 +1422,6 @@ async def create_chat_completion(
                     "X-Accel-Buffering": "no",
                 },
             )
-            handed_off = True
-            return response
 
         payload = _parse_handler_result(
             await _collect_non_stream_result(
@@ -1541,19 +1442,15 @@ async def create_chat_completion(
         _expand_image_choices(payload, normalized)
         return _build_openai_json_response(payload)
 
-    except GenerationDrainingError as exc:
-        return _build_openai_drain_response(exc)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    finally:
-        if not handed_off:
-            await _run_shielded_cleanup(stack.aclose(), timeout=None)
 
 
 @router.post("/v1beta/models/{model}:generateContent")
 @router.post("/models/{model}:generateContent")
+@_drain_guard(_build_gemini_drain_response)
 async def generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -1562,48 +1459,45 @@ async def generate_content(
 ):
     """Gemini official generateContent endpoint."""
     try:
-        async with drain_manager.track_request():
-            deprecated = _deprecated_model_response(model, gemini=True)
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
+        normalized = await _normalize_gemini_request(model, request)
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
             if deprecated:
                 return deprecated
-            normalized = await _normalize_gemini_request(model, request)
-            if normalized.model != model:
-                deprecated = _deprecated_model_response(normalized.model, gemini=True)
-                if deprecated:
-                    return deprecated
-            if not normalized.prompt and not _allow_empty_prompt(normalized):
-                raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+        if not normalized.prompt and not _allow_empty_prompt(normalized):
+            raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
-            request_base_url = _get_request_base_url(raw_request)
+        request_base_url = _get_request_base_url(raw_request)
 
-            payload = _enrich_payload_with_direct_url(
-                _parse_handler_result(
-                    await _collect_non_stream_result(
-                        normalized.model,
-                        normalized.prompt,
-                        normalized.images,
-                        base_url_override=request_base_url,
-                        video_media_id=normalized.video_media_id,
-                        source_videos=normalized.source_videos,
-                        thinking_level=normalized.thinking_level,
-                        segment_edits=normalized.segment_edits,
-                        aspect_ratio_override=normalized.aspect_ratio_override,
-                        image_count=normalized.image_count,
-                        project_id_override=normalized.project_id,
-                        project_name_override=normalized.project_name,
-                    )
+        payload = _enrich_payload_with_direct_url(
+            _parse_handler_result(
+                await _collect_non_stream_result(
+                    normalized.model,
+                    normalized.prompt,
+                    normalized.images,
+                    base_url_override=request_base_url,
+                    video_media_id=normalized.video_media_id,
+                    source_videos=normalized.source_videos,
+                    thinking_level=normalized.thinking_level,
+                    segment_edits=normalized.segment_edits,
+                    aspect_ratio_override=normalized.aspect_ratio_override,
+                    image_count=normalized.image_count,
+                    project_id_override=normalized.project_id,
+                    project_name_override=normalized.project_name,
                 )
             )
-            if "error" in payload:
-                return _build_gemini_error_response_from_handler(payload)
+        )
+        if "error" in payload:
+            return _build_gemini_error_response_from_handler(payload)
 
-            _expand_image_choices(payload, normalized)
-            return JSONResponse(
-                content=await _build_gemini_success_payload(payload, normalized.model)
-            )
+        _expand_image_choices(payload, normalized)
+        return JSONResponse(
+            content=await _build_gemini_success_payload(payload, normalized.model)
+        )
 
-    except GenerationDrainingError as exc:
-        return _build_gemini_drain_response(exc)
     except HTTPException as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -1618,6 +1512,7 @@ async def generate_content(
 
 @router.post("/v1beta/models/{model}:streamGenerateContent")
 @router.post("/models/{model}:streamGenerateContent")
+@_drain_guard(_build_gemini_drain_response)
 async def stream_generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -1626,10 +1521,7 @@ async def stream_generate_content(
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Gemini official streamGenerateContent endpoint."""
-    stack = AsyncExitStack()
-    handed_off = False
     try:
-        await stack.enter_async_context(drain_manager.track_request())
         deprecated = _deprecated_model_response(model, gemini=True)
         if deprecated:
             return deprecated
@@ -1643,9 +1535,8 @@ async def stream_generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
-        response = _TrackedStreamingResponse(
+        return _ClosingStreamingResponse(
             _iterate_gemini_stream(normalized, normalized.model, request_base_url),
-            stack,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -1653,10 +1544,6 @@ async def stream_generate_content(
                 "X-Accel-Buffering": "no",
             },
         )
-        handed_off = True
-        return response
-    except GenerationDrainingError as exc:
-        return _build_gemini_drain_response(exc)
     except HTTPException as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -1667,9 +1554,6 @@ async def stream_generate_content(
             status_code=500,
             content=_build_gemini_error_payload(500, str(exc)),
         )
-    finally:
-        if not handed_off:
-            await _run_shielded_cleanup(stack.aclose(), timeout=None)
 
 
 class FlowMediaToolRequest(BaseModel):
@@ -1902,172 +1786,155 @@ async def _flow_image_tool_request(request: FlowMediaToolRequest, *, layers: boo
 
 
 @router.post("/v1/flow/images/segments")
+@_drain_guard(_build_openai_drain_response)
 async def flow_segment_image(
     request: FlowMediaToolRequest,
     http_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Run Flow segmentation and optionally crop the source image."""
-
-    async def _run():
-        async with _flow_image_tool_request(request, layers=False) as context:
-            handler, token, project, media_id, source, summary = context
-            try:
-                result = await handler.flow_client.segment_image(
+    async with _flow_image_tool_request(request, layers=False) as context:
+        handler, token, project, media_id, source, summary = context
+        try:
+            result = await handler.flow_client.segment_image(
+                token.at,
+                project,
+                media_id,
+                token_id=token.id,
+                google_cookies=token.google_cookies,
+            )
+            if request.include_crops and source is None and result["segments"]:
+                media = await handler.flow_client.get_media(
                     token.at,
-                    project,
                     media_id,
+                    project_id=project,
                     token_id=token.id,
                     google_cookies=token.google_cookies,
                 )
-                if request.include_crops and source is None and result["segments"]:
-                    media = await handler.flow_client.get_media(
-                        token.at,
-                        media_id,
-                        project_id=project,
-                        token_id=token.id,
-                        google_cookies=token.google_cookies,
-                    )
-                    url = handler.flow_client._extract_resolved_image_url(media)
-                    source = await retrieve_image_data(url) if url else None
-                    if not source:
-                        raise HTTPException(
-                            502, "Failed to download the source image for cropping"
-                        )
-            except HTTPException:
-                raise
-            except Exception as exc:
-                _raise_flow_image_tool_error(exc)
+                url = handler.flow_client._extract_resolved_image_url(media)
+                source = await retrieve_image_data(url) if url else None
+                if not source:
+                    raise HTTPException(502, "Failed to download the source image for cropping")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
 
-            summary["segment_count"] = len(result["segments"])
-            if source:
-                await enrich_segments_result(
-                    result,
-                    image_bytes=source,
-                    include_crops=request.include_crops,
-                    cache_dir=handler.file_cache.cache_dir,
-                    base_url=handler._get_base_url(
-                        {"base_url": _get_request_base_url(http_request)}
-                    ),
-                )
-            return {"mediaId": media_id, **result}
-
-    return await _run_with_drain_guard(_run)
+        summary["segment_count"] = len(result["segments"])
+        if source:
+            await enrich_segments_result(
+                result,
+                image_bytes=source,
+                include_crops=request.include_crops,
+                cache_dir=handler.file_cache.cache_dir,
+                base_url=handler._get_base_url(
+                    {"base_url": _get_request_base_url(http_request)}
+                ),
+            )
+        return {"mediaId": media_id, **result}
 
 
 @router.post("/v1/flow/images/decompose-layers")
+@_drain_guard(_build_openai_drain_response)
 async def flow_decompose_image_layers(
     request: FlowMediaToolRequest,
     http_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Decompose the image once, then optionally package the returned layers."""
+    async with _flow_image_tool_request(request, layers=True) as context:
+        handler, token, project, media_id, _, summary = context
+        try:
+            result = await handler.flow_client.decompose_image_layers(
+                token.at,
+                project,
+                media_id,
+                prompt=request.prompt,
+                token_id=token.id,
+                google_cookies=token.google_cookies,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
 
-    async def _run():
-        async with _flow_image_tool_request(request, layers=True) as context:
-            handler, token, project, media_id, _, summary = context
-            try:
-                result = await handler.flow_client.decompose_image_layers(
-                    token.at,
-                    project,
-                    media_id,
-                    prompt=request.prompt,
-                    token_id=token.id,
-                    google_cookies=token.google_cookies,
-                )
-            except HTTPException:
-                raise
-            except Exception as exc:
-                _raise_flow_image_tool_error(exc)
-
-            summary["layer_count"] = len(result["layers"])
-            if request.download_local:
-                await download_and_package_layers(
-                    result,
-                    media_id=media_id,
-                    downloader=retrieve_image_data,
-                    cache_dir=handler.file_cache.cache_dir,
-                    base_url=handler._get_base_url(
-                        {"base_url": _get_request_base_url(http_request)}
-                    ),
-                )
-                summary["downloaded_count"] = result["manifest"]["downloaded_count"]
-            return {"mediaId": media_id, **result}
-
-    return await _run_with_drain_guard(_run)
+        summary["layer_count"] = len(result["layers"])
+        if request.download_local:
+            await download_and_package_layers(
+                result,
+                media_id=media_id,
+                downloader=retrieve_image_data,
+                cache_dir=handler.file_cache.cache_dir,
+                base_url=handler._get_base_url(
+                    {"base_url": _get_request_base_url(http_request)}
+                ),
+            )
+            summary["downloaded_count"] = result["manifest"]["downloaded_count"]
+        return {"mediaId": media_id, **result}
 
 
 @router.post("/v1/flow/images/svg")
+@_drain_guard(_build_openai_drain_response)
 async def flow_generate_svg(
     request: FlowSvgGenerateRequest,
     http_request: Request,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Run Flow NY6MHc layered SVG generation."""
-
-    async def _run():
-        if not str(request.prompt or "").strip():
-            raise HTTPException(status_code=400, detail="Prompt cannot be empty")
-        handler, token, project_id, source_media_id = (
-            await _prepare_flow_image_tool_context(
-                model_for_tier="gemini-flow-svg",
-                media_id=request.mediaId,
-                image=request.image,
-                aspect_ratio=request.aspectRatio,
-                require_media=False,
-            )
+    if not str(request.prompt or "").strip():
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+    handler, token, project_id, source_media_id = await _prepare_flow_image_tool_context(
+        model_for_tier="gemini-flow-svg",
+        media_id=request.mediaId,
+        image=request.image,
+        aspect_ratio=request.aspectRatio,
+        require_media=False,
+    )
+    try:
+        result = await handler.flow_client.generate_svg_layers(
+            token.at,
+            project_id,
+            request.prompt,
+            aspect_ratio=_normalize_tool_aspect_ratio(request.aspectRatio),
+            source_media_id=source_media_id,
+            reference_media_ids=request.referenceMediaIds,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
         )
-        try:
-            result = await handler.flow_client.generate_svg_layers(
-                token.at,
-                project_id,
-                request.prompt,
-                aspect_ratio=_normalize_tool_aspect_ratio(request.aspectRatio),
-                source_media_id=source_media_id,
-                reference_media_ids=request.referenceMediaIds,
-                token_id=token.id,
-                google_cookies=getattr(token, "google_cookies", None),
+        if request.embed or request.download_local:
+            from ..services.svg_export import postprocess_svg_result
+
+            async def resolve_layer_url(media_id: str) -> str:
+                media = await handler.flow_client.get_media(
+                    token.at,
+                    media_id,
+                    google_cookies=getattr(token, "google_cookies", None),
+                    token_id=token.id,
+                    project_id=project_id,
+                )
+                image = (media.get("image") or {}).get("generatedImage") or {}
+                return str(image.get("fifeUrl") or "").strip()
+
+            cache_dir = handler.file_cache.cache_dir if request.download_local else None
+            base_url = (
+                handler._get_base_url({"base_url": _get_request_base_url(http_request)})
+                if request.download_local
+                else ""
             )
-            if request.embed or request.download_local:
-                from ..services.svg_export import postprocess_svg_result
-
-                async def resolve_layer_url(media_id: str) -> str:
-                    media = await handler.flow_client.get_media(
-                        token.at,
-                        media_id,
-                        google_cookies=getattr(token, "google_cookies", None),
-                        token_id=token.id,
-                        project_id=project_id,
-                    )
-                    image = (media.get("image") or {}).get("generatedImage") or {}
-                    return str(image.get("fifeUrl") or "").strip()
-
-                cache_dir = (
-                    handler.file_cache.cache_dir if request.download_local else None
-                )
-                base_url = (
-                    handler._get_base_url(
-                        {"base_url": _get_request_base_url(http_request)}
-                    )
-                    if request.download_local
-                    else ""
-                )
-                result = await postprocess_svg_result(
-                    result,
-                    embed=request.embed,
-                    download_local=request.download_local,
-                    downloader=retrieve_image_data,
-                    resolve_url=resolve_layer_url,
-                    cache_dir=cache_dir,
-                    base_url=base_url,
-                )
-            return result
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _raise_flow_image_tool_error(exc)
-
-    return await _run_with_drain_guard(_run)
+            result = await postprocess_svg_result(
+                result,
+                embed=request.embed,
+                download_local=request.download_local,
+                downloader=retrieve_image_data,
+                resolve_url=resolve_layer_url,
+                cache_dir=cache_dir,
+                base_url=base_url,
+            )
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
 
 
 @router.get("/v1/flow/images/svg/{media_id}")
@@ -2096,102 +1963,91 @@ async def flow_get_svg(
 
 
 @router.post("/v1/flow/images/crop")
+@_drain_guard(_build_openai_drain_response)
 async def flow_crop_image(
     request: FlowCropRequest,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Crop a Flow image using normalized bounds [top, left, bottom, right] in [0, 1] via sAVZzc."""
-
-    async def _run():
-        if not (
-            0.0 <= float(request.top) < float(request.bottom) <= 1.0
-            and 0.0 <= float(request.left) < float(request.right) <= 1.0
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid crop bounds: require 0 <= top < bottom <= 1 and 0 <= left < right <= 1",
-            )
-        handler, token, project_id, resolved_media_id = (
-            await _prepare_flow_image_tool_context(
-                model_for_tier="gemini-flow-segments",
-                media_id=request.mediaId,
-                image=request.image,
-                aspect_ratio=request.aspectRatio,
-                require_media=True,
-            )
+    if not (
+        0.0 <= float(request.top) < float(request.bottom) <= 1.0
+        and 0.0 <= float(request.left) < float(request.right) <= 1.0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid crop bounds: require 0 <= top < bottom <= 1 and 0 <= left < right <= 1",
         )
-        try:
-            return await handler.flow_client.crop_image(
-                token.at,
-                project_id,
-                resolved_media_id,
-                request.top,
-                request.left,
-                request.bottom,
-                request.right,
-                token_id=token.id,
-                google_cookies=getattr(token, "google_cookies", None),
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _raise_flow_image_tool_error(exc)
-
-    return await _run_with_drain_guard(_run)
+    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+        model_for_tier="gemini-flow-segments",
+        media_id=request.mediaId,
+        image=request.image,
+        aspect_ratio=request.aspectRatio,
+        require_media=True,
+    )
+    try:
+        return await handler.flow_client.crop_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            request.top,
+            request.left,
+            request.bottom,
+            request.right,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
 
 
 @router.post("/v1/flow/images/upsample")
+@_drain_guard(_build_openai_drain_response)
 async def flow_upsample_image(
     request: FlowUpsampleRequest,
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Upsample a Flow image to 2K (SPrCad), 4K (SPrCad), or 8K (LcEY2c)."""
+    res_lower = str(request.resolution or "2k").strip().lower()
+    if "8k" in res_lower or res_lower == "e":
+        target_res = "UPSAMPLE_IMAGE_RESOLUTION_E"
+        tier_model = "gemini-3.1-flash-image-landscape-8k"
+    elif "4k" in res_lower:
+        target_res = "UPSAMPLE_IMAGE_RESOLUTION_4K"
+        tier_model = "gemini-3.1-flash-image-landscape-4k"
+    else:
+        target_res = "UPSAMPLE_IMAGE_RESOLUTION_2K"
+        tier_model = "gemini-3.1-flash-image-landscape-2k"
 
-    async def _run():
-        res_lower = str(request.resolution or "2k").strip().lower()
-        if "8k" in res_lower or res_lower == "e":
-            target_res = "UPSAMPLE_IMAGE_RESOLUTION_E"
-            tier_model = "gemini-3.1-flash-image-landscape-8k"
-        elif "4k" in res_lower:
-            target_res = "UPSAMPLE_IMAGE_RESOLUTION_4K"
-            tier_model = "gemini-3.1-flash-image-landscape-4k"
-        else:
-            target_res = "UPSAMPLE_IMAGE_RESOLUTION_2K"
-            tier_model = "gemini-3.1-flash-image-landscape-2k"
-
-        handler, token, project_id, resolved_media_id = (
-            await _prepare_flow_image_tool_context(
-                model_for_tier=tier_model,
-                media_id=request.mediaId,
-                image=request.image,
-                aspect_ratio=request.aspectRatio,
-                require_media=True,
-            )
+    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+        model_for_tier=tier_model,
+        media_id=request.mediaId,
+        image=request.image,
+        aspect_ratio=request.aspectRatio,
+        require_media=True,
+    )
+    try:
+        upscaled = await handler.flow_client.upsample_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            target_resolution=target_res,
+            user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
         )
-        try:
-            upscaled = await handler.flow_client.upsample_image(
-                token.at,
-                project_id,
-                resolved_media_id,
-                target_resolution=target_res,
-                user_paygate_tier=getattr(token, "user_paygate_tier", None)
-                or "PAYGATE_TIER_NOT_PAID",
-                token_id=token.id,
-                google_cookies=getattr(token, "google_cookies", None),
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _raise_flow_image_tool_error(exc)
-        return {
-            "mediaId": resolved_media_id,
-            "resolution": target_res,
-            "result": upscaled,
-        }
-
-    return await _run_with_drain_guard(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+    return {
+        "mediaId": resolved_media_id,
+        "resolution": target_res,
+        "result": upscaled,
+    }
 
 
 class FlowProjectCreateRequest(BaseModel):
@@ -2212,6 +2068,7 @@ async def list_flow_projects(
 
 
 @router.post("/v1/flow/projects")
+@_drain_guard(_build_openai_drain_response)
 async def create_flow_project(
     request: FlowProjectCreateRequest,
     api_key: str = Depends(verify_api_key_flexible),
