@@ -13,6 +13,9 @@ import time
 import weakref
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple
+
+import anyio
+
 from ..core.logger import debug_logger
 from ..core.config import config
 from ..core.monitoring import record_generation_result
@@ -236,6 +239,17 @@ MAX_TOKEN_FAILOVER_ATTEMPTS = 6
 # 其中因风控 (UNUSUAL_ACTIVITY) 失败的账号数上限：每次风控要耗费两轮打码，
 # 而配额耗尽的账号会立即失败，不占用这部分额度
 MAX_RISK_FAILOVER_ATTEMPTS = 3
+
+
+async def _run_shielded_cleanup(coro):
+    """Finish the same operation even if its caller is cancelled mid-write."""
+    with anyio.CancelScope(shield=True):
+        task = asyncio.create_task(coro)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
 
 # Model configuration
@@ -2212,7 +2226,7 @@ class GenerationHandler:
         response_state["base_url"] = (base_url_override or "").strip().rstrip(
             "/"
         ) or None
-        request_log_state: Dict[str, Any] = {"id": None, "progress": 0}
+        request_log_state: Dict[str, Any] = {"id": None, "progress": 0, "finalized": False}
 
         # 防止并发链路复用到上一次请求的指纹上下文
         if hasattr(self.flow_client, "clear_request_fingerprint"):
@@ -2311,96 +2325,194 @@ class GenerationHandler:
                 progress=0,
             )
 
-        # 2. 选择Token（账号配额耗尽时自动切换到其他账号重试）
+        async def _finalize_generation_success(current_token) -> None:
+            request_log_state["finalized"] = True
+            is_video = generation_type == "video"
+            if current_token is not None:
+                await self.token_manager.record_usage(current_token.id, is_video=is_video)
+                # 重置错误计数 (请求成功时清空连续错误计数)
+                await self.token_manager.record_success(current_token.id)
+                if self.load_balancer and hasattr(
+                    self.load_balancer, "clear_quota_cooldown"
+                ):
+                    self.load_balancer.clear_quota_cooldown(
+                        current_token.id, "video" if is_video else "image"
+                    )
+
+            debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
+
+            # 7. 记录成功日志
+            duration = time.time() - start_time
+            record_generation_result(generation_type, "success", duration)
+            perf_trace["status"] = "success"
+            perf_trace["total_ms"] = int(duration * 1000)
+            # 日志中保留更完整的 prompt，避免管理页只看到过短内容
+            prompt_for_log_final = (
+                prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
+            )
+
+            # 构建响应数据，包含生成的URL
+            response_data = {
+                "status": "success",
+                "model": model,
+                "prompt": prompt_for_log_final,
+                "performance": perf_trace,
+            }
+
+            # 添加生成的URL（如果有）
+            if response_state.get("url"):
+                response_data["url"] = response_state["url"]
+            if response_state.get("generated_assets"):
+                response_data["generated_assets"] = response_state["generated_assets"]
+            image_perf = (
+                perf_trace.get("image_generation", {})
+                if isinstance(perf_trace, dict)
+                else {}
+            )
+            video_perf = (
+                perf_trace.get("video_generation", {})
+                if isinstance(perf_trace, dict)
+                else {}
+            )
+            debug_logger.log_info(
+                f"[PERF] [{request_id}] total={perf_trace.get('total_ms', 0)}ms, "
+                f"select={perf_trace.get('token_select_ms', 0)}ms, "
+                f"ensure_at={perf_trace.get('ensure_at_ms', 0)}ms, "
+                f"project={perf_trace.get('ensure_project_ms', 0)}ms, "
+                f"pipeline={perf_trace.get('generation_pipeline_ms', 0)}ms, "
+                f"slot_wait={image_perf.get('slot_wait_ms', 0)}ms, "
+                f"launch_queue={image_perf.get('launch_queue_wait_ms', 0)}ms, "
+                f"launch_stagger={image_perf.get('launch_stagger_wait_ms', 0)}ms, "
+                f"video_slot_wait={video_perf.get('slot_wait_ms', 0)}ms"
+            )
+
+            await self._log_request(
+                current_token.id if current_token is not None else selected_token_id,
+                request_operation,
+                request_payload,
+                response_data,
+                200,
+                duration,
+                log_id=request_log_state.get("id"),
+                status_text="completed",
+                progress=100,
+            )
+
+        async def _finalize_failure(message, status_code, *, outcome="failed", count_error=False):
+            request_log_state["finalized"] = True
+            if count_error and token is not None:
+                await self.token_manager.record_error(token.id)
+            duration = time.time() - start_time
+            record_generation_result(generation_type, outcome, duration)
+            status = "cancelled" if outcome == "cancelled" else "failed"
+            perf_trace.update(status=status, total_ms=int(duration * 1000), error=message)
+            await self._log_request(
+                selected_token_id, request_operation, request_payload,
+                {"error": message, "performance": perf_trace}, status_code, duration,
+                log_id=request_log_state.get("id"), status_text=status,
+                progress=request_log_state.get("progress", 0),
+            )
+
+        async def _finalize_result():
+            if generation_result.get("success"):
+                await _finalize_generation_success(token or selected_token_ref)
+                return
+            message = generation_result.get("error_message") or "生成未成功完成"
+            policy_refused = (
+                generation_result.get("error_code") == "content_policy_violation"
+                or is_content_policy_error(message)
+            )
+            status_code = 400 if policy_refused else generation_result.get("status_code", 500)
+            await _finalize_failure(
+                message, status_code,
+                count_error=generation_result.get("count_token_error", True) and not policy_refused,
+            )
+            return message, status_code, generation_result.get("error_code") or (
+                "content_policy_violation" if policy_refused else "generation_failed"
+            )
+
+        # 2. 选择可用账号
         failed_token_ids: set = set()
         last_failover_error: Optional[str] = None
         failover_summary: List[str] = []
         risk_failures = 0
         for token_attempt in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
             token = None
+            selected_token_id = None
+            selected_token_ref = None
             generation_result = self._create_generation_result()
             pending_token_state = {"active": False}
-            if token_attempt > 0 and hasattr(
-                self.flow_client, "clear_request_fingerprint"
-            ):
-                self.flow_client.clear_request_fingerprint()
-            # 选择本次尝试的 Token
-            debug_logger.log_info(f"[GENERATION] 正在选择可用Token...")
-            token_select_started_at = time.time()
-
-            if generation_type != "video":
-                token = await self.load_balancer.select_token(
-                    for_image_generation=True,
-                    required_token_id=required_token_id,
-                    model=model,
-                    reserve=False,
-                    enforce_concurrency_filter=False,
-                    track_pending=True,
-                    exclude_token_ids=failed_token_ids,
-                )
-            else:
-                token = await self.load_balancer.select_token(
-                    for_video_generation=True,
-                    required_token_id=required_token_id,
-                    model=model,
-                    reserve=False,
-                    enforce_concurrency_filter=False,
-                    track_pending=True,
-                    exclude_token_ids=failed_token_ids,
-                    preferred_token_id=extend_origin[0] if extend_origin else None,
-                )
-            perf_trace["token_select_ms"] = int(
-                (time.time() - token_select_started_at) * 1000
-            )
-
-            if not token:
-                error_msg = "指定项目所属账号不可用" if required_token_id is not None else None
-                if not error_msg and self.load_balancer and hasattr(
-                    self.load_balancer, "get_unavailable_reason"
-                ):
-                    error_msg = await self.load_balancer.get_unavailable_reason(
-                        for_image_generation=(generation_type != "video"),
-                        for_video_generation=(generation_type == "video"),
-                        model=model,
-                    )
-                if not error_msg:
-                    error_msg = self._get_no_token_error_message(generation_type)
-                if last_failover_error:
-                    error_msg = (
-                        f"{last_failover_error}（已尝试 {len(failed_token_ids)} 个账号均失败: "
-                        f"{', '.join(failover_summary)}；没有其他可切换的账号）"
-                    )
-                debug_logger.log_error(f"[GENERATION] {error_msg}")
-                record_generation_result(
-                    generation_type, "no_token", time.time() - start_time
-                )
-                await self._log_request(
-                    token_id=None,
-                    operation=request_operation,
-                    request_data=request_payload,
-                    response_data={"error": error_msg, "performance": perf_trace},
-                    status_code=503,
-                    duration=time.time() - start_time,
-                    log_id=request_log_state.get("id"),
-                    status_text="failed",
-                    progress=request_log_state.get("progress", 0),
-                )
-                if stream:
-                    yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                yield self._create_error_response(error_msg, status_code=503)
-                return
-
-            debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
-            pending_token_state["active"] = True
-            await self._update_request_log_progress(
-                request_log_state,
-                token_id=token.id,
-                status_text="token_selected",
-                progress=8,
-                response_extra={"token_email": token.email},
-            )
-
             try:
+                if token_attempt > 0 and hasattr(
+                    self.flow_client, "clear_request_fingerprint"
+                ):
+                    self.flow_client.clear_request_fingerprint()
+                # 选择本次尝试的 Token
+                debug_logger.log_info(f"[GENERATION] 正在选择可用Token...")
+                token_select_started_at = time.time()
+
+                if generation_type != "video":
+                    token = await self.load_balancer.select_token(
+                        for_image_generation=True,
+                        required_token_id=required_token_id,
+                        model=model,
+                        reserve=False,
+                        enforce_concurrency_filter=False,
+                        track_pending=True,
+                        exclude_token_ids=failed_token_ids,
+                    )
+                else:
+                    token = await self.load_balancer.select_token(
+                        for_video_generation=True,
+                        required_token_id=required_token_id,
+                        model=model,
+                        reserve=False,
+                        enforce_concurrency_filter=False,
+                        track_pending=True,
+                        exclude_token_ids=failed_token_ids,
+                        preferred_token_id=extend_origin[0] if extend_origin else None,
+                    )
+                perf_trace["token_select_ms"] = int(
+                    (time.time() - token_select_started_at) * 1000
+                )
+
+                if not token:
+                    error_msg = "指定项目所属账号不可用" if required_token_id is not None else None
+                    if not error_msg and self.load_balancer and hasattr(
+                        self.load_balancer, "get_unavailable_reason"
+                    ):
+                        error_msg = await self.load_balancer.get_unavailable_reason(
+                            for_image_generation=(generation_type != "video"),
+                            for_video_generation=(generation_type == "video"),
+                            model=model,
+                        )
+                    if not error_msg:
+                        error_msg = self._get_no_token_error_message(generation_type)
+                    if last_failover_error:
+                        error_msg = (
+                            f"{last_failover_error}（已尝试 {len(failed_token_ids)} 个账号均失败: "
+                            f"{', '.join(failover_summary)}；没有其他可切换的账号）"
+                        )
+                    debug_logger.log_error(f"[GENERATION] {error_msg}")
+                    await _run_shielded_cleanup(
+                        _finalize_failure(error_msg, 503, outcome="no_token")
+                    )
+                    if stream:
+                        yield self._create_stream_chunk(f"错误: {error_msg}\n")
+                    yield self._create_error_response(error_msg, status_code=503)
+                    return
+
+                selected_token_id = token.id
+                selected_token_ref = token
+                debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
+                pending_token_state["active"] = True
+                await self._update_request_log_progress(
+                    request_log_state,
+                    token_id=token.id,
+                    status_text="token_selected",
+                    progress=8,
+                    response_extra={"token_email": token.email},
+                )
                 # 3. 确保AT有效
                 debug_logger.log_info(f"[GENERATION] 检查Token AT有效性...")
                 if stream:
@@ -2420,9 +2532,7 @@ class GenerationHandler:
                 if not token:
                     error_msg = "Token AT无效或刷新失败"
                     debug_logger.log_error(f"[GENERATION] {error_msg}")
-                    record_generation_result(
-                        generation_type, "failed", time.time() - start_time
-                    )
+                    await _run_shielded_cleanup(_finalize_failure(error_msg, 503))
                     if stream:
                         yield self._create_stream_chunk(f"错误: {error_msg}\n")
                     yield self._create_error_response(error_msg, status_code=503)
@@ -2440,9 +2550,7 @@ class GenerationHandler:
                         + model
                     )
                     debug_logger.log_error(f"[GENERATION] {error_msg}")
-                    record_generation_result(
-                        generation_type, "failed", time.time() - start_time
-                    )
+                    await _run_shielded_cleanup(_finalize_failure(error_msg, 403))
                     if stream:
                         yield self._create_stream_chunk(f"错误: {error_msg}\n")
                     yield self._create_error_response(error_msg, status_code=403)
@@ -2581,153 +2689,25 @@ class GenerationHandler:
                     (time.time() - generation_pipeline_started_at) * 1000
                 )
 
-                # 6. 记录使用
-                if not generation_result.get("success"):
-                    error_msg = generation_result.get("error_message") or "生成未成功完成"
-                    debug_logger.log_warning(
-                        f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
+                failure = await _run_shielded_cleanup(_finalize_result())
+                if failure and not generation_result.get("error_emitted"):
+                    message, status_code, error_code = failure
+                    if stream:
+                        yield self._create_stream_chunk(f"错误: {message}\n")
+                    yield self._create_error_response(
+                        message, status_code=status_code, error_code=error_code
                     )
-                    policy_refused = (
-                        generation_result.get("error_code") == "content_policy_violation"
-                        or is_content_policy_error(error_msg)
-                    )
-                    failure_status = (
-                        400
-                        if policy_refused
-                        else generation_result.get("status_code", 500)
-                    )
-                    failure_error_code = generation_result.get("error_code") or (
-                        "content_policy_violation"
-                        if policy_refused
-                        else "generation_failed"
-                    )
-                    if (
-                        token
-                        and generation_result.get("count_token_error", True)
-                        and not policy_refused
-                    ):
-                        await self.token_manager.record_error(token.id)
-                    duration = time.time() - start_time
-                    record_generation_result(generation_type, "failed", duration)
-                    perf_trace["status"] = "failed"
-                    perf_trace["total_ms"] = int(duration * 1000)
-                    perf_trace["error"] = error_msg
-                    prompt_for_log = (
-                        prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                    )
-                    await self._log_request(
-                        token.id if token else None,
-                        request_operation,
-                        request_payload,
-                        {"error": error_msg, "performance": perf_trace},
-                        failure_status,
-                        duration,
-                        log_id=request_log_state.get("id"),
-                        status_text="failed",
-                        progress=request_log_state.get("progress", 0),
-                    )
-                    if not generation_result.get("error_emitted"):
-                        if stream:
-                            yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                        yield self._create_error_response(
-                            error_msg,
-                            status_code=failure_status,
-                            error_code=failure_error_code,
+
+            except (asyncio.CancelledError, GeneratorExit):
+                if not request_log_state["finalized"]:
+                    # Gemini stops consuming after an error event. Its HTTP status
+                    # and completed results take precedence over stream closure.
+                    if generation_result.get("success") or generation_result.get("error_emitted"):
+                        await _run_shielded_cleanup(_finalize_result())
+                    else:
+                        await _run_shielded_cleanup(
+                            _finalize_failure("客户端连接已断开", 499, outcome="cancelled")
                         )
-                    return
-
-                is_video = generation_type == "video"
-                await self.token_manager.record_usage(token.id, is_video=is_video)
-
-                # 重置错误计数 (请求成功时清空连续错误计数)
-                await self.token_manager.record_success(token.id)
-                self.load_balancer.clear_quota_cooldown(
-                    token.id, "video" if is_video else "image"
-                )
-
-                debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
-
-                # 7. 记录成功日志
-                duration = time.time() - start_time
-                record_generation_result(generation_type, "success", duration)
-                perf_trace["status"] = "success"
-                perf_trace["total_ms"] = int(duration * 1000)
-                # 日志中保留更完整的 prompt，避免管理页只看到过短内容
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-
-                # 构建响应数据，包含生成的URL
-                response_data = {
-                    "status": "success",
-                    "model": model,
-                    "prompt": prompt_for_log,
-                    "performance": perf_trace,
-                }
-
-                # 添加生成的URL（如果有）
-                if response_state.get("url"):
-                    response_data["url"] = response_state["url"]
-                if response_state.get("generated_assets"):
-                    response_data["generated_assets"] = response_state["generated_assets"]
-                image_perf = (
-                    perf_trace.get("image_generation", {})
-                    if isinstance(perf_trace, dict)
-                    else {}
-                )
-                video_perf = (
-                    perf_trace.get("video_generation", {})
-                    if isinstance(perf_trace, dict)
-                    else {}
-                )
-                debug_logger.log_info(
-                    f"[PERF] [{request_id}] total={perf_trace.get('total_ms', 0)}ms, "
-                    f"select={perf_trace.get('token_select_ms', 0)}ms, "
-                    f"ensure_at={perf_trace.get('ensure_at_ms', 0)}ms, "
-                    f"project={perf_trace.get('ensure_project_ms', 0)}ms, "
-                    f"pipeline={perf_trace.get('generation_pipeline_ms', 0)}ms, "
-                    f"slot_wait={image_perf.get('slot_wait_ms', 0)}ms, "
-                    f"launch_queue={image_perf.get('launch_queue_wait_ms', 0)}ms, "
-                    f"launch_stagger={image_perf.get('launch_stagger_wait_ms', 0)}ms, "
-                    f"video_slot_wait={video_perf.get('slot_wait_ms', 0)}ms"
-                )
-
-                await self._log_request(
-                    token.id,
-                    request_operation,
-                    request_payload,
-                    response_data,
-                    200,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="completed",
-                    progress=100,
-                )
-
-            except asyncio.CancelledError:
-                error_msg = "生成已取消: 客户端连接已断开"
-                debug_logger.log_warning(f"[GENERATION] ⚠️ {error_msg}")
-                duration = time.time() - start_time
-                record_generation_result(
-                    generation_type or "unknown", "cancelled", duration
-                )
-                perf_trace["status"] = "failed"
-                perf_trace["total_ms"] = int(duration * 1000)
-                perf_trace["error"] = error_msg
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-                await self._log_request(
-                    token.id if token else None,
-                    request_operation if generation_type else "generate_unknown",
-                    request_payload if "request_payload" in locals() else {"model": model},
-                    {"error": error_msg, "performance": perf_trace},
-                    499,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="failed",
-                    progress=request_log_state.get("progress", 0),
-                )
                 raise
             except Exception as e:
                 error_msg = f"生成失败: {str(e)}"
@@ -2793,25 +2773,7 @@ class GenerationHandler:
                     if policy_refused
                     else "generation_failed"
                 )
-                duration = time.time() - start_time
-                record_generation_result(generation_type or "unknown", "failed", duration)
-                perf_trace["status"] = "failed"
-                perf_trace["total_ms"] = int(duration * 1000)
-                perf_trace["error"] = error_msg
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-                await self._log_request(
-                    token.id if token else None,
-                    request_operation if generation_type else "generate_unknown",
-                    request_payload if "request_payload" in locals() else {"model": model},
-                    {"error": error_msg, "performance": perf_trace},
-                    final_status_code,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="failed",
-                    progress=request_log_state.get("progress", 0),
-                )
+                await _run_shielded_cleanup(_finalize_failure(error_msg, final_status_code))
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
                 yield self._create_error_response(
@@ -2820,18 +2782,35 @@ class GenerationHandler:
                     error_code=final_error_code,
                 )
             finally:
-                if token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
+                release_token_id = token.id if token is not None else selected_token_id
+                if (
+                    pending_token_state.get("active")
+                    and release_token_id is not None
+                    and self.load_balancer
+                ):
                     try:
-                        await self.token_manager.persist_rotated_cookies(token)
+                        await _run_shielded_cleanup(
+                            self.load_balancer.release_pending(
+                                release_token_id,
+                                for_image_generation=(generation_type != "video"),
+                                for_video_generation=(generation_type == "video"),
+                            )
+                        )
                     except Exception:
                         pass
-                if pending_token_state.get("active") and token and self.load_balancer:
-                    await self.load_balancer.release_pending(
-                        token.id,
-                        for_image_generation=(generation_type != "video"),
-                        for_video_generation=(generation_type == "video"),
-                    )
-                    pending_token_state["active"] = False
+                    finally:
+                        pending_token_state["active"] = False
+
+                cookie_token = token if token is not None else selected_token_ref
+                if cookie_token is not None and hasattr(
+                    self.token_manager, "persist_rotated_cookies"
+                ):
+                    try:
+                        await _run_shielded_cleanup(
+                            self.token_manager.persist_rotated_cookies(cookie_token)
+                        )
+                    except Exception:
+                        pass
 
             # 本次尝试已成功或以非切换类错误结束
             break
@@ -4499,10 +4478,6 @@ class GenerationHandler:
                         getattr(token, "id", None),
                         project_id,
                     )
-                await self.token_manager.record_usage(token.id, is_video=True)
-                await self.token_manager.record_success(token.id)
-                if getattr(self, "load_balancer", None):
-                    self.load_balancer.clear_quota_cooldown(token.id, "video")
                 if self.proxy_manager and hasattr(
                     self.proxy_manager,
                     "record_attempt_success",
@@ -4513,46 +4488,12 @@ class GenerationHandler:
                         str(fingerprint.get("proxy_url") or "").strip(),
                     )
 
-                duration = time.time() - submit_started_at
                 response_state["url"] = direct_video_url
                 response_state["generated_assets"] = {
                     "type": "video",
                     "final_video_url": direct_video_url,
                     "delivery_mode": "frontend_direct_media",
                 }
-                await self._update_request_log_progress(
-                    request_log_state,
-                    token_id=token.id,
-                    status_text="completed",
-                    progress=100,
-                )
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-                await self._log_request(
-                    token.id,
-                    "generate_video",
-                    {
-                        "model": model_key,
-                        "prompt": prompt_for_log,
-                        "delivery_mode": "frontend_direct_media",
-                    },
-                    {
-                        "status": "success",
-                        "model": model_key,
-                        "prompt": prompt_for_log,
-                        "url": direct_video_url,
-                        "performance": {
-                            "status": "success",
-                            "total_ms": int(duration * 1000),
-                        },
-                    },
-                    200,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="completed",
-                    progress=100,
-                )
                 self._mark_generation_succeeded(generation_result)
                 if stream:
                     yield self._create_stream_chunk(
