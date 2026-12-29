@@ -558,7 +558,7 @@ class RouteDrainModeTests(unittest.IsolatedAsyncioTestCase):
                 raw_request=_fake_request(),
                 api_key="test-key",
             )
-            pending = asyncio.create_task(anext(resp.body_iterator))
+            pending = asyncio.create_task(resp.body_iterator.__anext__())
             await asyncio.wait_for(started.wait(), 1)
             mgr.set_draining(True)
             if close_pending:
