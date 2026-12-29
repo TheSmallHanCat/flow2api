@@ -1,6 +1,6 @@
 import asyncio
 import contextvars
-import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -8,6 +8,7 @@ import tempfile
 import time
 import types
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -386,10 +387,53 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual((id5, hit5), ("fresh-4", False))
 
+    async def test_reassigned_token_does_not_reuse_previous_account_media(self):
+        handler = _make_handler(db=self.db)
+        upload = handler.flow_client.upload_image
+        upload.side_effect = ["first", "second", "third"]
+        token = _make_token()
+        args = dict(
+            token=token, project_id="proj-1", image_bytes=b"same-image",
+            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+        )
+        self.assertEqual(await handler._upload_image_cached(**args), ("first", False))
+        token.email = "  USER1@example.com "
+        self.assertEqual(await handler._upload_image_cached(**args), ("first", True))
+        token.email = "new@example.com"
+        self.assertEqual(await handler._upload_image_cached(**args), ("second", False))
+        gh._UPLOADED_IMAGE_CACHE.clear()
+        token.login_account = "other@example.com"
+        self.assertEqual(await handler._upload_image_cached(**args), ("third", False))
+
+    async def test_l2_promotion_preserves_upload_expiry(self):
+        handler = _make_handler(db=self.db)
+        args = dict(
+            token=_make_token(),
+            project_id="proj-1",
+            image_bytes=b"ref",
+            aspect_ratio="wide",
+        )
+        with (
+            patch.dict(os.environ, FLOW2API_UPLOAD_CACHE_TTL_SECONDS="60"),
+            patch.object(time, "time") as now,
+        ):
+            now.return_value = 1000.0
+            await handler._upload_image_cached(**args)
+            gh._UPLOADED_IMAGE_CACHE.clear()
+            now.return_value = 1059.0
+            self.assertEqual(
+                await handler._upload_image_cached(**args), ("media-default", True)
+            )
+            now.return_value = 1061.0
+            self.assertEqual(
+                await handler._upload_image_cached(**args), ("media-default", False)
+            )
+        self.assertEqual(handler.flow_client.upload_image.await_count, 2)
+
     async def test_l2_sqlite_persistence_across_handlers_pruning_and_upgrade(self):
         img = b"persisted-image-payload"
-        sha = hashlib.sha256(img).hexdigest()
         token = _make_token(7, "proj-persist")
+        sha = gh._upload_image_digest(token, img)
 
         handler1 = _make_handler(db=self.db)
         handler1.flow_client.upload_image = AsyncMock(return_value="persisted-media-7")
@@ -659,15 +703,15 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((mid, hit), ("ok-despite-db", False))
         await handler._invalidate_uploaded_images(
-            55, "proj-broken-db", [b"resilient-bytes"]
+            token, "proj-broken-db", [b"resilient-bytes"]
         )
 
     async def test_stale_cache_invalidation_and_one_shot_retry_in_image_generation(self):
         token = _make_token(11, "proj-stale")
         img1 = b"stale-ref-1"
         img2 = b"stale-ref-2"
-        sha1 = hashlib.sha256(img1).hexdigest()
-        sha2 = hashlib.sha256(img2).hexdigest()
+        sha1 = gh._upload_image_digest(token, img1)
+        sha2 = gh._upload_image_digest(token, img2)
 
         # Pre-populate L1 + L2 with stale media IDs
         await self.db.upsert_uploaded_image_cache(11, "proj-stale", sha1, "stale-id-1")
@@ -690,7 +734,7 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         async def fake_generate_image(**kwargs):
             seen_inputs.append(list(kwargs["image_inputs"]))
             if len(seen_inputs) == 1:
-                raise RuntimeError("Flow frontend RPC rejected: code=[5], error=NOT_FOUND")
+                raise RuntimeError("Flow frontend RPC rejected: code=[5], error=MEDIA_NOT_FOUND")
             return (
                 {
                     "media": [
@@ -768,7 +812,7 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_cache_retries_at_most_once_when_fresh_upload_still_fails(self):
         token = _make_token(12, "proj-stale-once")
         img = b"stale-ref-single"
-        sha = hashlib.sha256(img).hexdigest()
+        sha = gh._upload_image_digest(token, img)
         GenerationHandler._cache_uploaded_image_l1(
             (12, "proj-stale-once", sha), "stale-id"
         )
@@ -776,7 +820,7 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler = _make_handler(db=self.db)
         handler.flow_client.upload_image = AsyncMock(return_value="fresh-id")
         handler.flow_client.generate_image = AsyncMock(
-            side_effect=RuntimeError("Flow frontend RPC rejected: code=[5], error=NOT_FOUND")
+            side_effect=RuntimeError("Flow frontend RPC rejected: code=[5], error=MEDIA_NOT_FOUND")
         )
 
         with self.assertRaises(RuntimeError):
@@ -801,15 +845,15 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handler.flow_client.upload_image.await_count, 1)
 
     async def test_non_stale_errors_do_not_trigger_stale_cache_retry(self):
-        self.assertTrue(_is_stale_uploaded_media_error(RuntimeError("NOT_FOUND")))
-        self.assertTrue(
-            _is_stale_uploaded_media_error(RuntimeError("Flow RPC rejected: code=[5]"))
-        )
-        self.assertTrue(
-            _is_stale_uploaded_media_error(
-                RuntimeError("Flow RPC rejected: code=[5, 7]")
-            )
-        )
+        for message in (
+            "NOT_FOUND",
+            "Flow RPC rejected: code=[5]",
+            "Flow RPC rejected: code=[5, 7]",
+            "INVALID_ARGUMENT: image dimensions",
+            "INVALID_ARGUMENT: reference count",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(_is_stale_uploaded_media_error(RuntimeError(message)))
         self.assertTrue(
             _is_stale_uploaded_media_error(RuntimeError("Media not found in project"))
         )
@@ -854,7 +898,7 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(
             _is_stale_uploaded_media_error(
-                RuntimeError("Flow cookie 验证失败: HTTP 401")
+                RuntimeError("Flow cookie 楠岃瘉澶辫触: HTTP 401")
             )
         )
         self.assertFalse(
@@ -873,23 +917,31 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        uncertain_err = RuntimeError("NOT_FOUND")
+        uncertain_err = RuntimeError("Media not found")
         uncertain_err.outcome_unknown = True
         self.assertFalse(_is_stale_uploaded_media_error(uncertain_err))
 
-        sub_uncertain = RuntimeError("code=[5]")
+        sub_uncertain = RuntimeError("Media not found")
         sub_uncertain.submission_uncertain = True
         self.assertFalse(_is_stale_uploaded_media_error(sub_uncertain))
 
-        for label, err in (
-            ("auth_401", RuntimeError("Flow cookie 验证失败: HTTP 401")),
+        errors = (
+            ("plain", RuntimeError("Project not found")),
+            ("auth_401", RuntimeError("Flow cookie 楠岃瘉澶辫触: HTTP 401")),
             ("outcome_unknown", uncertain_err),
-        ):
-            with self.subTest(case=label):
+            ("submission_uncertain", sub_uncertain),
+            ("project", RuntimeError("NOT_FOUND: project missing")),
+            ("model", RuntimeError("MODEL_NOT_FOUND")),
+            ("generic", RuntimeError("Flow RPC rejected: code=[5]")),
+            ("policy", RuntimeError("PUBLIC_ERROR_UNSAFE_GENERATION: Media not found")),
+            ("permission", RuntimeError("PERMISSION_DENIED: Media not found")),
+        )
+        for (label, err), native in product(errors, (False, True)):
+            with self.subTest(case=label, native=native):
                 gh._UPLOADED_IMAGE_CACHE.clear()
                 token = _make_token(21, f"proj-{label}")
                 img = f"cached-img-{label}".encode("utf-8")
-                sha = hashlib.sha256(img).hexdigest()
+                sha = gh._upload_image_digest(token, img)
                 GenerationHandler._cache_uploaded_image_l1(
                     (21, f"proj-{label}", sha), "cached-mid"
                 )
@@ -908,6 +960,8 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
                             model_config={
                                 "type": "image",
                                 "model_name": "BELUGA",
+                                "native_2k": native,
+                                "upsample": "UPSAMPLE_IMAGE_RESOLUTION_2K",
                                 "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
                             },
                             prompt="test",
@@ -918,6 +972,37 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(handler.flow_client.generate_image.await_count, 1)
                 handler.flow_client.upload_image.assert_not_awaited()
                 self.assertIn((21, f"proj-{label}", sha), gh._UPLOADED_IMAGE_CACHE)
+
+    async def test_video_generic_not_found_does_not_resubmit(self):
+        handler = _make_handler(db=self.db)
+        image = b"video-reference"
+        key = (1, "proj-1", gh._upload_image_digest(_make_token(), image))
+        GenerationHandler._cache_uploaded_image_l1(key, "cached-id")
+        submit = handler.flow_client.generate_video_start_image
+        submit.side_effect = RuntimeError("Flow frontend RPC rejected: code=[5]")
+        with self.assertRaises(RuntimeError):
+            _ = [
+                chunk
+                async for chunk in handler._handle_video_generation(
+                    token=_make_token(),
+                    project_id="proj-1",
+                    model_config={
+                        "type": "video",
+                        "video_type": "i2v",
+                        "model_key": "veo_3_1_i2v_s_fast_fl_ultra",
+                        "aspect_ratio": "VIDEO_ASPECT_RATIO_LANDSCAPE",
+                        "min_images": 1,
+                        "max_images": 2,
+                    },
+                    prompt="animate",
+                    images=[image],
+                    stream=False,
+                    request_log_state={},
+                )
+            ]
+        submit.assert_awaited_once()
+        handler.flow_client.upload_image.assert_not_awaited()
+        self.assertIn(key, gh._UPLOADED_IMAGE_CACHE)
 
     async def test_multi_image_video_uploads_parallel_order_and_cache(self):
         token = _make_token(41, "proj-vid")
@@ -1163,9 +1248,25 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_upload_cookie_rotation_serializes_cas_and_preserves_parent_context(
         self,
     ):
-        cookies_orig = '[{"name":"__Secure-1PSID","value":"orig","domain":".google.com","path":"/","secure":true}]'
-        cookies_c1 = '[{"name":"__Secure-1PSID","value":"rot-1","domain":".google.com","path":"/","secure":true}]'
-        cookies_c2 = '[{"name":"__Secure-1PSID","value":"rot-2","domain":".google.com","path":"/","secure":true}]'
+        def snapshot(a, b, include_old=True):
+            pairs = [("__Secure-1PSID", a), ("OSID", b)]
+            if include_old:
+                pairs.append(("OLD", "removed"))
+            return json.dumps(
+                [
+                    dict(name=k, value=v, domain=".google.com", path="/", secure=True)
+                    for k, v in pairs
+                ]
+            )
+
+        cookies_orig = snapshot("orig", "orig")
+        cookies_c1 = snapshot("rot-1", "orig", include_old=False)
+        cookies_c2 = snapshot("orig", "rot-2")
+        # A conflicting late change must not override a scope already rotated.
+        conflict = gh._merge_upload_cookie_changes(
+            cookies_orig, snapshot("late", "rot-2"), cookies_c1
+        )
+        self.assertEqual([item["value"] for item in json.loads(conflict)], ["rot-1", "rot-2"])
 
         token_model = Token(
             id=None,
@@ -1220,29 +1321,43 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler = _make_handler(db=self.db, flow_client=flow_client)
         handler.token_manager = tm
 
-        with patch(
-            "src.services.browser_cookie_utils.validate_flow_cookie_storage",
-            return_value=None,
-        ):
-            media_ids, hits, misses = await handler._upload_images_parallel(
-                token=token,
-                project_id="proj-cookie",
-                images=[img1, img2],
-                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
-            )
+        media_ids, hits, misses = await handler._upload_images_parallel(
+            token=token,
+            project_id="proj-cookie",
+            images=[img1, img2],
+            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+        )
 
         self.assertEqual(media_ids, ["mid-c1", "mid-c2"])
         self.assertEqual((hits, misses), (0, 2))
-        # Both rotations persisted via serialized CAS: orig -> c1, then c1 -> c2
-        self.assertEqual(persist_order, [(cookies_orig, cookies_c1), (cookies_c1, cookies_c2)])
-        self.assertEqual(token.google_cookies, cookies_c2)
+        self.assertEqual(
+            [base for base, _ in persist_order], [cookies_orig, cookies_c1]
+        )
+        self.assertEqual(
+            [(c["name"], c["value"]) for c in json.loads(token.google_cookies)],
+            [("__Secure-1PSID", "rot-1"), ("OSID", "rot-2")],
+        )
         db_token = await self.db.get_token(token_id)
-        self.assertEqual(db_token.google_cookies, cookies_c2)
+        self.assertEqual(db_token.google_cookies, token.google_cookies)
         # Parent context must NOT be clobbered with mismatched (orig, c2)
         self.assertIsNone(flow_client._flow_cookie_storage_ctx.get())
 
-        # Case B: when token.google_cookies already advanced and a task fails to persist,
-        # parent context must NOT be clobbered with mismatched (parent_orig, stale_snapshot).
+        # An independent database write must win even if the in-memory token is stale.
+        external = snapshot("external", "external")
+        await self.db.update_token(token_id, google_cookies=external)
+        flow_client._flow_cookie_storage_ctx.set(
+            (cookies_c1, snapshot("late", "orig", False))
+        )
+        await handler._persist_rotated_upload_cookies(
+            token=token,
+            original_cookies=cookies_c1,
+            batch_snapshots={token.google_cookies},
+        )
+        self.assertEqual(len(persist_order), 3)
+        self.assertIsNone(persist_order[-1][1])
+        self.assertEqual((await self.db.get_token(token_id)).google_cookies, external)
+
+        # A change on the in-memory token outside this batch must not be rebased.
         gh._UPLOADED_IMAGE_CACHE.clear()
         token_b = _make_token(62, "proj-cookie-b")
         token_b.google_cookies = cookies_orig
@@ -1269,6 +1384,41 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
             flow_client_b._flow_cookie_storage_ctx.get(), ("keep-base", "keep-val")
         )
 
+        handler_b.token_manager.persist_rotated_cookies.assert_not_awaited()
+
+    async def test_rejected_cookie_write_does_not_update_parent_context(self):
+        token = _make_token()
+        client = FlowFrontendMixin()
+        context = contextvars.ContextVar("flow_cookie_storage", default=None)
+        client._flow_cookie_storage_ctx = context
+
+        async def upload(*args, **kwargs):
+            context.set((kwargs["google_cookies"], "OSID=stale"))
+            return "asset"
+
+        client.upload_image = upload
+        handler = _make_handler(db=self.db, flow_client=client)
+        handler.token_manager.persist_rotated_cookies = AsyncMock(return_value=None)
+        await handler._upload_images_parallel(
+            token=token,
+            project_id="proj-1",
+            images=[b"new"],
+            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+        )
+        self.assertIsNone(context.get())
+        handler.token_manager.persist_rotated_cookies.assert_awaited_once()
+
+    async def test_cookie_persist_type_error_does_not_retry(self):
+        handler = _make_handler(db=self.db)
+        handler.flow_client.get_updated_flow_cookies = Mock(return_value="OSID=updated")
+        persist = AsyncMock(side_effect=TypeError("persist failed"))
+        handler.token_manager.persist_rotated_cookies = persist
+        token = _make_token()
+        await handler._persist_rotated_upload_cookies(
+            token=token, original_cookies=token.google_cookies
+        )
+        persist.assert_awaited_once_with(token, original_cookies=token.google_cookies)
+
     async def test_cold_in_request_duplicate_images_do_not_trigger_stale_cache_retry(
         self,
     ):
@@ -1278,7 +1428,7 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler = _make_handler(db=self.db)
         handler.flow_client.upload_image = AsyncMock(return_value="fresh-dup-media-id")
         handler.flow_client.generate_image = AsyncMock(
-            side_effect=RuntimeError("Flow frontend RPC rejected: code=[5], error=NOT_FOUND")
+            side_effect=RuntimeError("Flow frontend RPC rejected: code=[5], error=MEDIA_NOT_FOUND")
         )
 
         perf_trace = {}

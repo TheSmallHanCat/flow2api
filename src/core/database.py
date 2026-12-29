@@ -2006,7 +2006,8 @@ class Database:
         sha256: str,
         *,
         max_age_seconds: Optional[int] = 1800,
-    ) -> Optional[str]:
+        include_updated_at: bool = False,
+    ) -> Optional[Union[str, Tuple[str, float]]]:
         """Look up cached media_id for (token_id, project_id, sha256) if unexpired."""
         if token_id is None:
             return None
@@ -2039,7 +2040,7 @@ class Database:
             max_age_seconds
         ):
             return None
-        return media_id
+        return (media_id, updated_at) if include_updated_at else media_id
 
     async def upsert_uploaded_image_cache(
         self,

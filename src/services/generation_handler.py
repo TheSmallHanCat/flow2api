@@ -27,6 +27,7 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
+from .flow_cookies import FlowCookieJar
 from .flow_current import ImageResultError, is_content_policy_error
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
@@ -46,6 +47,38 @@ _SINGLEFLIGHT_OWNER_CANCELLED = object()
 _UPLOAD_COOKIE_PERSIST_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
+
+
+def _upload_image_digest(token, image_bytes: bytes) -> str:
+    """Scope cached assets to the account even when a token row is reassigned."""
+    digest = hashlib.sha256()
+    for field in ("email", "login_account"):
+        identity = str(getattr(token, field, None) or "").strip().casefold()
+        digest.update(identity.encode("utf-8"))
+        digest.update(b"\0")
+    digest.update(image_bytes)
+    return digest.hexdigest()
+
+
+def _merge_upload_cookie_changes(original: str, updated: str, current: str) -> str:
+    """Apply only this upload's changes to scopes untouched by earlier uploads."""
+
+    def grouped(snapshot: str) -> dict:
+        groups = {}
+        for item in json.loads(FlowCookieJar(snapshot).export_storage()):
+            key = (item["domain"], item["path"], item["name"])
+            groups.setdefault(key, []).append(item)
+        return groups
+
+    base, incoming, merged = map(grouped, (original, updated, current))
+    for key in base | incoming:
+        if incoming.get(key) != base.get(key) and merged.get(key) == base.get(key):
+            merged[key] = incoming.get(key, [])
+    return json.dumps(
+        [item for group in merged.values() for item in group],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def _get_upload_cookie_persist_lock(token_id: int) -> asyncio.Lock:
@@ -158,32 +191,31 @@ def _get_upload_concurrency() -> int:
     return 4
 
 
+def _is_non_retryable_submission_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return bool(
+        getattr(exc, "outcome_unknown", False)
+        or getattr(exc, "submission_uncertain", False)
+        or is_content_policy_error(exc)
+        or any(marker in text for marker in _STALE_MEDIA_EXCLUDE_MARKERS)
+        or _STALE_MEDIA_HTTP_EXCLUDE_RE.search(text)
+        or re.search(r"code\s*=\s*\[\s*(?:5\s*,|7\b|8\b|16\b)", text)
+    )
+
+
 def _is_stale_uploaded_media_error(exc: Exception) -> bool:
-    """Return True when generation failed because a cached uploaded media_id is missing/invalid."""
-    if exc is None:
+    """Require a missing media record or an explicitly invalid media ID."""
+    if _is_non_retryable_submission_error(exc):
         return False
-    if getattr(exc, "outcome_unknown", False) or getattr(
-        exc, "submission_uncertain", False
-    ):
-        return False
-
-    text = str(exc or "").strip().lower()
-    if not text:
-        return False
-    if any(
-        marker in text for marker in _STALE_MEDIA_EXCLUDE_MARKERS
-    ) or _STALE_MEDIA_HTTP_EXCLUDE_RE.search(text):
-        return False
-
-    if "media not found" in text:
-        return True
-    if "not_found" in text or _STALE_MEDIA_GRPC_NOT_FOUND_RE.search(text):
-        return True
-    if "invalid_argument" in text and any(
-        token in text for token in ("media", "image", "reference", "asset")
-    ):
-        return True
-    return False
+    text = str(exc).lower().replace("_", " ")
+    return bool(
+        re.search(r"\bmedia(?: id)? (?:not found|is missing)\b", text)
+        or re.search(r"\bnot found: media [\w-]+ missing\b", text)
+        or (
+            "invalid argument" in text
+            and re.search(r"\b(?:invalid media id|media id is invalid)\b", text)
+        )
+    )
 
 
 def _video_poll_attempt_budget(
@@ -2899,68 +2931,39 @@ class GenerationHandler:
         *,
         token,
         original_cookies: str,
+        batch_snapshots: Optional[set[str]] = None,
     ) -> None:
-        """Persist rotated cookies from an upload task without parallel CAS races."""
-        if not original_cookies or not hasattr(
-            self.flow_client, "get_updated_flow_cookies"
-        ):
+        token_id = getattr(token, "id", None)
+        getter = getattr(self.flow_client, "get_updated_flow_cookies", None)
+        if not token_id or not original_cookies or getter is None:
             return
         try:
-            updated_cookies = str(
-                self.flow_client.get_updated_flow_cookies(original_cookies) or ""
-            ).strip()
-        except Exception:
-            return
-        if not updated_cookies or updated_cookies == original_cookies:
-            return
-
-        tm = getattr(self, "token_manager", None)
-        if tm is None or not hasattr(tm, "persist_rotated_cookies"):
-            return
-
-        async def _persist_locked() -> None:
-            current_cookies = str(getattr(token, "google_cookies", None) or "").strip()
-            if updated_cookies == current_cookies:
+            updated = str(getter(original_cookies) or "").strip()
+            if not updated or updated == original_cookies:
                 return
-            cas_base = current_cookies or original_cookies
-            ctx_var = getattr(self.flow_client, "_flow_cookie_storage_ctx", None)
-            reanchored = False
-            prev_snapshot = None
-            if cas_base != original_cookies and ctx_var is not None:
-                try:
-                    prev_snapshot = ctx_var.get()
-                    ctx_var.set((cas_base, updated_cookies))
-                    reanchored = True
-                except Exception:
-                    reanchored = False
-            saved = None
-            try:
-                try:
-                    saved = await tm.persist_rotated_cookies(
-                        token, original_cookies=cas_base
+            async with _get_upload_cookie_persist_lock(token_id):
+                current = str(token.google_cookies or "").strip()
+                if current == updated:
+                    return
+                if current != original_cookies:
+                    # Never rebase onto a snapshot supplied outside this upload batch.
+                    if not batch_snapshots or current not in batch_snapshots:
+                        return
+                    updated = _merge_upload_cookie_changes(
+                        original_cookies, updated, current
                     )
-                except TypeError:
-                    saved = await tm.persist_rotated_cookies(token)
-            except Exception:
-                saved = None
-            finally:
-                if reanchored and ctx_var is not None:
-                    after_cookies = str(
-                        getattr(token, "google_cookies", None) or ""
-                    ).strip()
-                    if not saved and after_cookies != updated_cookies:
-                        try:
-                            ctx_var.set(prev_snapshot)
-                        except Exception:
-                            pass
-
-        token_id = getattr(token, "id", None)
-        if token_id is not None:
-            lock = _get_upload_cookie_persist_lock(int(token_id))
-            async with lock:
-                await _persist_locked()
-        else:
-            await _persist_locked()
+                    if updated == current:
+                        return
+                    self.flow_client._flow_cookie_storage_ctx.set((current, updated))
+                saved = await self.token_manager.persist_rotated_cookies(
+                    token, original_cookies=current
+                )
+                if saved and batch_snapshots is not None:
+                    batch_snapshots.add(saved)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[UPLOAD_CACHE] 保存轮换 Cookie 失败: {type(exc).__name__}"
+            )
 
     async def _upload_image_cached(
         self,
@@ -2970,6 +2973,7 @@ class GenerationHandler:
         image_bytes: bytes,
         aspect_ratio: str,
         bypass_cache: bool = False,
+        batch_snapshots: Optional[set[str]] = None,
     ) -> Tuple[str, bool]:
         """Upload one reference image with L1 LRU + L2 SQLite cache + singleflight dedup."""
         ttl_seconds = _get_upload_cache_ttl_seconds()
@@ -2977,156 +2981,96 @@ class GenerationHandler:
         normalized_project_id = str(project_id or "").strip()
         can_key = token_id is not None and bool(normalized_project_id)
         cache_enabled = can_key and ttl_seconds > 0
-        image_sha256 = hashlib.sha256(image_bytes).hexdigest() if can_key else ""
+        image_sha256 = _upload_image_digest(token, image_bytes) if can_key else ""
         cache_key: Optional[Tuple[int, str, str]] = (
             (int(token_id), normalized_project_id, image_sha256) if can_key else None
         )
         loop = asyncio.get_running_loop()
 
-        while True:
-            if not bypass_cache and cache_key is not None:
-                # 1. Check L1 LRU cache
+        future = None
+        if not bypass_cache and cache_key is not None:
+            while True:
                 if cache_enabled:
                     cached = _UPLOADED_IMAGE_CACHE.get(cache_key)
                     if cached is not None:
-                        cached_media_id, cached_at = cached
-                        if (time.time() - cached_at) <= ttl_seconds:
+                        media_id, cached_at = cached
+                        if time.time() - cached_at <= ttl_seconds:
                             _UPLOADED_IMAGE_CACHE.move_to_end(cache_key)
-                            return cached_media_id, True
-                        _UPLOADED_IMAGE_CACHE.pop(cache_key, None)
-
-                # Check singleflight before hitting L2
-                inflight = _UPLOADED_IMAGE_INFLIGHT.get(cache_key)
-                if (
-                    inflight is not None
-                    and inflight.get_loop() is loop
-                    and not inflight.done()
-                ):
-                    try:
-                        media_id = await asyncio.shield(inflight)
-                    except asyncio.CancelledError:
-                        current_task = asyncio.current_task()
-                        if current_task is not None and current_task.cancelling() > 0:
-                            raise
-                        continue
-                    if media_id is _SINGLEFLIGHT_OWNER_CANCELLED:
-                        continue
-                    return media_id, True
-
-                # 2. Check L2 SQLite cache
-                if cache_enabled:
-                    db = getattr(self, "db", None)
-                    if db is not None and hasattr(db, "get_uploaded_image_cache"):
-                        try:
-                            l2_media_id = await db.get_uploaded_image_cache(
-                                int(token_id),
-                                normalized_project_id,
-                                image_sha256,
-                                max_age_seconds=ttl_seconds,
-                            )
-                        except Exception as exc:
-                            debug_logger.log_warning(
-                                f"[UPLOAD_CACHE] 读取 L2 上传缓存失败，降级直传: {exc}"
-                            )
-                            l2_media_id = None
-                        if l2_media_id:
-                            self._cache_uploaded_image_l1(cache_key, l2_media_id)
-                            return l2_media_id, True
-
-                # Re-check L1 & singleflight after L2 await to close race window
-                if cache_enabled:
-                    cached = _UPLOADED_IMAGE_CACHE.get(cache_key)
-                    if cached is not None:
-                        cached_media_id, cached_at = cached
-                        if (time.time() - cached_at) <= ttl_seconds:
-                            _UPLOADED_IMAGE_CACHE.move_to_end(cache_key)
-                            return cached_media_id, True
-                        _UPLOADED_IMAGE_CACHE.pop(cache_key, None)
+                            return media_id, True
+                        _UPLOADED_IMAGE_CACHE.pop(cache_key)
 
                 inflight = _UPLOADED_IMAGE_INFLIGHT.get(cache_key)
-                if (
-                    inflight is not None
-                    and inflight.get_loop() is loop
-                    and not inflight.done()
-                ):
-                    try:
-                        media_id = await asyncio.shield(inflight)
-                    except asyncio.CancelledError:
-                        current_task = asyncio.current_task()
-                        if current_task is not None and current_task.cancelling() > 0:
-                            raise
-                        continue
-                    if media_id is _SINGLEFLIGHT_OWNER_CANCELLED:
-                        continue
+                if inflight is None or inflight.get_loop() is not loop:
+                    # Reserve before reading SQLite so concurrent callers share the lookup too.
+                    future = loop.create_future()
+                    _UPLOADED_IMAGE_INFLIGHT[cache_key] = future
+                    break
+                media_id = await asyncio.shield(inflight)
+                if media_id is not _SINGLEFLIGHT_OWNER_CANCELLED:
                     return media_id, True
 
-            future: Optional[asyncio.Future] = None
-            if not bypass_cache and cache_key is not None:
-                future = loop.create_future()
-                _UPLOADED_IMAGE_INFLIGHT[cache_key] = future
+        db = getattr(self, "db", None)
+        original_cookies = None
+        try:
+            if cache_enabled and not bypass_cache and hasattr(db, "get_uploaded_image_cache"):
+                try:
+                    entry = await db.get_uploaded_image_cache(
+                        *cache_key, max_age_seconds=ttl_seconds, include_updated_at=True
+                    )
+                except Exception as exc:
+                    debug_logger.log_warning(
+                        f"[UPLOAD_CACHE] 读取上传缓存失败，将重新上传: {type(exc).__name__}"
+                    )
+                else:
+                    if entry:
+                        media_id, updated_at = entry
+                        self._cache_uploaded_image_l1(cache_key, media_id, now=updated_at)
+                        future.set_result(media_id)
+                        return media_id, True
 
             original_cookies = str(getattr(token, "google_cookies", None) or "").strip()
-            try:
-                media_id = await self.flow_client.upload_image(
-                    token.at,
-                    image_bytes,
-                    aspect_ratio,
-                    project_id=project_id,
-                    token_id=token_id,
-                    google_cookies=original_cookies or None,
-                )
-                if cache_enabled and cache_key is not None and media_id:
-                    self._cache_uploaded_image_l1(cache_key, media_id)
-                    db = getattr(self, "db", None)
-                    if db is not None and hasattr(db, "upsert_uploaded_image_cache"):
-                        try:
-                            await db.upsert_uploaded_image_cache(
-                                int(token_id),
-                                normalized_project_id,
-                                image_sha256,
-                                media_id,
-                            )
-                        except Exception as exc:
-                            debug_logger.log_warning(
-                                f"[UPLOAD_CACHE] 写入 L2 上传缓存失败（已忽略）: {exc}"
-                            )
-                if (
-                    future is not None
-                    and cache_key is not None
-                    and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future
-                ):
-                    _UPLOADED_IMAGE_INFLIGHT.pop(cache_key, None)
-                if future is not None and not future.done():
-                    future.set_result(media_id)
-                return media_id, False
-            except BaseException as exc:
-                if (
-                    future is not None
-                    and cache_key is not None
-                    and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future
-                ):
-                    _UPLOADED_IMAGE_INFLIGHT.pop(cache_key, None)
-                if future is not None and not future.done():
-                    if isinstance(exc, asyncio.CancelledError):
-                        future.set_result(_SINGLEFLIGHT_OWNER_CANCELLED)
-                    else:
-                        future.set_exception(exc)
-                        future.exception()
-                raise
-            finally:
-                # Always pop inflight entry synchronously BEFORE any await so cancellation
-                # or errors during cookie persistence can never leak a singleflight key.
-                if (
-                    future is not None
-                    and cache_key is not None
-                    and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future
-                ):
-                    _UPLOADED_IMAGE_INFLIGHT.pop(cache_key, None)
-                if future is not None and not future.done():
-                    future.set_result(_SINGLEFLIGHT_OWNER_CANCELLED)
+            media_id = await self.flow_client.upload_image(
+                token.at,
+                image_bytes,
+                aspect_ratio,
+                project_id=project_id,
+                token_id=token_id,
+                google_cookies=original_cookies or None,
+            )
+            if cache_enabled and cache_key is not None and media_id:
+                self._cache_uploaded_image_l1(cache_key, media_id)
+                if hasattr(db, "upsert_uploaded_image_cache"):
+                    try:
+                        await db.upsert_uploaded_image_cache(
+                            int(token_id),
+                            normalized_project_id,
+                            image_sha256,
+                            media_id,
+                        )
+                    except Exception as exc:
+                        debug_logger.log_warning(
+                            f"[UPLOAD_CACHE] 写入上传缓存失败: {type(exc).__name__}"
+                        )
+            if future is not None:
+                future.set_result(media_id)
+            return media_id, False
+        except asyncio.CancelledError:
+            if future is not None:
+                future.set_result(_SINGLEFLIGHT_OWNER_CANCELLED)
+            raise
+        except Exception as exc:
+            if future is not None:
+                future.set_exception(exc)
+                future.exception()  # There may be no other caller awaiting this upload.
+            raise
+        finally:
+            if future is not None and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future:
+                _UPLOADED_IMAGE_INFLIGHT.pop(cache_key)
+            if original_cookies:
                 await self._persist_rotated_upload_cookies(
                     token=token,
                     original_cookies=original_cookies,
+                    batch_snapshots=batch_snapshots,
                 )
 
     async def _upload_images_parallel(
@@ -3156,119 +3100,53 @@ class GenerationHandler:
         )
         semaphore = asyncio.Semaphore(concurrency)
 
-        unique_tasks: Dict[str, asyncio.Task] = {}
-        rotated_cookie_snapshots: List[Tuple[str, str]] = []
-        parent_original_cookies = str(
-            getattr(token, "google_cookies", None) or ""
-        ).strip()
+        batch_snapshots = set()
 
         async def _upload_unique(image_bytes: bytes) -> Tuple[str, bool]:
             async with semaphore:
-                task_orig_cookies = str(
-                    getattr(token, "google_cookies", None) or ""
-                ).strip()
-                try:
-                    return await self._upload_image_cached(
-                        token=token,
-                        project_id=project_id,
-                        image_bytes=image_bytes,
-                        aspect_ratio=aspect_ratio,
-                        bypass_cache=bypass_cache,
-                    )
-                finally:
-                    if task_orig_cookies and hasattr(
-                        self.flow_client, "get_updated_flow_cookies"
-                    ):
-                        try:
-                            task_updated = str(
-                                self.flow_client.get_updated_flow_cookies(
-                                    task_orig_cookies
-                                )
-                                or ""
-                            ).strip()
-                        except Exception:
-                            task_updated = ""
-                        if task_updated and task_updated != task_orig_cookies:
-                            rotated_cookie_snapshots.append(
-                                (task_orig_cookies, task_updated)
-                            )
+                return await self._upload_image_cached(
+                    token=token,
+                    project_id=project_id,
+                    image_bytes=image_bytes,
+                    aspect_ratio=aspect_ratio,
+                    bypass_cache=bypass_cache,
+                    batch_snapshots=batch_snapshots,
+                )
 
-        ordered_hashes: List[str] = []
-        is_duplicate_slot: List[bool] = []
-        for image_bytes in images:
-            digest = hashlib.sha256(image_bytes).hexdigest()
-            ordered_hashes.append(digest)
-            if digest in unique_tasks:
-                is_duplicate_slot.append(True)
-            else:
-                is_duplicate_slot.append(False)
-                unique_tasks[digest] = asyncio.create_task(_upload_unique(image_bytes))
+        unique_tasks = {
+            image: asyncio.create_task(_upload_unique(image))
+            for image in dict.fromkeys(images)
+        }
 
+        # Each task persists its own changes. Never promote a rejected snapshot
+        # from a child into the caller's request context.
         tasks = list(unique_tasks.values())
         try:
-            try:
-                unique_results = await asyncio.gather(*tasks)
-            except BaseException:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-        finally:
-            if rotated_cookie_snapshots:
-                try:
-                    ctx_var = getattr(self.flow_client, "_flow_cookie_storage_ctx", None)
-                    if ctx_var is not None:
-                        current_token_cookies = str(
-                            getattr(token, "google_cookies", None) or ""
-                        ).strip()
-                        last_orig, last_updated = rotated_cookie_snapshots[-1]
-                        if (
-                            last_updated
-                            and current_token_cookies
-                            and current_token_cookies != last_updated
-                            and last_orig == current_token_cookies
-                        ):
-                            ctx_var.set((current_token_cookies, last_updated))
-                        elif (
-                            last_updated
-                            and not current_token_cookies
-                            and not parent_original_cookies
-                            and last_orig
-                            and last_orig != last_updated
-                        ):
-                            ctx_var.set((last_orig, last_updated))
-                except Exception:
-                    pass
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
-        hash_to_result = dict(zip(unique_tasks.keys(), unique_results))
-
-        ordered_media_ids: List[str] = []
-        cache_hits = 0
-        cache_misses = 0
-        in_request_dedup_hits = 0
-        for digest, is_dup in zip(ordered_hashes, is_duplicate_slot):
-            media_id, cache_hit = hash_to_result[digest]
-            ordered_media_ids.append(media_id)
-            if is_dup:
-                in_request_dedup_hits += 1
-            elif cache_hit:
-                cache_hits += 1
-            else:
-                cache_misses += 1
+        by_image = dict(zip(unique_tasks, results))
+        media_ids = [by_image[image][0] for image in images]
+        cache_hits = sum(hit for _, hit in results)
+        cache_misses = len(results) - cache_hits
         if stats is not None:
             stats["cache_hits"] = cache_hits
             stats["cache_misses"] = cache_misses
-            stats["in_request_dedup_hits"] = in_request_dedup_hits
-        return ordered_media_ids, cache_hits, cache_misses
+            stats["in_request_dedup_hits"] = len(images) - len(results)
+        return media_ids, cache_hits, cache_misses
 
     async def _invalidate_uploaded_images(
         self,
-        token_id: Optional[int],
+        token,
         project_id: str,
         images: List[bytes],
     ) -> None:
         """Evict cached L1 and L2 entries for the given images on (token_id, project_id)."""
+        token_id = getattr(token, "id", None)
         if token_id is None or not project_id or not images:
             return
         normalized_token_id = int(token_id)
@@ -3277,7 +3155,7 @@ class GenerationHandler:
             return
 
         image_sha256s = list(
-            dict.fromkeys(hashlib.sha256(img).hexdigest() for img in images)
+            dict.fromkeys(_upload_image_digest(token, img) for img in images)
         )
         for image_sha256 in image_sha256s:
             _UPLOADED_IMAGE_CACHE.pop(
@@ -3294,7 +3172,7 @@ class GenerationHandler:
                 )
             except Exception as exc:
                 debug_logger.log_warning(
-                    f"[UPLOAD_CACHE] 清理 L2 上传缓存失败（已忽略）: {exc}"
+                    f"[UPLOAD_CACHE] 清理上传缓存失败: {type(exc).__name__}"
                 )
 
     async def _handle_image_generation(
@@ -3452,8 +3330,6 @@ class GenerationHandler:
             native_2k_used = False
             async def _invoke_generate_image(
                 current_image_inputs: List[Dict[str, str]],
-                *,
-                allow_stale_fast_fail: bool = False,
             ):
                 nonlocal native_2k_used, upsample_resolution
                 if use_native_2k:
@@ -3477,13 +3353,10 @@ class GenerationHandler:
                         return res
                     except Exception as native_err:
                         if (
-                            is_content_policy_error(native_err)
-                            or getattr(native_err, "outcome_unknown", False)
-                            or getattr(native_err, "submission_uncertain", False)
-                        ):
-                            raise
-                        if allow_stale_fast_fail and _is_stale_uploaded_media_error(
-                            native_err
+                            _is_non_retryable_submission_error(native_err)
+                            or "not found" in str(native_err).lower().replace("_", " ")
+                            or _STALE_MEDIA_GRPC_NOT_FOUND_RE.search(str(native_err).lower())
+                            or _is_stale_uploaded_media_error(native_err)
                         ):
                             raise
                         debug_logger.log_warning(
@@ -3522,10 +3395,7 @@ class GenerationHandler:
                     result,
                     generation_session_id,
                     upstream_trace,
-                ) = await _invoke_generate_image(
-                    image_inputs,
-                    allow_stale_fast_fail=bool(images and upload_cache_hits > 0),
-                )
+                ) = await _invoke_generate_image(image_inputs)
             except Exception as gen_err:
                 if (
                     images
@@ -3533,10 +3403,10 @@ class GenerationHandler:
                     and _is_stale_uploaded_media_error(gen_err)
                 ):
                     debug_logger.log_warning(
-                        f"[UPLOAD_CACHE] 生图返回疑似过期参考图错误，清理缓存并重新上传一次: {gen_err}"
+                        "[UPLOAD_CACHE] 参考图已失效，清理缓存并重新上传一次"
                     )
                     await self._invalidate_uploaded_images(
-                        token.id, project_id, images
+                        token, project_id, images
                     )
                     reupload_started_at = time.time()
                     fresh_media_ids, _, fresh_misses = (
@@ -3563,10 +3433,7 @@ class GenerationHandler:
                         result,
                         generation_session_id,
                         upstream_trace,
-                    ) = await _invoke_generate_image(
-                        image_inputs,
-                        allow_stale_fast_fail=False,
-                    )
+                    ) = await _invoke_generate_image(image_inputs)
                 else:
                     raise
             if image_trace is not None:
@@ -4545,10 +4412,10 @@ class GenerationHandler:
                         and _is_stale_uploaded_media_error(video_err)
                     ):
                         debug_logger.log_warning(
-                            f"[UPLOAD_CACHE] 视频提交返回疑似过期参考图错误，清理缓存并重新上传一次: {video_err}"
+                            "[UPLOAD_CACHE] 视频参考图已失效，清理缓存并重新上传一次"
                         )
                         await self._invalidate_uploaded_images(
-                            token.id, project_id, uploaded_video_images
+                            token, project_id, uploaded_video_images
                         )
                         await _prepare_video_uploads(bypass_cache=True)
                         result = await _submit_video_with_images()
