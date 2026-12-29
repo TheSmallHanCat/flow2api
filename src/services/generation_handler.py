@@ -2409,18 +2409,18 @@ class GenerationHandler:
                 return
 
             selected_token_id = token.id
-            is_quota_probe = bool(probe_lease.get("lease_token"))
+            probe_lease_token = probe_lease.get("lease_token")
             debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
             pending_token_state["active"] = True
-            await self._update_request_log_progress(
-                request_log_state,
-                token_id=token.id,
-                status_text="token_selected",
-                progress=8,
-                response_extra={"token_email": token.email},
-            )
-
             try:
+                await self._update_request_log_progress(
+                    request_log_state,
+                    token_id=token.id,
+                    status_text="token_selected",
+                    progress=8,
+                    response_extra={"token_email": token.email},
+                )
+
                 # 3. 确保AT有效
                 debug_logger.log_info(f"[GENERATION] 检查Token AT有效性...")
                 if stream:
@@ -2526,7 +2526,7 @@ class GenerationHandler:
                         thinking_level=thinking_level,
                         segment_edits=segment_edits,
                         image_count=image_count,
-                        is_quota_probe=is_quota_probe,
+                        probe_lease_token=probe_lease_token,
                     ):
                         yield chunk
                 elif generation_type == "svg":
@@ -2581,7 +2581,7 @@ class GenerationHandler:
                         pending_token_state=pending_token_state,
                         video_media_id=video_media_id,
                         source_videos=source_videos,
-                        is_quota_probe=is_quota_probe,
+                        probe_lease_token=probe_lease_token,
                     ):
                         yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
@@ -2649,9 +2649,12 @@ class GenerationHandler:
                 # 重置错误计数 (请求成功时清空连续错误计数)
                 await self.token_manager.record_success(token.id)
                 success_scope = "video" if is_video else "image"
-                if hasattr(self.load_balancer, "clear_token_quota_exhausted"):
-                    self.load_balancer.clear_token_quota_exhausted(
-                        token.id, success_scope, model=model
+                if hasattr(self.load_balancer, "clear_cooldown_after_success"):
+                    self.load_balancer.clear_cooldown_after_success(
+                        token.id,
+                        success_scope,
+                        model=model,
+                        lease_token=probe_lease_token,
                     )
                 elif hasattr(self.load_balancer, "clear_quota_cooldown"):
                     self.load_balancer.clear_quota_cooldown(token.id, success_scope)
@@ -2792,6 +2795,11 @@ class GenerationHandler:
                     )
                     if (
                         required_token_id is None
+                        and not (
+                            is_quota_error
+                            and extend_origin
+                            and extend_origin[0] == token.id
+                        )
                         and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
                         and risk_failures < MAX_RISK_FAILOVER_ATTEMPTS
                     ):
@@ -2855,7 +2863,7 @@ class GenerationHandler:
                     except Exception:
                         pass
                 if (
-                    probe_lease.get("lease_token") is not None
+                    probe_lease_token is not None
                     and self.load_balancer
                     and hasattr(self.load_balancer, "release_quota_probe")
                 ):
@@ -2863,12 +2871,12 @@ class GenerationHandler:
                         selected_token_id,
                         scope="video" if generation_type == "video" else "image",
                         model=model,
-                        lease_token=probe_lease.get("lease_token"),
+                        lease_token=probe_lease_token,
                         qkeys=probe_lease.get("qkeys"),
                     )
-                if pending_token_state.get("active") and token and self.load_balancer:
+                if pending_token_state.get("active") and self.load_balancer:
                     await self.load_balancer.release_pending(
-                        token.id,
+                        selected_token_id,
                         for_image_generation=(generation_type != "video"),
                         for_video_generation=(generation_type == "video"),
                     )
@@ -2902,11 +2910,9 @@ class GenerationHandler:
         scope: str,
         *,
         model: Optional[str] = None,
-        is_quota_probe: bool = False,
+        probe_lease_token: Optional[object] = None,
     ) -> None:
         """参考图/视频上传前快速检查：若该账号已进入配额冷却，跳过昂贵上传并立即触发换号。"""
-        if is_quota_probe:
-            return
         lb = getattr(self, "load_balancer", None)
         if lb is None or not hasattr(lb, "is_token_quota_exhausted"):
             return
@@ -2917,6 +2923,7 @@ class GenerationHandler:
                 scope,
                 model=model,
                 credits=credits,
+                lease_token=probe_lease_token,
             )
             if isinstance(active_keys, (list, tuple, set)):
                 if not active_keys:
@@ -3309,7 +3316,7 @@ class GenerationHandler:
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
         image_count: Optional[int] = None,
-        is_quota_probe: bool = False,
+        probe_lease_token: Optional[object] = None,
     ) -> AsyncGenerator:
         """处理图片生成 (同步返回)"""
 
@@ -3376,7 +3383,7 @@ class GenerationHandler:
                         )
                         or model_config.get("model_name")
                     ),
-                    is_quota_probe=is_quota_probe,
+                    probe_lease_token=probe_lease_token,
                 )
                 if stream:
                     yield self._create_stream_chunk(
@@ -4201,7 +4208,7 @@ class GenerationHandler:
         pending_token_state: Optional[Dict[str, bool]] = None,
         video_media_id: Optional[str] = None,
         source_videos: Optional[List[bytes]] = None,
-        is_quota_probe: bool = False,
+        probe_lease_token: Optional[object] = None,
     ) -> AsyncGenerator:
         """处理视频生成 (异步轮询)"""
 
@@ -4334,7 +4341,7 @@ class GenerationHandler:
                         )
                         or model_config.get("model_key")
                     ),
-                    is_quota_probe=is_quota_probe,
+                    probe_lease_token=probe_lease_token,
                 )
 
             # Omni video edit: 先上传源视频，参考图随后按 Omni 参考图流程上传
@@ -4633,20 +4640,6 @@ class GenerationHandler:
                         getattr(token, "id", None),
                         project_id,
                     )
-                await self.token_manager.record_usage(token.id, is_video=True)
-                await self.token_manager.record_success(token.id)
-                if getattr(self, "load_balancer", None):
-                    video_model = (
-                        perf_trace.get("model")
-                        if isinstance(perf_trace, dict)
-                        else None
-                    ) or model_config.get("model_key")
-                    if hasattr(self.load_balancer, "clear_token_quota_exhausted"):
-                        self.load_balancer.clear_token_quota_exhausted(
-                            token.id, "video", model=video_model
-                        )
-                    elif hasattr(self.load_balancer, "clear_quota_cooldown"):
-                        self.load_balancer.clear_quota_cooldown(token.id, "video")
                 if self.proxy_manager and hasattr(
                     self.proxy_manager,
                     "record_attempt_success",
@@ -4657,46 +4650,12 @@ class GenerationHandler:
                         str(fingerprint.get("proxy_url") or "").strip(),
                     )
 
-                duration = time.time() - submit_started_at
                 response_state["url"] = direct_video_url
                 response_state["generated_assets"] = {
                     "type": "video",
                     "final_video_url": direct_video_url,
                     "delivery_mode": "frontend_direct_media",
                 }
-                await self._update_request_log_progress(
-                    request_log_state,
-                    token_id=token.id,
-                    status_text="completed",
-                    progress=100,
-                )
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-                await self._log_request(
-                    token.id,
-                    "generate_video",
-                    {
-                        "model": model_key,
-                        "prompt": prompt_for_log,
-                        "delivery_mode": "frontend_direct_media",
-                    },
-                    {
-                        "status": "success",
-                        "model": model_key,
-                        "prompt": prompt_for_log,
-                        "url": direct_video_url,
-                        "performance": {
-                            "status": "success",
-                            "total_ms": int(duration * 1000),
-                        },
-                    },
-                    200,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="completed",
-                    progress=100,
-                )
                 self._mark_generation_succeeded(generation_result)
                 if stream:
                     yield self._create_stream_chunk(

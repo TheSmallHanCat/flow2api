@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 import unittest
@@ -487,6 +488,9 @@ class PreUploadCooldownSkipTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(uploaded_for_tokens, [2])
         self.assertIn("http://vid-ok", chunks[-1])
+        token_manager.record_usage.assert_awaited_once_with(2, is_video=True)
+        token_manager.record_success.assert_awaited_once_with(2)
+        handler._log_request.assert_awaited_once()
         token_manager.record_error.assert_not_awaited()
 
     async def test_active_quota_probe_is_allowed_to_upload_reference_images(self):
@@ -689,6 +693,150 @@ class VideoModelBucketSeparationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProbeLeaseOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    def _due_probe(self, lb, model="nano-banana-3"):
+        key = lb._quota_scope_key(1, "image", model)
+        lb.mark_token_quota_exhausted(1, "image", model=model)
+        lb._quota_last_probe[key] -= QUOTA_PROBE_INTERVAL_SECONDS + 5
+        return key
+
+    async def test_success_only_clears_still_owned_bucket(self):
+        lb, _ = _make_load_balancer([_make_token(1)])
+        model = "nano-banana-3"
+        model_key = self._due_probe(lb)
+        account_key = self._due_probe(lb, None)
+        lease = {}
+        await lb.select_token(
+            for_image_generation=True,
+            model=model,
+            skip_quota_exhausted=True,
+            allow_quota_probe=True,
+            probe_lease_out=lease,
+        )
+        lb.mark_quota_cooldown(1, "image")
+        lb.clear_cooldown_after_success(
+            1, "image", model=model, lease_token=lease["lease_token"]
+        )
+        self.assertEqual(lb._quota_exhausted, {account_key})
+        self.assertNotIn(model_key, lb._quota_cooldown)
+        self.assertFalse(lb._quota_probe_inflight)
+
+    async def test_late_success_preserves_replacement_probe_and_new_account_limit(self):
+        for probing in (False, True):
+            with self.subTest(probing=probing):
+                handler, lb, manager = _make_handler([_make_token(1)])
+                model = "nano-banana-3"
+                if probing:
+                    self._due_probe(lb)
+                replacement = {}
+
+                async def replace_limits(*args, **kwargs):
+                    self._due_probe(lb)
+                    await lb.select_token(
+                        for_image_generation=True,
+                        model=model,
+                        skip_quota_exhausted=True,
+                        allow_quota_probe=True,
+                        probe_lease_out=replacement,
+                    )
+                    lb.mark_quota_cooldown(1, "image")
+                    lb.mark_risk_cooldown(1, "image")
+
+                manager.record_success.side_effect = replace_limits
+
+                async def image(*args, generation_result, **kwargs):
+                    handler._mark_generation_succeeded(generation_result)
+                    yield "ok"
+
+                handler._handle_image_generation = image
+                chunks = [
+                    c async for c in handler.handle_generation(model, "a", stream=False)
+                ]
+                self.assertEqual(chunks, ["ok"])
+                self.assertEqual(
+                    len(lb.get_token_quota_exhausted_keys(1, "image", model=model)), 2
+                )
+                self.assertTrue(
+                    lb.is_quota_probe_active(
+                        1, "image", model=model, lease_token=replacement["lease_token"]
+                    )
+                )
+                self.assertNotIn((1, "image"), lb._risk_streak)
+
+    async def test_probe_cannot_upload_after_account_quota_changes(self):
+        handler, lb, manager = _make_handler([_make_token(1)])
+        self._due_probe(lb)
+
+        async def mark_account_limit(token_id):
+            lb.mark_quota_cooldown(token_id, "image")
+            return "project-1"
+
+        manager.ensure_project_exists.side_effect = mark_account_limit
+        chunks = [
+            c
+            async for c in handler.handle_generation(
+                "nano-banana-3", "a", images=[b"ref"], stream=False
+            )
+        ]
+        handler.flow_client.upload_image.assert_not_awaited()
+        self.assertIn("error", json.loads(chunks[-1]))
+        self.assertFalse(lb._quota_probe_inflight)
+
+    async def test_cancel_at_selection_releases_pending_and_probe(self):
+        handler, lb, _ = _make_handler([_make_token(1)])
+        self._due_probe(lb)
+        handler._update_request_log_progress.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            async for _ in handler.handle_generation(
+                "nano-banana-3", "a", stream=False
+            ):
+                self.fail("Unexpected response after cancellation")
+        self.assertEqual(
+            handler._update_request_log_progress.call_args.kwargs["status_text"],
+            "token_selected",
+        )
+        self.assertFalse(lb._image_pending)
+        self.assertFalse(lb._quota_probe_inflight)
+
+    async def test_refresh_failure_releases_pending_and_probe(self):
+        token = _make_token(1)
+        handler, lb, manager = _make_handler([token])
+        self._due_probe(lb)
+        manager.ensure_valid_token.side_effect = [token, None]
+        chunks = [
+            c
+            async for c in handler.handle_generation("nano-banana-3", "a", stream=False)
+        ]
+        self.assertEqual(json.loads(chunks[-1])["error"]["status_code"], 503)
+        self.assertFalse(lb._image_pending)
+        self.assertFalse(lb._quota_probe_inflight)
+
+    async def test_extend_quota_never_redirects_to_another_account(self):
+        model = "omni-1.2-flash-extend"
+        for cooled in (True, False):
+            with self.subTest(cooled=cooled):
+                handler, lb, _ = _make_handler([_make_token(1), _make_token(2)])
+                handler._get_video_media_origin = AsyncMock(
+                    return_value=(1, "original")
+                )
+                if cooled:
+                    lb.mark_token_quota_exhausted(1, "video", model=model)
+                submit = AsyncMock(side_effect=RuntimeError(PER_MODEL_QUOTA_ERROR))
+                handler.flow_client.generate_video_extend = submit
+                chunks = [
+                    c
+                    async for c in handler.handle_generation(
+                        model, "a", stream=False, video_media_id="media"
+                    )
+                ]
+                self.assertIn("error", json.loads(chunks[-1]))
+                self.assertEqual(
+                    [
+                        (c.kwargs["token_id"], c.kwargs["project_id"])
+                        for c in submit.await_args_list
+                    ],
+                    [] if cooled else [(1, "original")],
+                )
+
     async def test_concurrent_request_cannot_piggyback_or_release_another_probe_lease(
         self,
     ):

@@ -275,11 +275,13 @@ class LoadBalancer:
         *,
         model: Optional[str] = None,
         credits: Optional[int] = None,
+        lease_token: Optional[object] = None,
     ) -> list[tuple[int, str]]:
-        """返回 token_id 在 (scope, model) 上当前生效的配额耗尽冷却 key 列表。"""
-        return self._get_active_quota_exhausted_keys(
+        """返回当前生效的限额，排除本次探测仍持有租约的桶。"""
+        keys = self._get_active_quota_exhausted_keys(
             token_id, scope, credits=credits, model=model
         )
+        return [key for key in keys if not self._owns_probe(key, lease_token)]
 
     def is_token_quota_exhausted(
         self,
@@ -332,6 +334,23 @@ class LoadBalancer:
                 if _matches(key):
                     state.pop(key, None)
         return cleared_quota
+
+    def clear_cooldown_after_success(
+        self, token_id: int, scope: str, *, model: str, lease_token: Optional[object]
+    ) -> None:
+        """成功重置风控，配额仅清除本次探测仍持有的桶。"""
+        self._risk_streak.pop((token_id, scope), None)
+        for key in self._matching_cooldown_keys(token_id, scope, model):
+            if key not in self._quota_exhausted:
+                self._quota_cooldown.pop(key, None)
+            elif self._owns_probe(key, lease_token):
+                self._expire_key(key)
+
+    def _owns_probe(self, key: tuple[int, str], lease_token: Optional[object]) -> bool:
+        if lease_token is None:
+            return False
+        lease = self._get_probe_lease(key)
+        return lease is not None and lease[0] == lease_token
 
     def _get_probe_lease(
         self, key: tuple[int, str], now: Optional[float] = None
@@ -759,6 +778,15 @@ class LoadBalancer:
 
         quota_probe_mode = False
         if skip_quota_exhausted:
+            # 续写来源账号进入配额冷却时，只允许该账号按既有间隔探测。
+            if preferred_token_id is not None:
+                for item in available_tokens:
+                    if (
+                        item["token"].id == preferred_token_id
+                        and item["quota_exhausted"]
+                    ):
+                        available_tokens = [item]
+                        break
             non_exhausted = [
                 item for item in available_tokens if not item["quota_exhausted"]
             ]
