@@ -1735,9 +1735,10 @@ class TokenBrowser:
                     has_shared_browser = False
 
             if has_shared_browser and self._shared_proxy_url != expected_proxy_url:
-                # If the proxy configuration changed, recycle the slot before reusing it.
+                # If the proxy configuration changed, recycle the slot and rotate
+                # the browser fingerprint profile so accounts/proxies never share one.
                 await self._recycle_browser_locked(
-                    reason="proxy_changed", rotate_profile=False
+                    reason="proxy_changed", rotate_profile=True
                 )
                 has_shared_browser = False
 
@@ -1749,7 +1750,7 @@ class TokenBrowser:
                 if token_changed:
                     await self._recycle_browser_locked(
                         reason=f"token_binding_changed:{current_bound_token}->{expected_token_key}",
-                        rotate_profile=False,
+                        rotate_profile=True,
                     )
                     has_shared_browser = False
 
