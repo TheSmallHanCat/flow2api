@@ -4406,8 +4406,11 @@ class GenerationHandler:
                 try:
                     result = await _submit_video_with_images()
                 except Exception as video_err:
+                    # An edit may report the source video itself as missing.
+                    # Re-uploading the reference images cannot repair that error.
                     if (
-                        uploaded_video_images
+                        source_video is None
+                        and uploaded_video_images
                         and video_upload_cache_hits > 0
                         and _is_stale_uploaded_media_error(video_err)
                     ):

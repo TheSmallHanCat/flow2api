@@ -1004,6 +1004,35 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler.flow_client.upload_image.assert_not_awaited()
         self.assertIn(key, gh._UPLOADED_IMAGE_CACHE)
 
+    async def test_missing_source_video_does_not_invalidate_reference_image(self):
+        handler = _make_handler(db=self.db)
+        token = _make_token()
+        image = b"edit-reference"
+        key = (token.id, "proj-1", gh._upload_image_digest(token, image))
+        GenerationHandler._cache_uploaded_image_l1(key, "cached-id")
+        handler.flow_client.upload_video = AsyncMock(
+            return_value={"mediaId": "source", "durationSeconds": 5.0}
+        )
+        submit = AsyncMock(side_effect=RuntimeError("Source video media not found"))
+        handler.flow_client.generate_video_edit = submit
+        with self.assertRaisesRegex(RuntimeError, "Source video media not found"):
+            async for _ in handler._handle_video_generation(
+                token=token,
+                project_id="proj-1",
+                model_config={
+                    "type": "video", "video_type": "omni",
+                    "model_key": "macaron_cookie_t2v_8s",
+                    "aspect_ratio": "VIDEO_ASPECT_RATIO_LANDSCAPE",
+                    "min_images": 0, "max_images": 3,
+                },
+                prompt="edit", images=[image], source_videos=[b"clip"],
+                stream=False, request_log_state={},
+            ):
+                pass
+        submit.assert_awaited_once()
+        handler.flow_client.upload_image.assert_not_awaited()
+        self.assertIn(key, gh._UPLOADED_IMAGE_CACHE)
+
     async def test_multi_image_video_uploads_parallel_order_and_cache(self):
         token = _make_token(41, "proj-vid")
         frame_start = b"video-frame-start"
