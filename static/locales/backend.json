@@ -1,5 +1,9 @@
 {
   "zh-CN": {
+    "无法查询图片来源": "无法查询图片来源",
+    "图片来源项目不可用": "图片来源项目不可用",
+    "图片来源与项目归属不匹配": "图片来源与项目归属不匹配",
+    "图片来源账号不可用": "图片来源账号不可用",
     "源视频的 Base64 编码无效。": "源视频的 Base64 编码无效。",
     "源视频不能为空。": "源视频不能为空。",
     "仅 Omni 模型支持源视频。": "仅 Omni 模型支持源视频。",
@@ -208,6 +212,10 @@
     "Failed to add token: {error}": "添加 Token 失败: {error}"
   },
   "en": {
+    "无法查询图片来源": "Unable to look up the image origin.",
+    "图片来源项目不可用": "The source project for this image is unavailable.",
+    "图片来源与项目归属不匹配": "The image and its source project belong to different accounts.",
+    "图片来源账号不可用": "The source account for this image is unavailable.",
     "源视频的 Base64 编码无效。": "Invalid Base64 video data",
     "源视频不能为空。": "Source video cannot be empty",
     "仅 Omni 模型支持源视频。": "Only Omni models accept a source video.",

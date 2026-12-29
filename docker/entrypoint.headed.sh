@@ -4,6 +4,7 @@ set -eu
 DISPLAY_VALUE="${DISPLAY:-:99}"
 XVFB_SCREEN_VALUE="${XVFB_SCREEN:-1440x900x24}"
 export DISPLAY="${DISPLAY_VALUE}"
+export XVFB_SCREEN="${XVFB_SCREEN_VALUE}"
 
 resolve_browser_path() {
 python - <<'PY'
@@ -43,7 +44,17 @@ if [ "${ALLOW_DOCKER_HEADED_CAPTCHA:-true}" = "true" ] || [ "${ALLOW_DOCKER_HEAD
     fi
 
     echo "[entrypoint] starting Fluxbox on DISPLAY=${DISPLAY}"
-    fluxbox >/tmp/fluxbox.log 2>&1 &
+    fluxbox_dir="${HOME:-/root}/.fluxbox"
+    mkdir -p "${fluxbox_dir}"
+    if [ ! -f "${fluxbox_dir}/overlay" ] || ! grep -q '^background:' "${fluxbox_dir}/overlay" 2>/dev/null; then
+        printf '\nbackground: none\n' >> "${fluxbox_dir}/overlay"
+    fi
+    if [ ! -f "${fluxbox_dir}/init" ] || ! grep -q '^session\.styleOverlay:' "${fluxbox_dir}/init" 2>/dev/null; then
+        printf '\nsession.styleOverlay: %s/overlay\n' "${fluxbox_dir}" >> "${fluxbox_dir}/init"
+    fi
+    # Prevent fbsetbg from spawning a blocking xmessage dialog over Xvfb when no
+    # wallpaper setter (Esetroot/feh/etc.) is installed in headless/container images.
+    wpsetters=true fluxbox >/tmp/fluxbox.log 2>&1 &
 fi
 
 echo "[entrypoint] starting flow2api (headed browser mode)"

@@ -5,10 +5,11 @@ import aiosqlite
 import json
 import os
 import sqlite3
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Iterable, Union
 from pathlib import Path
 from .account_tiers import (
     PAYGATE_TIER_TIER1P5,
@@ -37,6 +38,26 @@ from .models import (
 _UNSET = object()
 
 
+def _evict_uploaded_image_l1_cache(
+    *,
+    token_id: Optional[int] = None,
+    project_id: Optional[str] = None,
+) -> None:
+    """Keep the process-local L1 uploaded-image cache aligned with L2 deletions."""
+    root_pkg = (__package__ or "src.core").rpartition(".")[0] or "src"
+    gh_mod = sys.modules.get(f"{root_pkg}.services.generation_handler")
+    if gh_mod is None:
+        return
+    if token_id is not None:
+        evict_token = getattr(gh_mod, "evict_uploaded_image_cache_for_token", None)
+        if callable(evict_token):
+            evict_token(token_id)
+    if project_id is not None:
+        evict_project = getattr(gh_mod, "evict_uploaded_image_cache_for_project", None)
+        if callable(evict_project):
+            evict_project(project_id)
+
+
 class Database:
     """SQLite database manager"""
 
@@ -49,7 +70,7 @@ class Database:
             db_path = str(data_dir / "flow.db")
         self.db_path = db_path
         self._pool_enabled = (not explicit_db_path) if pool_connections is None else bool(pool_connections)
-        self._write_lock = asyncio.Lock()
+        self._write_lock: Optional[asyncio.Lock] = None
         self._connect_timeout = 30
         self._busy_timeout_ms = 30000
         self._pool_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -58,7 +79,7 @@ class Database:
         self._read_pool: Optional[asyncio.Queue] = None
         self._read_pool_size = 4
         self._pool_init_lock: Optional[asyncio.Lock] = None
-        self._pool_init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def db_exists(self) -> bool:
         """Check if database file exists"""
@@ -90,11 +111,14 @@ class Database:
             await db.execute("PRAGMA mmap_size = 134217728")
 
     async def _open_configured_connection(self, *, enable_wal: bool = False) -> aiosqlite.Connection:
-        db = await aiosqlite.connect(self.db_path, timeout=self._connect_timeout)
+        conn = aiosqlite.connect(self.db_path, timeout=self._connect_timeout)
+        # aiosqlite 0.20 starts its worker on first await.
+        conn.daemon = True
+        db = await conn
         try:
             await self._configure_connection(db, enable_wal=enable_wal)
             return db
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             try:
                 await db.close()
             except Exception:
@@ -110,24 +134,21 @@ class Database:
         except Exception:
             pass
 
-    async def _reset_pool_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        old_loop = self._pool_loop
-        old_write = self._write_conn
-        old_queue = self._read_pool
+    async def _close_pool_connections(self) -> None:
+        writer, readers = self._write_conn, self._read_pool
         self._write_conn = None
-        self._read_pool = asyncio.Queue(maxsize=self._read_pool_size)
-        self._pool_loop = loop
-        self._pool_db_stat = self._current_file_stat()
+        self._read_pool = None
+        self._pool_db_stat = None
+        # aiosqlite uses the calling loop for close(), even after a loop change.
+        await self._close_conn_quietly(writer)
+        while readers is not None and not readers.empty():
+            await self._close_conn_quietly(readers.get_nowait())
 
-        # Only await closing if the cached connections belong to this still-open loop.
-        if old_loop is loop:
-            await self._close_conn_quietly(old_write)
-            if old_queue is not None:
-                while not old_queue.empty():
-                    try:
-                        await self._close_conn_quietly(old_queue.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
+    async def _reset_pool_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._pool_loop = loop
+        await self._close_pool_connections()
+        self._read_pool = asyncio.Queue(maxsize=self._read_pool_size)
+        self._pool_db_stat = self._current_file_stat()
 
     def _needs_pool_reset(
         self,
@@ -149,6 +170,14 @@ class Database:
             )
         )
 
+    def _bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        if self._owner_loop is not loop:
+            if self._has_foreign_owner(loop):
+                raise RuntimeError("The database pool belongs to another event loop")
+            self._owner_loop = loop
+            self._pool_init_lock = asyncio.Lock()
+            self._write_lock = asyncio.Lock()
+
     async def _ensure_pool_ready(self) -> None:
         loop = asyncio.get_running_loop()
         current_stat = self._current_file_stat()
@@ -157,9 +186,7 @@ class Database:
                 self._pool_db_stat = current_stat
             return
 
-        if self._pool_init_lock is None or self._pool_init_lock_loop is not loop:
-            self._pool_init_lock = asyncio.Lock()
-            self._pool_init_lock_loop = loop
+        self._bind_loop(loop)
         async with self._pool_init_lock:
             current_stat = self._current_file_stat()
             if self._needs_pool_reset(loop, current_stat):
@@ -169,23 +196,14 @@ class Database:
 
     async def close(self) -> None:
         """Close all pooled SQLite connections."""
-        loop = None
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None and self._pool_loop is loop:
-            await self._close_conn_quietly(self._write_conn)
-            if self._read_pool is not None:
-                while not self._read_pool.empty():
-                    try:
-                        await self._close_conn_quietly(self._read_pool.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
-        self._write_conn = None
-        self._read_pool = None
+        self._bind_loop(asyncio.get_running_loop())
+        await self._close_pool_connections()
         self._pool_loop = None
-        self._pool_db_stat = None
+        self._owner_loop = None
+
+    def _has_foreign_owner(self, loop: asyncio.AbstractEventLoop) -> bool:
+        owner = self._owner_loop
+        return owner is not None and owner is not loop and not owner.is_closed()
 
     def _current_stats_date(self) -> str:
         """Return the logical date used by daily token statistics."""
@@ -194,8 +212,15 @@ class Database:
     @asynccontextmanager
     async def _connect(self, *, write: bool = False):
         """Borrow a configured pooled SQLite connection (serializing writes)."""
-        if not self._pool_enabled and not self._is_memory_db():
-            if write:
+        loop = asyncio.get_running_loop()
+        foreign = self._has_foreign_owner(loop)
+        if not foreign:
+            self._bind_loop(loop)
+        elif self._is_memory_db():
+            raise RuntimeError("Access the in-memory database on its owning event loop")
+
+        if foreign or (not self._pool_enabled and not self._is_memory_db()):
+            if write and not foreign:
                 async with self._write_lock:
                     db = await self._open_configured_connection(enable_wal=True)
                     try:
@@ -203,7 +228,7 @@ class Database:
                     finally:
                         await self._close_conn_quietly(db)
                 return
-            db = await self._open_configured_connection(enable_wal=False)
+            db = await self._open_configured_connection(enable_wal=write)
             try:
                 yield db
             finally:
@@ -224,8 +249,9 @@ class Database:
                 except (sqlite3.ProgrammingError, sqlite3.OperationalError):
                     broken = True
                     raise
-                except Exception:
-                    if getattr(db, "in_transaction", False):
+                except (Exception, asyncio.CancelledError) as exc:
+                    # Cancellation can arrive while SQLite is still executing the write.
+                    if isinstance(exc, asyncio.CancelledError) or db.in_transaction:
                         try:
                             await db.rollback()
                         except Exception:
@@ -260,7 +286,7 @@ class Database:
         broken = False
         try:
             yield db
-        except (sqlite3.ProgrammingError, sqlite3.OperationalError):
+        except (asyncio.CancelledError, sqlite3.ProgrammingError, sqlite3.OperationalError):
             broken = True
             raise
         finally:
@@ -1200,6 +1226,17 @@ class Database:
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS uploaded_image_cache (
+                    token_id INTEGER NOT NULL,
+                    project_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    media_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (token_id, project_id, sha256)
+                )
+            """)
+
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
             await db.execute(
@@ -1208,6 +1245,23 @@ class Database:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at_media_id "
                 "ON video_media_origins(updated_at, media_id)"
+            )
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS media_origins (
+                    media_id TEXT PRIMARY KEY,
+                    token_id INTEGER NOT NULL,
+                    project_id TEXT,
+                    source TEXT DEFAULT 'unknown',
+                    created_at INTEGER NOT NULL
+                )
+            """)
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_media_origins_created_at "
+                "ON media_origins(created_at)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_uploaded_image_cache_updated_at "
+                "ON uploaded_image_cache(updated_at, token_id, project_id, sha256)"
             )
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute(
@@ -1665,8 +1719,12 @@ class Database:
             await db.execute("DELETE FROM tasks WHERE token_id = ?", (token_id,))
             await db.execute("DELETE FROM token_stats WHERE token_id = ?", (token_id,))
             await db.execute("DELETE FROM projects WHERE token_id = ?", (token_id,))
+            await db.execute(
+                "DELETE FROM uploaded_image_cache WHERE token_id = ?", (token_id,)
+            )
             await db.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
             await db.commit()
+        _evict_uploaded_image_l1_cache(token_id=token_id)
 
     # Project operations
     async def add_project(self, project: Project) -> int:
@@ -1739,8 +1797,12 @@ class Database:
     async def delete_project(self, project_id: str):
         """Delete project"""
         async with self._connect(write=True) as db:
+            await db.execute(
+                "DELETE FROM uploaded_image_cache WHERE project_id = ?", (project_id,)
+            )
             await db.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
             await db.commit()
+        _evict_uploaded_image_l1_cache(project_id=project_id)
 
     # Task operations
     async def create_task(self, task: Task) -> int:
@@ -1846,6 +1908,79 @@ class Database:
                     )
             await db.commit()
 
+    async def save_media_origin(
+        self,
+        media_id: str,
+        token_id: int,
+        project_id: Optional[str] = None,
+        source: str = "unknown",
+        max_rows: int = 20000,
+    ) -> None:
+        """Persist media_id -> (token_id, project_id) ownership for multi-account routing."""
+        cleaned = str(media_id or "").strip()
+        if not cleaned or token_id is None:
+            return
+        now = int(time.time())
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO media_origins (media_id, token_id, project_id, source, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    token_id = excluded.token_id,
+                    project_id = COALESCE(excluded.project_id, media_origins.project_id),
+                    source = excluded.source,
+                    created_at = excluded.created_at
+                """,
+                (
+                    cleaned,
+                    int(token_id),
+                    str(project_id or "").strip() or None,
+                    str(source or "unknown"),
+                    now,
+                ),
+            )
+            if max_rows > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM media_origins")
+                row = await cursor.fetchone()
+                total = int(row[0]) if row else 0
+                if total > max_rows:
+                    excess = total - max_rows
+                    await db.execute(
+                        """
+                        DELETE FROM media_origins
+                        WHERE media_id IN (
+                            SELECT media_id FROM media_origins
+                            ORDER BY created_at ASC, media_id ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (excess,),
+                    )
+            await db.commit()
+
+    async def get_media_origin(self, media_id: str) -> Optional[dict]:
+        """Look up owning token_id and project_id for a Flow media_id."""
+        cleaned = str(media_id or "").strip()
+        if not cleaned:
+            return None
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT media_id, token_id, project_id, source, created_at "
+                "FROM media_origins WHERE media_id = ?",
+                (cleaned,),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "media_id": row[0],
+                "token_id": int(row[1]),
+                "project_id": row[2],
+                "source": row[3],
+                "created_at": int(row[4]),
+            }
+
     async def get_video_media_origin(
         self, media_id: str
     ) -> Optional[Tuple[Optional[int], str]]:
@@ -1867,6 +2002,195 @@ class Database:
                 return None
             token_id = int(row[0]) if row[0] is not None else None
             return (token_id, project_id)
+
+    # Uploaded reference image cache (token_id, project_id, sha256) -> media_id
+    async def get_uploaded_image_cache(
+        self,
+        token_id: int,
+        project_id: str,
+        sha256: str,
+        *,
+        max_age_seconds: Optional[int] = 1800,
+        include_updated_at: bool = False,
+    ) -> Optional[Union[str, Tuple[str, float]]]:
+        """Look up cached media_id for (token_id, project_id, sha256) if unexpired."""
+        if token_id is None:
+            return None
+        normalized_project_id = str(project_id or "").strip()
+        normalized_sha256 = str(sha256 or "").strip().lower()
+        if not normalized_project_id or not normalized_sha256:
+            return None
+        if max_age_seconds is not None and max_age_seconds <= 0:
+            return None
+
+        normalized_token_id = int(token_id)
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """
+                SELECT media_id, updated_at
+                FROM uploaded_image_cache
+                WHERE token_id = ? AND project_id = ? AND sha256 = ?
+                """,
+                (normalized_token_id, normalized_project_id, normalized_sha256),
+            )
+            row = await cursor.fetchone()
+
+        if not row:
+            return None
+        media_id = str(row[0] or "").strip()
+        if not media_id:
+            return None
+        updated_at = float(row[1]) if row[1] is not None else 0.0
+        if max_age_seconds is not None and (time.time() - updated_at) > float(
+            max_age_seconds
+        ):
+            return None
+        return (media_id, updated_at) if include_updated_at else media_id
+
+    async def upsert_uploaded_image_cache(
+        self,
+        token_id: int,
+        project_id: str,
+        sha256: str,
+        media_id: str,
+        *,
+        max_entries: Optional[int] = None,
+    ) -> None:
+        """Persist (token_id, project_id, sha256) -> media_id and prune oldest rows."""
+        if max_entries is None:
+            try:
+                max_entries = max(
+                    1000,
+                    int(
+                        os.environ.get("FLOW2API_UPLOAD_CACHE_MAX_ENTRIES", "20000")
+                        or 20000
+                    ),
+                )
+            except Exception:
+                max_entries = 20000
+        if token_id is None:
+            return
+        normalized_project_id = str(project_id or "").strip()
+        normalized_sha256 = str(sha256 or "").strip().lower()
+        normalized_media_id = str(media_id or "").strip()
+        if not normalized_project_id or not normalized_sha256 or not normalized_media_id:
+            return
+
+        normalized_token_id = int(token_id)
+        now = time.time()
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO uploaded_image_cache (
+                    token_id, project_id, sha256, media_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(token_id, project_id, sha256) DO UPDATE SET
+                    media_id = excluded.media_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    normalized_token_id,
+                    normalized_project_id,
+                    normalized_sha256,
+                    normalized_media_id,
+                    now,
+                ),
+            )
+            if max_entries and max_entries > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM uploaded_image_cache")
+                row = await cursor.fetchone()
+                total_rows = int(row[0]) if row else 0
+                if total_rows > max_entries:
+                    await db.execute(
+                        """
+                        DELETE FROM uploaded_image_cache
+                        WHERE rowid IN (
+                            SELECT rowid
+                            FROM uploaded_image_cache
+                            ORDER BY updated_at ASC, token_id ASC, project_id ASC, sha256 ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (total_rows - max_entries,),
+                    )
+            await db.commit()
+
+    async def delete_uploaded_image_cache(
+        self,
+        token_id: int,
+        project_id: str,
+        sha256s: Union[str, Iterable[str]],
+    ) -> int:
+        """Delete cached media_id entries for stale-cache invalidation."""
+        if token_id is None:
+            return 0
+        normalized_project_id = str(project_id or "").strip()
+        raw_items = (sha256s,) if isinstance(sha256s, str) else (sha256s or ())
+        hashes = list(
+            dict.fromkeys(
+                str(item or "").strip().lower()
+                for item in raw_items
+                if str(item or "").strip()
+            )
+        )
+        if not normalized_project_id or not hashes:
+            return 0
+
+        normalized_token_id = int(token_id)
+        deleted = 0
+        async with self._connect(write=True) as db:
+            chunk_size = 500
+            for offset in range(0, len(hashes), chunk_size):
+                chunk = hashes[offset : offset + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = await db.execute(
+                    f"""
+                    DELETE FROM uploaded_image_cache
+                    WHERE token_id = ? AND project_id = ? AND sha256 IN ({placeholders})
+                    """,
+                    (normalized_token_id, normalized_project_id, *chunk),
+                )
+                deleted += max(0, int(cursor.rowcount or 0))
+            await db.commit()
+        return deleted
+
+    async def prune_uploaded_image_cache(
+        self,
+        *,
+        max_age_seconds: Optional[int] = None,
+        max_entries: Optional[int] = None,
+    ) -> int:
+        """Remove expired and/or excess oldest entries from uploaded_image_cache."""
+        deleted = 0
+        async with self._connect(write=True) as db:
+            if max_age_seconds is not None and max_age_seconds >= 0:
+                cutoff = time.time() - float(max_age_seconds)
+                cursor = await db.execute(
+                    "DELETE FROM uploaded_image_cache WHERE updated_at < ?",
+                    (cutoff,),
+                )
+                deleted += max(0, int(cursor.rowcount or 0))
+            if max_entries is not None and max_entries >= 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM uploaded_image_cache")
+                row = await cursor.fetchone()
+                total_rows = int(row[0]) if row else 0
+                if total_rows > max_entries:
+                    cursor = await db.execute(
+                        """
+                        DELETE FROM uploaded_image_cache
+                        WHERE rowid IN (
+                            SELECT rowid
+                            FROM uploaded_image_cache
+                            ORDER BY updated_at ASC, token_id ASC, project_id ASC, sha256 ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (total_rows - max_entries,),
+                    )
+                    deleted += max(0, int(cursor.rowcount or 0))
+            await db.commit()
+        return deleted
 
     # Token stats operations (kept for compatibility, now delegates to specific methods)
     async def increment_token_stats(self, token_id: int, stat_type: str):
@@ -2405,6 +2729,59 @@ class Database:
         async with self._connect(write=True) as db:
             await db.execute("DELETE FROM request_logs")
             await db.commit()
+
+    async def fail_orphaned_request_logs(self) -> int:
+        """Finalize interrupted requests before opening the service's WAL connection pool."""
+        if not self._pool_enabled or self._is_memory_db() or not self.db_exists():
+            return 0
+
+        # Set locking_mode before the first WAL access. Another running service
+        # keeps its pool open even between writes, so skip overlapping restarts.
+        async with aiosqlite.connect(self.db_path, timeout=0) as db:
+            await db.execute("PRAGMA locking_mode = EXCLUSIVE")
+            try:
+                await db.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    return 0
+                raise
+
+            if not await self._column_exists(db, "request_logs", "updated_at"):
+                return 0  # The startup migration has not run on legacy databases yet.
+            cursor = await db.execute(
+                "SELECT id, response_body, status_text FROM request_logs WHERE status_code = 102"
+            )
+            updates = []
+            for log_id, body, stage in await cursor.fetchall():
+                try:
+                    payload = json.loads(body or "{}")
+                except json.JSONDecodeError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                previous_stage = stage or payload.get("status_text")
+                if previous_stage:
+                    payload["interrupted_stage"] = previous_stage
+                payload.update(
+                    status="failed",
+                    status_text="interrupted_by_restart",
+                    error="Server restarted before request completed",
+                )
+                updates.append((json.dumps(payload, ensure_ascii=False), log_id))
+
+            if not updates:
+                return 0
+            result = await db.executemany(
+                """
+                UPDATE request_logs SET status_code = 503,
+                    status_text = 'interrupted_by_restart', response_body = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status_code = 102
+                """,
+                updates,
+            )
+            await db.commit()
+            return result.rowcount
 
     async def init_config_from_toml(
         self, config_dict: dict, is_first_startup: bool = True

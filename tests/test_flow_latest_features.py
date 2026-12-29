@@ -398,6 +398,7 @@ class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
         self.client._current_rpc.side_effect = [
             [[[[None, 20, 300, 400], "fox", 1]]],
             [[["Background", None, "33333333-3333-3333-3333-333333333333"]]],
+            ["https://flow-content.google/image/bg.png", proj],
             ["<svg><rect/></svg>", [["Layer 1", "image/svg+xml", None, "layer-id-1"]], None, None, None, None, None, "44444444-4444-4444-4444-444444444444"],
             ["44444444-4444-4444-4444-444444444444", None, "<svg><circle/></svg>", [["Layer A", "image/svg+xml", None, "layer-a"]]],
         ]
@@ -408,8 +409,9 @@ class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seg["segments"][0]["box"], [0, 20, 300, 400])
 
         layers = await self.client.decompose_image_layers("at", proj, "media-1", prompt="split fg/bg")
-        self.assertEqual(layers["frontendRpc"], "b7qELb")
+        self.assertEqual(layers["frontendRpc"], "b7qELb+as29s")
         self.assertEqual(layers["layers"][0]["name"], "Background")
+        self.assertEqual(layers["layers"][0]["url"], "https://flow-content.google/image/bg.png")
 
         svg_gen = await self.client.generate_svg_layers(
             "at", proj, "vector cat", aspect_ratio="21:9", source_media_id="media-1"
@@ -738,6 +740,38 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(arg[1][0][14], 3)
 
+    async def test_native_2k_policy_refusal_is_final(self):
+        for message in (
+            "PUBLIC_ERROR_UNSAFE_GENERATION",
+            "HTTP 403: PUBLIC_ERROR_CHILD_SAFETY",
+        ):
+            with self.subTest(message=message):
+                handler = self._make_handler(PAYGATE_TIER_ONE)
+                client = FlowClient(None)
+                client._frontend_cookie = AsyncMock(return_value="dummy")
+                client._resolve_flow_frontend_cookie_storage = AsyncMock(return_value="dummy")
+                client._get_recaptcha_token = AsyncMock(return_value=("dummy", None))
+                client._notify_browser_captcha_request_finished = AsyncMock()
+                client._notify_browser_captcha_error = AsyncMock()
+                client._current_rpc = AsyncMock(side_effect=RuntimeError(message))
+                handler.flow_client.generate_image.side_effect = client.generate_image
+                chunks = [
+                    chunk async for chunk in handler.handle_generation(
+                        "gemini-3.1-flash-image-thinking-medium-landscape-2k",
+                        "a mountain",
+                        stream=False,
+                    )
+                ]
+                error = json.loads(chunks[-1])["error"]
+                self.assertEqual(error["status_code"], 400)
+                self.assertEqual(error["code"], "content_policy_violation")
+                client._current_rpc.assert_awaited_once()
+                handler.flow_client.generate_image.assert_awaited_once()
+                self.assertEqual(handler.flow_client.generate_image.await_args.kwargs["image_resolution"], "2k")
+                handler.flow_client.upsample_image.assert_not_awaited()
+                handler.token_manager.record_error.assert_not_awaited()
+                self.assertEqual(handler._log_request.await_args.args[4], 400)
+
     async def test_plus_tier_falls_back_to_sprcad_2k_when_native_2k_fails(self):
         handler = self._make_handler(PAYGATE_TIER_ONE)
         handler.flow_client.generate_image = AsyncMock(
@@ -873,6 +907,7 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
 
         class FakeHandler:
             def __init__(self):
+                self._log_request = AsyncMock()
                 self.token = types.SimpleNamespace(
                     id=5,
                     at="at",
@@ -1033,6 +1068,7 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
             upsample_image=AsyncMock(),
         )
         fake_handler = types.SimpleNamespace(
+            _log_request=AsyncMock(),
             flow_client=flow_client,
             load_balancer=types.SimpleNamespace(select_token=AsyncMock(return_value=token)),
             token_manager=types.SimpleNamespace(

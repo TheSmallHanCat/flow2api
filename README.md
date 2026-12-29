@@ -9,6 +9,8 @@
 
 **一个功能完整的 OpenAI 兼容 API 服务，为 Flow 提供统一的接口**
 
+**简体中文** | [English](README_EN.md)
+
 </div>
 
 ## ❤️赞助商
@@ -21,8 +23,18 @@
   </a>
 </td>
 <td valign="middle">
-  感谢 <strong>useapi.net</strong> 赞助了本项目！<strong>一个订阅，全部 API</strong>：useapi.net 为你自己的 Google 账号提供托管 API：<strong>Google Flow</strong>（Veo 3.1、带原生音频的 <strong>Omni 1.2 Flash</strong>，3 到 15 秒，可带音色延长；Nano Banana Pro）、<strong>Google Vids</strong>（Omni 1.2 Flash 15 秒视频，一张照片生成 30 秒会说话的数字人视频，文字转语音，<strong>无需验证码</strong>，额度与 Flow 分开，同一账号同时使用 Flow 和 Vids，Omni 产能约翻倍）、<strong>Google Flow Music</strong>（Lyria 3.5 整首歌曲）和 <strong>Gemini Notebook</strong>（NotebookLM），还有 <strong>Meta Muse</strong>（muse.ai，免费账号可用）。无需自己部署。同一订阅还包含 Dreamina、可灵 Kling、PixVerse、海螺 MiniMax、Mureka、Runway 等 API，每月固定 $15。<a href="https://useapi.net/docs/articles/gemini-omni-1-2-flash-api-zh?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Omni 1.2 中文教程</a> · <a href="https://useapi.net/docs/articles/google-flow-api-zh?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Flow 中文教程</a> · <a href="https://useapi.net/docs/articles/google-vids-api-zh?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Vids 中文教程</a> · <a href="https://buy.stripe.com/8x2aEX4Bd8Vh9PMg4qeUU03?client_reference_id=flow2api">订阅</a><br><br>
-  Thanks to <strong>useapi.net</strong> for sponsoring this project! <strong>One subscription, every API</strong>: useapi.net runs hosted APIs on your own Google account: <strong>Google Flow</strong> (Veo 3.1, audio-native <strong>Omni 1.2 Flash</strong> at 3 to 15 seconds with extend and voices, Nano Banana Pro), <strong>Google Vids</strong> (Omni 1.2 Flash 15-second videos, 30-second talking avatar videos from a photo, text to speech, <strong>no captcha</strong>, an allowance separate from Flow, so using both on one account roughly doubles your Omni capacity), <strong>Google Flow Music</strong> (full songs with Lyria 3.5), <strong>Gemini Notebook</strong> (NotebookLM) and <strong>Meta Muse</strong> (muse.ai, free plan included). Nothing to self-host. The same flat $15/month also covers Dreamina, Kling, PixVerse, MiniMax, Mureka, Runway and more. <a href="https://useapi.net/docs/articles/gemini-omni-1-2-flash-api?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Omni 1.2 guide</a> · <a href="https://useapi.net/docs/api-google-flow-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Flow docs</a> · <a href="https://useapi.net/docs/api-google-vids-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Vids docs</a> · <a href="https://buy.stripe.com/8x2aEX4Bd8Vh9PMg4qeUU03?client_reference_id=flow2api">Subscribe</a>
+  感谢 <strong>useapi.net</strong> 赞助了本项目！<strong>一个订阅，全部最新模型</strong>：用你自己的账号，通过 API 调用，无需自己部署，每月固定 $15。<br>
+  <strong>视频</strong>：Seedance 2.6（30 秒，最高 4K）、Kling 4.5 Preview（45 秒）、PixVerse V7（长达 1 分钟）、HappyWan Prime（4K HDR）、Omni 1.2 Flash、Veo 3.1，还能替换自己视频里的人物或产品<br>
+  <strong>图片</strong>：Nano Banana 3、GPT Image 2.6、Kling Image 4.0（8K）、Midjourney v8.2，还能把一张照片变成可编辑的海报<br>
+  <strong>音乐和配音</strong>：Lyria 4、Mureka V9.5、MiniMax Music 3.0、ElevenLabs v4<br>
+  <strong>Google Vids</strong>：免费 Google 账号可用，<strong>无需验证码</strong>，额度与 Flow 分开<br>
+  <a href="https://useapi.net/docs/articles/google-vids-api-zh?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Vids 中文教程</a> · <a href="https://useapi.net/docs/articles/google-flow-api-zh?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Flow 中文教程</a> · <a href="https://useapi.net/docs/articles/swap-person-or-product-in-video-api-zh?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">视频换人、换产品</a> · <a href="https://useapi.net/models?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">全部模型</a> · <a href="https://buy.stripe.com/8x2aEX4Bd8Vh9PMg4qeUU03?client_reference_id=flow2api">订阅</a><br><br>
+  Thanks to <strong>useapi.net</strong> for sponsoring this project! <strong>One subscription, all the newest models</strong>: an API on your own accounts, nothing to self-host, a flat $15/month.<br>
+  <strong>Video</strong>: Seedance 2.6 (30 seconds, up to 4K), Kling 4.5 Preview (45 seconds), PixVerse V7 (up to a full minute), HappyWan Prime (4K HDR), Omni 1.2 Flash and Veo 3.1. Or swap the person or product in a video you filmed<br>
+  <strong>Images</strong>: Nano Banana 3, GPT Image 2.6, Kling Image 4.0 (8K), Midjourney v8.2. Or turn one photo into a poster you can edit<br>
+  <strong>Music and voices</strong>: Lyria 4, Mureka V9.5, MiniMax Music 3.0, ElevenLabs v4<br>
+  <strong>Google Vids</strong>: works on a free Google account, <strong>no captcha</strong>, an allowance separate from Flow<br>
+  <a href="https://useapi.net/docs/api-google-vids-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Vids docs</a> · <a href="https://useapi.net/docs/api-google-flow-v1?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Flow docs</a> · <a href="https://useapi.net/docs/articles/swap-person-or-product-in-video-api?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">Swap a person or product</a> · <a href="https://useapi.net/models?utm_source=flow2api&utm_medium=referral&utm_campaign=flow2api-sponsor">All models</a> · <a href="https://buy.stripe.com/8x2aEX4Bd8Vh9PMg4qeUU03?client_reference_id=flow2api">Subscribe</a>
 </td>
 </tr>
 <tr>
@@ -43,7 +55,7 @@
 - 🎨 **全规格图像生成** - 支持全部 **14 种宽高比** 与 **1K / 原生 2K（Nano Banana 3，失败或 Free 自动回退 `SPrCad`） / 4K / 8K（`LcEY2c` 异步放大）**，支持多轮连续对话生图/改图
 - 🧠 **Thinking 与交互式局部编辑** - 支持 Nano Banana 3 Thinking 变体（`BELUGA_THINKING_MED` + thinking 枚举）、`thinkingConfig.thinkingLevel` 与 6 类 `SegmentEdit`（`prompt` / `remove` / `isolate` / `preserve` / `color` / `move`）
 - 🧩 **Flow 高级图像工具** - 支持对象分割（`CsdYNb`）、图像拆图层（`b7qELb`）及分层 SVG 生成/读取（`NY6MHc` / `IeYTke`）
-- 🎬 **视频生成与原生续写** - 支持 Veo 3.1（T2V / I2V / 首尾帧 / R2V 多参考图 / Extend）与 Omni 1.2 Flash（3–15 秒文生/图生 + 3–10 秒原生音画续写并自动绑定源账号与 `project_id`）
+- 🎬 **视频生成与原生续写** - Veo 3.1 Lite 支持文生视频、图生视频、首尾帧和多图参考。Omni 1.2 Flash 支持 3–15 秒文生或图生视频，以及 3–10 秒原生音画续写。续写自动关联源视频的账号和 `project_id`。
 - 🔌 **双协议对外兼容** - 主推官方 **Gemini `generateContent` / `streamGenerateContent`** 标准格式（含 `responseMimeType: "image/svg+xml"`），同时兼容 **OpenAI `/v1/chat/completions`** 与 `/v1/flow/images/*` REST 接口
 - 🔄 **协议级账号与 Cookie 维护** - 定时刷新并校验完整 Google/Flow Cookie（支持 `hostOnly` 与双端域作用域、`browser/personal` 兜底），支持 `Free / Plus / Ult / Ultra (TIER1P5)` 分级调度、VideoFX Credits 实时查询与负载均衡
 - 📱 **双语管理台 & 运维监控** - 内置简体中文 / English Web 管理后台（默认 `admin/admin`）、模型测试页 `/test`、代理支持、`/health` 健康检查与 `/metrics` Prometheus 指标
@@ -184,7 +196,7 @@ curl -X POST "http://localhost:8000/v1/chat/completions" \
     "stream": true
   }'
 
-# 视频生成 / 多图 R2V / 视频续写（传 1-2 张图为 I2V 首尾帧，extend://<media_id> 为续写）
+# Omni 1.2 Flash 文生视频。续写时使用 omni-1.2-flash-extend，并通过 image_url 传入 extend://<media_id>。
 curl -X POST "http://localhost:8000/v1/chat/completions" \
   -H "Authorization: Bearer han1234" -H "Content-Type: application/json" \
   -d '{
