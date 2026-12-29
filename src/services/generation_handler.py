@@ -2796,9 +2796,14 @@ class GenerationHandler:
                         pending_token_state["active"] = False
                     cookie_token = token or selected_token_ref
                     if cookie_token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
-                        await _run_shielded_cleanup(
-                            self.token_manager.persist_rotated_cookies(cookie_token)
-                        )
+                        try:
+                            await _run_shielded_cleanup(
+                                self.token_manager.persist_rotated_cookies(cookie_token)
+                            )
+                        except Exception as exc:
+                            debug_logger.log_warning(
+                                f"[GENERATION] 保存更新后的 Cookie 失败: {type(exc).__name__}"
+                            )
 
             # 本次尝试已成功或以非切换类错误结束
             break
