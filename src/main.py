@@ -104,6 +104,14 @@ async def lifespan(app: FastAPI):
     # Check if database exists (determine if first startup)
     is_first_startup = not db.db_exists()
 
+    if not is_first_startup:
+        try:
+            interrupted = await db.fail_orphaned_request_logs()
+            if interrupted:
+                print(f"Marked {interrupted} interrupted requests as failed after restart.")
+        except Exception as exc:
+            print(f"Warning: could not finalize interrupted request logs: {exc}")
+
     # Initialize database tables structure
     await db.init_db()
 
@@ -118,15 +126,6 @@ async def lifespan(app: FastAPI):
         print("Existing database detected. Checking for missing tables and columns...")
         await db.check_and_migrate_db(config_dict)
         print("Database migration check completed.")
-
-    try:
-        orphaned_logs = await db.fail_orphaned_request_logs()
-        if orphaned_logs:
-            print(
-                f"Marked {orphaned_logs} orphaned processing request log(s) as failed after restart."
-            )
-    except Exception as exc:
-        print(f"Warning: orphaned request log startup sweep failed: {exc}")
 
     # 启动时统一把数据库配置同步到内存，避免 personal/brower 相关运行时配置遗漏。
     await db.reload_config_to_memory()

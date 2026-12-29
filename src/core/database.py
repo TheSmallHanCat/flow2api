@@ -2406,55 +2406,58 @@ class Database:
             await db.execute("DELETE FROM request_logs")
             await db.commit()
 
-    async def fail_orphaned_request_logs(
-        self,
-        error_message: str = "Server restarted before request completed",
-    ) -> int:
-        """Mark lingering HTTP 102 (processing) request_logs rows as 503 on startup."""
-        msg = str(error_message or "Server restarted before request completed")
-        async with self._connect(write=True) as db:
-            db.row_factory = aiosqlite.Row
+    async def fail_orphaned_request_logs(self) -> int:
+        """Finalize interrupted requests before opening the service's WAL connection pool."""
+        if not self._pool_enabled or self._is_memory_db() or not self.db_exists():
+            return 0
+
+        # Set locking_mode before the first WAL access. Another running service
+        # keeps its pool open even between writes, so skip overlapping restarts.
+        async with aiosqlite.connect(self.db_path, timeout=0) as db:
+            await db.execute("PRAGMA locking_mode = EXCLUSIVE")
+            try:
+                await db.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    return 0
+                raise
+
+            if not await self._column_exists(db, "request_logs", "updated_at"):
+                return 0  # The startup migration has not run on legacy databases yet.
             cursor = await db.execute(
-                """
-                SELECT id, response_body, status_text
-                FROM request_logs
-                WHERE status_code = 102
-                """
+                "SELECT id, response_body, status_text FROM request_logs WHERE status_code = 102"
             )
-            rows = await cursor.fetchall()
-            if not rows:
-                return 0
-            for row in rows:
-                payload: Dict[str, Any] = {}
-                raw_body = row["response_body"]
-                if isinstance(raw_body, str) and raw_body.strip():
-                    try:
-                        parsed = json.loads(raw_body)
-                        if isinstance(parsed, dict):
-                            payload = parsed
-                    except Exception:
-                        payload = {}
-                prev_stage = str(
-                    row["status_text"] or payload.get("status_text") or ""
-                ).strip()
-                if prev_stage:
-                    payload["interrupted_stage"] = prev_stage
-                payload["status"] = "failed"
-                payload["status_text"] = "interrupted_by_restart"
-                payload["error"] = msg
-                await db.execute(
-                    """
-                    UPDATE request_logs
-                    SET status_code = 503,
-                        status_text = 'interrupted_by_restart',
-                        response_body = ?,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ? AND status_code = 102
-                    """,
-                    (json.dumps(payload, ensure_ascii=False), row["id"]),
+            updates = []
+            for log_id, body, stage in await cursor.fetchall():
+                try:
+                    payload = json.loads(body or "{}")
+                except json.JSONDecodeError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                previous_stage = stage or payload.get("status_text")
+                if previous_stage:
+                    payload["interrupted_stage"] = previous_stage
+                payload.update(
+                    status="failed",
+                    status_text="interrupted_by_restart",
+                    error="Server restarted before request completed",
                 )
+                updates.append((json.dumps(payload, ensure_ascii=False), log_id))
+
+            if not updates:
+                return 0
+            result = await db.executemany(
+                """
+                UPDATE request_logs SET status_code = 503,
+                    status_text = 'interrupted_by_restart', response_body = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status_code = 102
+                """,
+                updates,
+            )
             await db.commit()
-            return len(rows)
+            return result.rowcount
 
     async def init_config_from_toml(
         self, config_dict: dict, is_first_startup: bool = True

@@ -11,12 +11,42 @@ class TestOrphanedRequestLogsSweep(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self._tmpdir.name, "test_sweep.db")
-        self.db = Database(db_path=self.db_path)
+        self.db = Database(db_path=self.db_path, pool_connections=True)
         await self.db.init_db()
 
     async def asyncTearDown(self):
         await self.db.close()
         self._tmpdir.cleanup()
+
+    async def test_overlapping_startup_preserves_active_request(self):
+        log_id = await self.db.add_request_log(
+            RequestLog(
+                operation="generate_video",
+                status_code=102,
+                duration=0,
+                status_text="rendering_frames",
+            )
+        )
+        other = Database(db_path=self.db_path, pool_connections=True)
+        try:
+            self.assertEqual(await other.fail_orphaned_request_logs(), 0)
+            await other.init_db()
+            self.assertEqual((await other.get_log_detail(log_id))["status_code"], 102)
+            await self.db.update_request_log(
+                log_id, status_code=200, status_text="completed"
+            )
+            self.assertEqual((await other.get_log_detail(log_id))["status_code"], 200)
+        finally:
+            await other.close()
+
+    async def test_no_sweep_without_a_service_pool(self):
+        await self.db.close()
+        standalone = Database(db_path=self.db_path)
+        log_id = await standalone.add_request_log(
+            RequestLog(operation="generate_image", status_code=102, duration=0)
+        )
+        self.assertEqual(await standalone.fail_orphaned_request_logs(), 0)
+        self.assertEqual((await standalone.get_log_detail(log_id))["status_code"], 102)
 
     async def test_sweeps_only_orphaned_102_rows_and_preserves_completed_logs(self):
         id_json = await self.db.add_request_log(
@@ -56,6 +86,8 @@ class TestOrphanedRequestLogsSweep(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+        await self.db.close()
+        self.db = Database(db_path=self.db_path, pool_connections=True)
         swept = await self.db.fail_orphaned_request_logs()
         self.assertEqual(swept, 2)
 
@@ -84,6 +116,7 @@ class TestOrphanedRequestLogsSweep(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row_done["status_text"], "done")
 
         # Idempotent on subsequent restarts
+        await self.db.close()
         self.assertEqual(await self.db.fail_orphaned_request_logs(), 0)
 
 
