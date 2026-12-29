@@ -104,6 +104,14 @@ async def lifespan(app: FastAPI):
     # Check if database exists (determine if first startup)
     is_first_startup = not db.db_exists()
 
+    if not is_first_startup:
+        try:
+            interrupted = await db.fail_orphaned_request_logs()
+            if interrupted:
+                print(f"Marked {interrupted} interrupted requests as failed after restart.")
+        except Exception as exc:
+            print(f"Warning: could not finalize interrupted request logs: {exc}")
+
     # Initialize database tables structure
     await db.init_db()
 
