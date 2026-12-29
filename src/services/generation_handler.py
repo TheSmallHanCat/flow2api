@@ -2321,6 +2321,8 @@ class GenerationHandler:
                 f"✨ {'视频' if generation_type == 'video' else '图片'}生成任务已启动\n",
                 role="assistant",
             )
+
+        async def _start_request_log():
             request_log_state["id"] = await self._log_request(
                 token_id=None,
                 operation=request_operation,
@@ -2457,7 +2459,10 @@ class GenerationHandler:
             probe_lease_token = None
             generation_result = self._create_generation_result()
             pending_token_state = {"active": False}
+            retrying = False
             try:
+                if stream and token_attempt == 0:
+                    await _run_shielded_cleanup(_start_request_log())
                 if token_attempt > 0 and hasattr(
                     self.flow_client, "clear_request_fingerprint"
                 ):
@@ -2722,17 +2727,6 @@ class GenerationHandler:
                         message, status_code=status_code, error_code=error_code
                     )
 
-            except (asyncio.CancelledError, GeneratorExit):
-                if not request_log_state["finalized"]:
-                    # Gemini stops consuming after an error event. Its HTTP status
-                    # and completed results take precedence over stream closure.
-                    if generation_result.get("success") or generation_result.get("error_emitted"):
-                        await _run_shielded_cleanup(_finalize_result())
-                    else:
-                        await _run_shielded_cleanup(
-                            _finalize_failure("客户端连接已断开", 499, outcome="cancelled")
-                        )
-                raise
             except Exception as e:
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
@@ -2799,20 +2793,13 @@ class GenerationHandler:
                         )
                         if stream:
                             yield self._create_stream_chunk(failover_notice)
+                        retrying = True
                         continue
                     if len(failover_summary) > 1:
                         error_msg = (
                             f"{error_msg}（已尝试 {len(failed_token_ids)} 个账号均失败: "
                             f"{', '.join(failover_summary)}）"
                         )
-                if token:
-                    if self._should_count_token_error(e):
-                        await self.token_manager.record_error(token.id)
-                    else:
-                        debug_logger.log_info(
-                            f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(e)[:200]}"
-                        )
-
                 # 先将最终失败状态落库，再返回错误响应，避免日志停在 102。
                 final_status_code = 400 if policy_refused else 500
                 final_error_code = (
@@ -2820,7 +2807,12 @@ class GenerationHandler:
                     if policy_refused
                     else "generation_failed"
                 )
-                await _run_shielded_cleanup(_finalize_failure(error_msg, final_status_code))
+                await _run_shielded_cleanup(
+                    _finalize_failure(
+                        error_msg, final_status_code,
+                        count_error=token is not None and self._should_count_token_error(e),
+                    )
+                )
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
                 yield self._create_error_response(
@@ -2829,43 +2821,44 @@ class GenerationHandler:
                     error_code=final_error_code,
                 )
             finally:
-                if probe_lease_token is not None:
-                    self.load_balancer.release_quota_probe(
-                        selected_token_id,
-                        scope="video" if generation_type == "video" else "image",
-                        model=model,
-                        lease_token=probe_lease_token,
-                        qkeys=probe_lease.get("qkeys"),
-                    )
-                release_token_id = token.id if token is not None else selected_token_id
-                if (
-                    pending_token_state.get("active")
-                    and release_token_id is not None
-                    and self.load_balancer
-                ):
-                    try:
+                # A disconnect may interrupt the exception handler itself (for
+                # example, while refreshing credits or sending a retry notice).
+                try:
+                    if not retrying and not request_log_state["finalized"]:
+                        if generation_result.get("success") or generation_result.get("error_emitted"):
+                            await _run_shielded_cleanup(_finalize_result())
+                        else:
+                            await _run_shielded_cleanup(
+                                _finalize_failure("客户端连接已断开", 499, outcome="cancelled")
+                            )
+                finally:
+                    if probe_lease_token is not None:
+                        self.load_balancer.release_quota_probe(
+                            selected_token_id,
+                            scope="video" if generation_type == "video" else "image",
+                            model=model,
+                            lease_token=probe_lease_token,
+                            qkeys=probe_lease.get("qkeys"),
+                        )
+                    if pending_token_state["active"]:
                         await _run_shielded_cleanup(
                             self.load_balancer.release_pending(
-                                release_token_id,
+                                selected_token_id,
                                 for_image_generation=(generation_type != "video"),
                                 for_video_generation=(generation_type == "video"),
                             )
                         )
-                    except Exception:
-                        pass
-                    finally:
                         pending_token_state["active"] = False
-
-                cookie_token = token if token is not None else selected_token_ref
-                if cookie_token is not None and hasattr(
-                    self.token_manager, "persist_rotated_cookies"
-                ):
-                    try:
-                        await _run_shielded_cleanup(
-                            self.token_manager.persist_rotated_cookies(cookie_token)
-                        )
-                    except Exception:
-                        pass
+                    cookie_token = token or selected_token_ref
+                    if cookie_token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
+                        try:
+                            await _run_shielded_cleanup(
+                                self.token_manager.persist_rotated_cookies(cookie_token)
+                            )
+                        except Exception as exc:
+                            debug_logger.log_warning(
+                                f"[GENERATION] 保存更新后的 Cookie 失败: {type(exc).__name__}"
+                            )
 
             # 本次尝试已成功或以非切换类错误结束
             break
