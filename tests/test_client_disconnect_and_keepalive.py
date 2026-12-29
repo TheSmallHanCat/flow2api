@@ -216,10 +216,10 @@ class TestSSEKeepaliveAndDisconnect(unittest.IsolatedAsyncioTestCase):
 
         iterator = routes._iter_with_keepalive(stream(), keepalive_interval=0.01)
         try:
-            self.assertTrue((await anext(iterator))[0])
+            self.assertTrue((await iterator.__anext__())[0])
             ready.set()
             await asyncio.wait_for(sent.wait(), 1)
-            self.assertEqual(await anext(iterator), (False, "terminal"))
+            self.assertEqual(await iterator.__anext__(), (False, "terminal"))
         finally:
             await iterator.aclose()
 
