@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Iterable, Mapping
+from http.cookiejar import Cookie, CookieJar
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlparse
 
@@ -30,6 +32,9 @@ _SESSION_TOKEN_COOKIE_NAMES = (
     "next-auth.session-token",
 )
 FLOW_SESSION_COOKIE_NAMES = frozenset({"OSID", "__Secure-OSID"})
+DBSC_BOUND_SESSION_COOKIE_NAMES = frozenset(
+    {"__Secure-1PSIDRTS", "__Secure-3PSIDRTS"}
+)
 GOOGLE_ACCOUNT_COOKIE_NAMES = frozenset(
     {
         "SID",
@@ -41,21 +46,23 @@ GOOGLE_ACCOUNT_COOKIE_NAMES = frozenset(
         "__Secure-3PSID",
     }
 )
-GOOGLE_DOMAIN_COOKIE_NAMES = GOOGLE_ACCOUNT_COOKIE_NAMES | frozenset(
-    {
-        "__Secure-1PSIDTS",
-        "__Secure-3PSIDTS",
-        "__Secure-1PSIDRTS",
-        "__Secure-3PSIDRTS",
-        "__Secure-1PAPISID",
-        "__Secure-3PAPISID",
-        "__Secure-1PSIDCC",
-        "__Secure-3PSIDCC",
-        "SIDCC",
-        "NID",
-        "AEC",
-        "1P_JAR",
-    }
+GOOGLE_DOMAIN_COOKIE_NAMES = (
+    GOOGLE_ACCOUNT_COOKIE_NAMES
+    | DBSC_BOUND_SESSION_COOKIE_NAMES
+    | frozenset(
+        {
+            "__Secure-1PSIDTS",
+            "__Secure-3PSIDTS",
+            "__Secure-1PAPISID",
+            "__Secure-3PAPISID",
+            "__Secure-1PSIDCC",
+            "__Secure-3PSIDCC",
+            "SIDCC",
+            "NID",
+            "AEC",
+            "1P_JAR",
+        }
+    )
 )
 _SAFE_COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
@@ -108,10 +115,19 @@ def is_partitioned_cookie(cookie: Any) -> bool:
     """Detect browser partition scope that an ordinary Cookie jar cannot retain."""
     keys = ("partitionKey", "partition_key")
     flags = ("partitionKeyOpaque", "partition_key_opaque", "partitioned")
-    if isinstance(cookie, dict):
+    if isinstance(cookie, Mapping):
         return any(cookie.get(key) is not None for key in keys) or any(
             bool(cookie.get(flag)) for flag in flags
         )
+    if isinstance(cookie, Cookie):
+        for attr in ("Partitioned", "partitioned", "partitionKey", "partition_key"):
+            if cookie.has_nonstandard_attr(attr):
+                val = cookie.get_nonstandard_attr(attr)
+                if attr in ("Partitioned", "partitioned"):
+                    if val is None or str(val).strip().lower() not in {"false", "0", ""}:
+                        return True
+                elif val is not None:
+                    return True
     return any(getattr(cookie, key, None) is not None for key in keys) or any(
         bool(getattr(cookie, flag, False)) for flag in flags
     )
@@ -530,6 +546,150 @@ def extract_session_token_from_cookie_payload(
         except Exception:
             return value
     return ""
+
+
+def _is_expired_cookie(cookie: Any, now: Optional[float] = None) -> bool:
+    current_time = time.time() if now is None else now
+    if isinstance(cookie, Cookie):
+        return cookie.is_expired(current_time)
+    if isinstance(cookie, Mapping):
+        expires = cookie.get("expirationDate")
+        if expires in (None, ""):
+            expires = cookie.get("expires")
+    else:
+        expires = getattr(cookie, "expirationDate", None)
+        if expires in (None, ""):
+            expires = getattr(cookie, "expires", None)
+    if expires in (None, "", 0, -1):
+        return False
+    try:
+        return float(expires) <= current_time
+    except (TypeError, ValueError):
+        return False
+
+
+def _collect_dbsc_cookies(
+    raw_cookie: Any, found: Dict[str, set[str]], seen_containers: set[int]
+) -> None:
+    if raw_cookie is None:
+        return
+
+    if not isinstance(raw_cookie, (str, bytes, bytearray, dict)):
+        nested_jar = getattr(raw_cookie, "jar", None)
+        if nested_jar is not None and nested_jar is not raw_cookie:
+            jar_id = id(nested_jar)
+            if jar_id not in seen_containers:
+                seen_containers.add(jar_id)
+                _collect_dbsc_cookies(nested_jar, found, seen_containers)
+            return
+
+    if isinstance(raw_cookie, CookieJar):
+        for cookie in raw_cookie:
+            if is_partitioned_cookie(cookie) or _is_expired_cookie(cookie):
+                continue
+            name = str(getattr(cookie, "name", "") or "").strip()
+            value = str(getattr(cookie, "value", "") or "").strip()
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.setdefault(name, set()).add(value)
+        return
+
+    if isinstance(raw_cookie, Mapping):
+        if isinstance(raw_cookie.get("cookies"), list):
+            _collect_dbsc_cookies(raw_cookie["cookies"], found, seen_containers)
+            return
+        if {"name", "value"}.issubset(raw_cookie):
+            if is_partitioned_cookie(raw_cookie) or _is_expired_cookie(raw_cookie):
+                return
+            name = str(raw_cookie.get("name") or "").strip()
+            value = str(raw_cookie.get("value") or "").strip()
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.setdefault(name, set()).add(value)
+            return
+        for raw_name, raw_value in raw_cookie.items():
+            name = str(raw_name or "").strip()
+            value = str(raw_value or "").strip() if raw_value is not None else ""
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.setdefault(name, set()).add(value)
+        return
+
+    if isinstance(raw_cookie, (bytes, bytearray)):
+        raw_cookie = raw_cookie.decode("utf-8", errors="ignore")
+
+    if isinstance(raw_cookie, str):
+        stripped = raw_cookie.strip()
+        if not stripped:
+            return
+        if stripped[:1] in {"[", "{"}:
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, (list, dict)):
+                _collect_dbsc_cookies(parsed, found, seen_containers)
+                return
+        for cookie in parse_browser_cookie_payload(stripped):
+            if _is_expired_cookie(cookie):
+                continue
+            name = str(cookie.get("name") or "").strip()
+            value = str(cookie.get("value") or "").strip()
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.setdefault(name, set()).add(value)
+        return
+
+    if isinstance(raw_cookie, Iterable):
+        for item in raw_cookie:
+            if isinstance(item, Mapping):
+                if is_partitioned_cookie(item) or _is_expired_cookie(item):
+                    continue
+                name = str(item.get("name") or "").strip()
+                value = str(item.get("value") or "").strip()
+            elif (
+                isinstance(item, (tuple, list))
+                and len(item) == 2
+                and isinstance(item[0], str)
+            ):
+                name = item[0].strip()
+                value = str(item[1] or "").strip() if item[1] is not None else ""
+            elif hasattr(item, "name"):
+                if is_partitioned_cookie(item) or _is_expired_cookie(item):
+                    continue
+                name = str(getattr(item, "name", "") or "").strip()
+                value = str(getattr(item, "value", "") or "").strip()
+            else:
+                continue
+            if name in DBSC_BOUND_SESSION_COOKIE_NAMES and value:
+                found.setdefault(name, set()).add(value)
+
+
+def detect_dbsc_bound_session_cookies(raw_cookie: Any) -> List[str]:
+    """Return sorted unique Google DBSC cookie names present in a cookie input.
+
+    Inspects JSON cookie lists, ``{"cookies": [...]}`` envelopes, Cookie header
+    text, plain name->value mappings, ``CookieJar`` / ``curl_cffi`` ``Cookies``
+    containers (``.jar``), or generic cookie iterables (yielding cookie objects,
+    mappings, or ``(name, value)`` pairs), skipping partitioned cookies and
+    never logging raw cookie values.
+    """
+    if raw_cookie is None:
+        return []
+    found: Dict[str, set[str]] = {}
+    _collect_dbsc_cookies(raw_cookie, found, {id(raw_cookie)})
+    return sorted(found)
+
+
+def build_dbsc_cookie_digest(raw_cookie: Any) -> str:
+    """Return a SHA-256 hex digest of sorted non-empty DBSC cookie names and values."""
+    if raw_cookie is None:
+        return ""
+    found: Dict[str, set[str]] = {}
+    _collect_dbsc_cookies(raw_cookie, found, {id(raw_cookie)})
+    if not found:
+        return ""
+    canonical = [
+        (name, sorted(values)) for name, values in sorted(found.items())
+    ]
+    payload = json.dumps(canonical, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def build_cookie_signature(
