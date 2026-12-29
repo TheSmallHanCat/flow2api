@@ -1,6 +1,6 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 import asyncio
@@ -11,6 +11,7 @@ import re
 import time
 from urllib.parse import urlparse
 
+import anyio
 from curl_cffi.requests import AsyncSession
 from pydantic import BaseModel
 from fastapi import (
@@ -868,7 +869,7 @@ async def _collect_non_stream_result(
     if project_name_override is not None:
         extra_kwargs["project_name_override"] = project_name_override
 
-    async for chunk in handler.handle_generation(
+    gen = handler.handle_generation(
         model=model,
         prompt=prompt,
         images=images if images else None,
@@ -876,8 +877,14 @@ async def _collect_non_stream_result(
         base_url_override=base_url_override,
         video_media_id=video_media_id,
         **extra_kwargs,
-    ):
-        result = chunk
+    )
+    if hasattr(gen, "aclose"):
+        async with aclosing(gen):
+            async for chunk in gen:
+                result = chunk
+    else:
+        async for chunk in gen:
+            result = chunk
 
     if result is None:
         raise HTTPException(status_code=500, detail="Generation failed: No response")
@@ -951,6 +958,31 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
         status_code=status_code,
         content=_build_gemini_error_payload(status_code, message),
     )
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def _send_stream(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+    async def stream_response(self, send) -> None:
+        # ASGI 2.3 disconnects repeatedly cancel awaits inside Starlette's task
+        # group. Forward cancellation once and join the stream in its own context.
+        stream = asyncio.create_task(self._send_stream(send))
+        try:
+            await asyncio.shield(stream)
+        except asyncio.CancelledError:
+            stream.cancel()
+            with anyio.CancelScope(shield=True):
+                await stream
+            raise
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A disconnect can preempt the stream before its first instruction.
+            await self.body_iterator.aclose()
 
 
 def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
@@ -1162,7 +1194,7 @@ async def _iterate_generation_stream(
     if normalized.project_name is not None:
         extra_kwargs["project_name_override"] = normalized.project_name
 
-    async for chunk in handler.handle_generation(
+    gen = handler.handle_generation(
         model=normalized.model,
         prompt=normalized.prompt,
         images=normalized.images if normalized.images else None,
@@ -1170,8 +1202,14 @@ async def _iterate_generation_stream(
         base_url_override=base_url_override,
         video_media_id=normalized.video_media_id,
         **extra_kwargs,
-    ):
-        yield chunk
+    )
+    if hasattr(gen, "aclose"):
+        async with aclosing(gen):
+            async for chunk in gen:
+                yield chunk
+    else:
+        async for chunk in gen:
+            yield chunk
 
 
 def _parse_stream_payload(chunk: str, normalized: NormalizedGenerationRequest):
@@ -1184,12 +1222,15 @@ async def _iterate_openai_stream(
     normalized: NormalizedGenerationRequest,
     base_url_override: Optional[str] = None,
 ):
-    async for chunk in _iterate_generation_stream(normalized, base_url_override):
-        if chunk.startswith("data: ") and not normalized.separate_image_choices:
-            yield chunk
-            continue
-        payload = _parse_stream_payload(chunk, normalized)
-        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    async with aclosing(
+        _iterate_generation_stream(normalized, base_url_override)
+    ) as stream:
+        async for chunk in stream:
+            if chunk.startswith("data: ") and not normalized.separate_image_choices:
+                yield chunk
+                continue
+            payload = _parse_stream_payload(chunk, normalized)
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     yield "data: [DONE]\n\n"
 
@@ -1199,19 +1240,24 @@ async def _iterate_gemini_stream(
     response_model: str,
     base_url_override: Optional[str] = None,
 ):
-    async for chunk in _iterate_generation_stream(normalized, base_url_override):
-        payload = _parse_stream_payload(chunk, normalized)
-        if "error" in payload:
-            error = _build_gemini_error_payload(
-                _get_error_status_code(payload),
-                payload["error"].get("message", "Generation failed"),
-            )
-            yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
-            return
+    async with aclosing(
+        _iterate_generation_stream(normalized, base_url_override)
+    ) as stream:
+        async for chunk in stream:
+            payload = _parse_stream_payload(chunk, normalized)
+            if "error" in payload:
+                error = _build_gemini_error_payload(
+                    _get_error_status_code(payload),
+                    payload["error"].get("message", "Generation failed"),
+                )
+                yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                return
 
-        event = await _convert_openai_stream_chunk_to_gemini_event(payload, response_model)
-        if event:
-            yield event
+            event = await _convert_openai_stream_chunk_to_gemini_event(
+                payload, response_model
+            )
+            if event:
+                yield event
 
 
 @router.get("/v1/models")
@@ -1289,7 +1335,7 @@ async def create_chat_completion(
         request_base_url = _get_request_base_url(raw_request)
 
         if request.stream:
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _iterate_openai_stream(normalized, request_base_url),
                 media_type="text/event-stream",
                 headers={
@@ -1409,7 +1455,7 @@ async def stream_generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
-        return StreamingResponse(
+        return _ClosingStreamingResponse(
             _iterate_gemini_stream(normalized, normalized.model, request_base_url),
             media_type="text/event-stream",
             headers={
