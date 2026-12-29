@@ -1,8 +1,9 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from functools import wraps
+from typing import Any, AsyncGenerator, Dict, List, Optional
 import asyncio
 import inspect
 import math
@@ -54,6 +55,7 @@ from ..services.generation_handler import (
     source_video_validation_error,
 )
 from ..services.browser_captcha_extension import ExtensionCaptchaService
+from ..services.drain_manager import GenerationDrainingError, drain_manager
 
 router = APIRouter()
 
@@ -1042,6 +1044,81 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
     )
 
 
+def _build_openai_drain_response(exc: GenerationDrainingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "message": str(exc),
+                "type": "service_unavailable",
+                "code": "server_draining",
+            }
+        },
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+def _build_gemini_drain_response(exc: GenerationDrainingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content=_build_gemini_error_payload(503, str(exc)),
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+def _drain_guard(rejection_response):
+    def decorate(endpoint):
+        @wraps(endpoint)
+        async def guarded(*args, **kwargs):
+            async with AsyncExitStack() as stack:
+                try:
+                    await stack.enter_async_context(drain_manager.track_request())
+                except GenerationDrainingError as exc:
+                    return rejection_response(exc)
+                response = await endpoint(*args, **kwargs)
+                if isinstance(response, _ClosingStreamingResponse):
+                    response.body_iterator = _TrackedStreamIterator(
+                        response.body_iterator, stack.pop_all()
+                    )
+                return response
+
+        return guarded
+
+    return decorate
+
+
+class _TrackedStreamIterator:
+    """Own the request until the stream closes, even before its first chunk."""
+
+    def __init__(self, inner: AsyncGenerator[str, None], stack: AsyncExitStack):
+        self._stack = stack
+        self._inner = inner
+        self._reader: Optional[asyncio.Task] = None
+        self._lock = asyncio.Lock()
+        stack.push_async_callback(inner.aclose)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        async with self._lock:
+            self._reader = asyncio.current_task()
+            try:
+                return await self._inner.__anext__()
+            except BaseException:
+                await self._stack.aclose()
+                raise
+            finally:
+                self._reader = None
+
+    async def aclose(self) -> None:
+        # A pending read must unwind before closing the generator or releasing its count.
+        if self._reader is not None and not self._reader.cancelling():
+            self._reader.cancel()
+        async with self._lock:
+            await self._stack.aclose()
+
+
 class _ClosingStreamingResponse(StreamingResponse):
     async def _send_stream(self, send) -> None:
         async with aclosing(self.body_iterator):
@@ -1470,6 +1547,7 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
 
 
 @router.post("/v1/chat/completions")
+@_drain_guard(_build_openai_drain_response)
 async def create_chat_completion(
     request: ChatCompletionRequest,
     raw_request: Request,
@@ -1531,6 +1609,7 @@ async def create_chat_completion(
 
 @router.post("/v1beta/models/{model}:generateContent")
 @router.post("/models/{model}:generateContent")
+@_drain_guard(_build_gemini_drain_response)
 async def generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -1593,6 +1672,7 @@ async def generate_content(
 
 @router.post("/v1beta/models/{model}:streamGenerateContent")
 @router.post("/models/{model}:streamGenerateContent")
+@_drain_guard(_build_gemini_drain_response)
 async def stream_generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -1868,6 +1948,7 @@ async def _flow_image_tool_request(request: FlowMediaToolRequest, *, layers: boo
 
 
 @router.post("/v1/flow/images/segments")
+@_drain_guard(_build_openai_drain_response)
 async def flow_segment_image(
     request: FlowMediaToolRequest,
     http_request: Request,
@@ -1916,6 +1997,7 @@ async def flow_segment_image(
 
 
 @router.post("/v1/flow/images/decompose-layers")
+@_drain_guard(_build_openai_drain_response)
 async def flow_decompose_image_layers(
     request: FlowMediaToolRequest,
     http_request: Request,
@@ -1954,6 +2036,7 @@ async def flow_decompose_image_layers(
 
 
 @router.post("/v1/flow/images/svg")
+@_drain_guard(_build_openai_drain_response)
 async def flow_generate_svg(
     request: FlowSvgGenerateRequest,
     http_request: Request,
@@ -2042,6 +2125,7 @@ async def flow_get_svg(
 
 
 @router.post("/v1/flow/images/crop")
+@_drain_guard(_build_openai_drain_response)
 async def flow_crop_image(
     request: FlowCropRequest,
     api_key: str = Depends(verify_api_key_flexible),
@@ -2083,6 +2167,7 @@ async def flow_crop_image(
 
 
 @router.post("/v1/flow/images/upsample")
+@_drain_guard(_build_openai_drain_response)
 async def flow_upsample_image(
     request: FlowUpsampleRequest,
     api_key: str = Depends(verify_api_key_flexible),
@@ -2145,6 +2230,7 @@ async def list_flow_projects(
 
 
 @router.post("/v1/flow/projects")
+@_drain_guard(_build_openai_drain_response)
 async def create_flow_project(
     request: FlowProjectCreateRequest,
     api_key: str = Depends(verify_api_key_flexible),

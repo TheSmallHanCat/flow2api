@@ -42,6 +42,7 @@ from ..core.monitoring import build_public_health_snapshot
 from ..services.token_manager import TokenManager
 from ..services.proxy_manager import ProxyManager
 from ..services.concurrency_manager import ConcurrencyManager
+from ..services.drain_manager import drain_manager
 
 try:
     import httpx
@@ -870,6 +871,13 @@ class ImportTokensRequest(BaseModel):
         if len(identities) != len(set(identities)):
             raise ValueError("duplicate login_account entries are not allowed")
         return self
+
+
+class DrainModeRequest(BaseModel):
+    enabled: bool
+    reason: Optional[str] = None
+    retry_after_seconds: Optional[int] = 5
+    ttl_seconds: Optional[int] = 600
 
 
 class TokenRefreshConfigRequest(BaseModel):
@@ -1892,6 +1900,33 @@ async def update_debug_config(
         raise HTTPException(
             status_code=500, detail=f"Failed to update debug config: {str(e)}"
         )
+
+
+@router.get("/api/admin/drain")
+async def get_drain_status(token: str = Depends(verify_admin_token)):
+    """Inspect graceful drain mode status and active in-flight generation count."""
+    return {
+        "success": True,
+        "drain": drain_manager.get_status(),
+    }
+
+
+@router.post("/api/admin/drain")
+async def set_drain_mode(
+    request: DrainModeRequest,
+    token: str = Depends(verify_admin_token),
+):
+    """Toggle in-memory graceful drain mode for zero-drop restarts and deployments."""
+    drain_status = drain_manager.set_draining(
+        request.enabled,
+        reason=request.reason,
+        retry_after_seconds=request.retry_after_seconds,
+        ttl_seconds=request.ttl_seconds,
+    )
+    return {
+        "success": True,
+        "drain": drain_status,
+    }
 
 
 @router.get("/api/generation/timeout")
