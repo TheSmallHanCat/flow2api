@@ -762,6 +762,33 @@ class ProbeLeaseOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertNotIn((1, "image"), lb._risk_streak)
 
+    async def test_old_balance_cannot_clear_new_cooldown_before_upload(self):
+        token = _make_token(1, credits=1000)
+        handler, lb, _ = _make_handler([token])
+        lb.mark_quota_cooldown(1, "image", credits=0)
+        with self.assertRaisesRegex(RuntimeError, "PUBLIC_ERROR_USER_QUOTA_REACHED"):
+            handler._raise_if_token_quota_exhausted_before_upload(
+                token, "image", model="nano-banana-3"
+            )
+        self.assertTrue(lb.is_token_quota_exhausted(1, "image"))
+
+    async def test_long_video_can_confirm_recovery_until_another_probe_takes_over(self):
+        lb, _ = _make_load_balancer([_make_token(1)])
+        model = "omni-1.2-flash"
+        key = lb._quota_scope_key(1, "video", model)
+        lb.mark_token_quota_exhausted(1, "video", model=model)
+        lb._quota_last_probe[key] -= QUOTA_PROBE_INTERVAL_SECONDS + 5
+        lease = {}
+        await lb.select_token(
+            for_video_generation=True, model=model, skip_quota_exhausted=True,
+            allow_quota_probe=True, probe_lease_out=lease,
+        )
+        owner = lease["lease_token"]
+        lb._quota_probe_inflight[key] = (owner, time.monotonic() - 1)
+        self.assertFalse(lb.is_quota_probe_active(1, "video", model=model))
+        lb.clear_cooldown_after_success(1, "video", model=model, lease_token=owner)
+        self.assertFalse(lb.is_token_quota_exhausted(1, "video", model=model))
+
     async def test_probe_cannot_upload_after_account_quota_changes(self):
         handler, lb, manager = _make_handler([_make_token(1)])
         self._due_probe(lb)

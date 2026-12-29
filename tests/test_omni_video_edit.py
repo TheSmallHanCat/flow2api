@@ -217,7 +217,7 @@ class GeminiSourceVideoRouteTests(unittest.IsolatedAsyncioTestCase):
         handler = GenerationHandler(
             flow_client=client,
             token_manager=SimpleNamespace(record_usage=AsyncMock(), record_success=AsyncMock()),
-            load_balancer=Mock(),
+            load_balancer=Mock(get_token_quota_exhausted_keys=Mock(return_value=[])),
             db=None, concurrency_manager=None, proxy_manager=None,
         )
         handler._update_request_log_progress = AsyncMock()

@@ -2899,48 +2899,23 @@ class GenerationHandler:
     ) -> None:
         """参考图/视频上传前快速检查：若该账号已进入配额冷却，跳过昂贵上传并立即触发换号。"""
         lb = getattr(self, "load_balancer", None)
-        if lb is None or not hasattr(lb, "is_token_quota_exhausted"):
+        if not hasattr(lb, "get_token_quota_exhausted_keys"):
             return
-        credits = getattr(token, "credits", None)
-        if hasattr(lb, "get_token_quota_exhausted_keys"):
-            active_keys = lb.get_token_quota_exhausted_keys(
-                token.id,
-                scope,
-                model=model,
-                credits=credits,
-                lease_token=probe_lease_token,
-            )
-            if isinstance(active_keys, (list, tuple, set)):
-                if not active_keys:
-                    return
-                has_model_bucket_key = any(
-                    isinstance(key, tuple) and len(key) >= 2 and ":" in str(key[1])
-                    for key in active_keys
-                )
-                if has_model_bucket_key:
-                    skip_err = RuntimeError(
-                        "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
-                    )
-                else:
-                    skip_err = RuntimeError(
-                        "PUBLIC_ERROR_USER_QUOTA_REACHED (pre-upload cooldown skip)"
-                    )
-                skip_err.pre_upload_skip = True
-                raise skip_err
-        if (
-            lb.is_token_quota_exhausted(
-                token.id,
-                scope,
-                model=model,
-                credits=credits,
-            )
-            is True
-        ):
-            skip_err = RuntimeError(
-                "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
-            )
-            skip_err.pre_upload_skip = True
-            raise skip_err
+        # The token was selected before project preparation. Its balance can
+        # predate a newer quota response from another concurrent request.
+        active_keys = lb.get_token_quota_exhausted_keys(
+            token.id, scope, model=model, lease_token=probe_lease_token
+        )
+        if not active_keys:
+            return
+        code = (
+            "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"
+            if any(":" in bucket for _, bucket in active_keys)
+            else "PUBLIC_ERROR_USER_QUOTA_REACHED"
+        )
+        skip_err = RuntimeError(f"{code} (pre-upload cooldown skip)")
+        skip_err.pre_upload_skip = True
+        raise skip_err
 
     async def _refresh_token_credits(self, token) -> Optional[int]:
         """配额耗尽后刷新并落库余额，作为冷却解除的基准；失败时退回已知余额。"""

@@ -343,8 +343,12 @@ class LoadBalancer:
         for key in self._matching_cooldown_keys(token_id, scope, model):
             if key not in self._quota_exhausted:
                 self._quota_cooldown.pop(key, None)
-            elif self._owns_probe(key, lease_token):
-                self._expire_key(key)
+            elif lease_token is not None:
+                # A long video may finish after the admission lease expires.
+                # A replacement probe or newer limit changes/removes the owner.
+                latest = self._quota_probe_inflight.get(key)
+                if latest is not None and latest[0] == lease_token:
+                    self._expire_key(key)
 
     def _owns_probe(self, key: tuple[int, str], lease_token: Optional[object]) -> bool:
         if lease_token is None:
@@ -358,15 +362,8 @@ class LoadBalancer:
         entry = self._quota_probe_inflight.get(key)
         if entry is None:
             return None
-        if isinstance(entry, tuple) and len(entry) == 2:
-            lease_token, expires_at = entry
-        else:
-            lease_token, expires_at = None, float(entry)
         current = time.monotonic() if now is None else now
-        if expires_at <= current:
-            self._quota_probe_inflight.pop(key, None)
-            return None
-        return lease_token, expires_at
+        return entry if entry[1] > current else None
 
     def _release_claimed_probe_keys(
         self, keys: Iterable[tuple[int, str]], lease_token: Optional[object]
@@ -375,12 +372,8 @@ class LoadBalancer:
             entry = self._quota_probe_inflight.get(qkey)
             if entry is None:
                 continue
-            if lease_token is not None:
-                stored_token = (
-                    entry[0] if isinstance(entry, tuple) and len(entry) == 2 else None
-                )
-                if stored_token != lease_token:
-                    continue
+            if lease_token is not None and entry[0] != lease_token:
+                continue
             self._quota_probe_inflight.pop(qkey, None)
 
     def is_quota_probe_active(
