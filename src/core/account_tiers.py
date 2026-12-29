@@ -24,6 +24,8 @@ CONFIRMED_HIGH_PAYGATE_TIERS = {
 def normalize_user_paygate_tier(user_paygate_tier: Optional[str]) -> str:
     """Normalize an account tier, defaulting unknown values to free tier."""
     normalized = str(user_paygate_tier or "").strip().upper()
+    if normalized == "PAYGATE_TIER_ONE_POINT_FIVE":
+        return PAYGATE_TIER_TIER1P5
     if normalized in KNOWN_PAYGATE_TIERS:
         return normalized
     return PAYGATE_TIER_NOT_PAID
@@ -35,6 +37,8 @@ def canonicalize_paygate_tier(user_paygate_tier: Optional[str]) -> Optional[str]
     if not cleaned:
         return None
     upper = cleaned.upper()
+    if upper == "PAYGATE_TIER_ONE_POINT_FIVE":
+        return PAYGATE_TIER_TIER1P5
     if upper in KNOWN_PAYGATE_TIERS:
         return upper
     return cleaned
