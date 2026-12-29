@@ -49,7 +49,7 @@ class Database:
             db_path = str(data_dir / "flow.db")
         self.db_path = db_path
         self._pool_enabled = (not explicit_db_path) if pool_connections is None else bool(pool_connections)
-        self._write_lock = asyncio.Lock()
+        self._write_lock: Optional[asyncio.Lock] = None
         self._connect_timeout = 30
         self._busy_timeout_ms = 30000
         self._pool_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -58,7 +58,7 @@ class Database:
         self._read_pool: Optional[asyncio.Queue] = None
         self._read_pool_size = 4
         self._pool_init_lock: Optional[asyncio.Lock] = None
-        self._pool_init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def db_exists(self) -> bool:
         """Check if database file exists"""
@@ -90,11 +90,14 @@ class Database:
             await db.execute("PRAGMA mmap_size = 134217728")
 
     async def _open_configured_connection(self, *, enable_wal: bool = False) -> aiosqlite.Connection:
-        db = await aiosqlite.connect(self.db_path, timeout=self._connect_timeout)
+        conn = aiosqlite.connect(self.db_path, timeout=self._connect_timeout)
+        # aiosqlite 0.20 starts its worker on first await.
+        conn.daemon = True
+        db = await conn
         try:
             await self._configure_connection(db, enable_wal=enable_wal)
             return db
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             try:
                 await db.close()
             except Exception:
@@ -110,24 +113,21 @@ class Database:
         except Exception:
             pass
 
-    async def _reset_pool_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        old_loop = self._pool_loop
-        old_write = self._write_conn
-        old_queue = self._read_pool
+    async def _close_pool_connections(self) -> None:
+        writer, readers = self._write_conn, self._read_pool
         self._write_conn = None
-        self._read_pool = asyncio.Queue(maxsize=self._read_pool_size)
-        self._pool_loop = loop
-        self._pool_db_stat = self._current_file_stat()
+        self._read_pool = None
+        self._pool_db_stat = None
+        # aiosqlite uses the calling loop for close(), even after a loop change.
+        await self._close_conn_quietly(writer)
+        while readers is not None and not readers.empty():
+            await self._close_conn_quietly(readers.get_nowait())
 
-        # Only await closing if the cached connections belong to this still-open loop.
-        if old_loop is loop:
-            await self._close_conn_quietly(old_write)
-            if old_queue is not None:
-                while not old_queue.empty():
-                    try:
-                        await self._close_conn_quietly(old_queue.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
+    async def _reset_pool_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._pool_loop = loop
+        await self._close_pool_connections()
+        self._read_pool = asyncio.Queue(maxsize=self._read_pool_size)
+        self._pool_db_stat = self._current_file_stat()
 
     def _needs_pool_reset(
         self,
@@ -149,6 +149,14 @@ class Database:
             )
         )
 
+    def _bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        if self._owner_loop is not loop:
+            if self._has_foreign_owner(loop):
+                raise RuntimeError("The database pool belongs to another event loop")
+            self._owner_loop = loop
+            self._pool_init_lock = asyncio.Lock()
+            self._write_lock = asyncio.Lock()
+
     async def _ensure_pool_ready(self) -> None:
         loop = asyncio.get_running_loop()
         current_stat = self._current_file_stat()
@@ -157,9 +165,7 @@ class Database:
                 self._pool_db_stat = current_stat
             return
 
-        if self._pool_init_lock is None or self._pool_init_lock_loop is not loop:
-            self._pool_init_lock = asyncio.Lock()
-            self._pool_init_lock_loop = loop
+        self._bind_loop(loop)
         async with self._pool_init_lock:
             current_stat = self._current_file_stat()
             if self._needs_pool_reset(loop, current_stat):
@@ -169,23 +175,14 @@ class Database:
 
     async def close(self) -> None:
         """Close all pooled SQLite connections."""
-        loop = None
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None and self._pool_loop is loop:
-            await self._close_conn_quietly(self._write_conn)
-            if self._read_pool is not None:
-                while not self._read_pool.empty():
-                    try:
-                        await self._close_conn_quietly(self._read_pool.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
-        self._write_conn = None
-        self._read_pool = None
+        self._bind_loop(asyncio.get_running_loop())
+        await self._close_pool_connections()
         self._pool_loop = None
-        self._pool_db_stat = None
+        self._owner_loop = None
+
+    def _has_foreign_owner(self, loop: asyncio.AbstractEventLoop) -> bool:
+        owner = self._owner_loop
+        return owner is not None and owner is not loop and not owner.is_closed()
 
     def _current_stats_date(self) -> str:
         """Return the logical date used by daily token statistics."""
@@ -194,8 +191,15 @@ class Database:
     @asynccontextmanager
     async def _connect(self, *, write: bool = False):
         """Borrow a configured pooled SQLite connection (serializing writes)."""
-        if not self._pool_enabled and not self._is_memory_db():
-            if write:
+        loop = asyncio.get_running_loop()
+        foreign = self._has_foreign_owner(loop)
+        if not foreign:
+            self._bind_loop(loop)
+        elif self._is_memory_db():
+            raise RuntimeError("Access the in-memory database on its owning event loop")
+
+        if foreign or (not self._pool_enabled and not self._is_memory_db()):
+            if write and not foreign:
                 async with self._write_lock:
                     db = await self._open_configured_connection(enable_wal=True)
                     try:
@@ -203,7 +207,7 @@ class Database:
                     finally:
                         await self._close_conn_quietly(db)
                 return
-            db = await self._open_configured_connection(enable_wal=False)
+            db = await self._open_configured_connection(enable_wal=write)
             try:
                 yield db
             finally:
@@ -224,8 +228,9 @@ class Database:
                 except (sqlite3.ProgrammingError, sqlite3.OperationalError):
                     broken = True
                     raise
-                except Exception:
-                    if getattr(db, "in_transaction", False):
+                except (Exception, asyncio.CancelledError) as exc:
+                    # Cancellation can arrive while SQLite is still executing the write.
+                    if isinstance(exc, asyncio.CancelledError) or db.in_transaction:
                         try:
                             await db.rollback()
                         except Exception:
@@ -260,7 +265,7 @@ class Database:
         broken = False
         try:
             yield db
-        except (sqlite3.ProgrammingError, sqlite3.OperationalError):
+        except (asyncio.CancelledError, sqlite3.ProgrammingError, sqlite3.OperationalError):
             broken = True
             raise
         finally:
